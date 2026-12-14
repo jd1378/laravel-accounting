@@ -21,13 +21,23 @@ final class SequenceAllocator
             throw new LogicException('Allocate a sequence number inside the transaction that uses it, or gaps appear.');
         }
 
+        if (! $ledger->exists) {
+            throw new LogicException('Numbers belong to a saved ledger.');
+        }
         $key = ['ledger_id' => $ledger->getKey(), 'series' => $series, 'scope' => $scope];
 
-        $db->table('accounting_sequences')->insertOrIgnore($key + ['next_value' => 1]);
-        $value = (int) $db->table('accounting_sequences')->where($key)->lockForUpdate()->value('next_value');
-        $db->table('accounting_sequences')->where($key)->update(['next_value' => $value + 1]);
+        // One upsert that always writes (and so locks) the row: never a
+        // silent skip. Under REPEATABLE READ a counter row committed after
+        // this snapshot raises a serialization failure (retry) instead of
+        // being invisible.
+        $next = $db->raw($db->getQueryGrammar()->wrap('accounting_sequences.next_value').' + 1');
+        $db->table('accounting_sequences')->upsert($key + ['next_value' => 2], array_keys($key), ['next_value' => $next]);
+        $taken = $db->table('accounting_sequences')->where($key)->value('next_value');
+        if ($taken === null) {
+            throw new LogicException("Counter {$series}/{$scope} was not written.");
+        }
 
-        return $value;
+        return (int) $taken - 1;
     }
 
     public static function format(string $series, string $scope, int $value): string

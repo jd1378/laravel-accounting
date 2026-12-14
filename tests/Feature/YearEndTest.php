@@ -144,4 +144,45 @@ class YearEndTest extends TestCase
         $this->assertNull($period->soft_closed_by_id);
         $this->assertSame((string) $this->customer->getKey(), $period->reopened_by_id);
     }
+
+    public function test_a_year_is_not_closed_before_it_ends(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000));     // today is 2026-03-15
+
+        try {
+            $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+            $this->fail('closed a running year');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('not ended', $e->getMessage());
+        }
+        $this->assertSame(1_000, $this->bal('4000'));
+    }
+
+    public function test_offsetting_years_still_close_in_order(): void
+    {
+        $this->freezeAt('2027-01-15 10:00:00');
+        $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2024-05-01'));
+        $this->accounting->reverse($sale, 'returned', null, '2025-03-01');
+
+        try {
+            $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+            $this->fail('closed 2026 while 2024 and 2025 are open');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('2024', $e->getMessage());
+        }
+        $this->accounting->postYearEndClose($this->ledger, '2024', '3900');
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->assertNull($this->accounting->postYearEndClose($this->ledger, '2026', '3900'));
+        $this->assertSame(0, $this->bal('3900'));
+    }
+
+    public function test_retained_earnings_must_be_usable(): void
+    {
+        $this->freezeAt('2027-01-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-06-10'));
+        $this->ledger->account('3900')->update(['archived_at' => now()]);
+
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+    }
 }

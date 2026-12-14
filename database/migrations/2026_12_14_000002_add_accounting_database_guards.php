@@ -7,16 +7,19 @@ use Illuminate\Support\Facades\DB;
  * Balance does not depend on anything here: every transfer row is balanced by
  * the CHECKs of the first migration. These PostgreSQL triggers enforce the
  * rules a CHECK or a foreign key cannot express, so a raw query, an old
- * release or a 2am script is refused too: append-only, period and close
- * rules, account rules, the posting/close lock, and "no transfer added to an
- * entry later". On other drivers the application guards and the invariant
- * checker still apply.
+ * release or a 2am script is refused too: append-only (TRUNCATE included),
+ * period and close rules, account rules, the posting/close lock, and "no
+ * transfer added to an entry later". They assume READ COMMITTED, as the
+ * package does: a close under another isolation level is refused, and a
+ * posting whose period closed after its snapshot fails to serialize. On
+ * other drivers the application guards and the invariant checker still apply.
  *
  * Escape hatch, for erasing one whole ledger: inside a transaction,
  * `SELECT set_config('accounting.purge_ledger', '<ledger id>', true)` allows
- * DELETE (never UPDATE) of that ledger's rows, and refuses any INSERT into it
- * for the rest of the transaction. Any SQL session can set it: the real
- * control is that only the application role can write these tables.
+ * DELETE (never UPDATE) of that ledger's rows, and refuses INSERT of its
+ * entries, transfers, accounts, periods and certificate rows for the rest of
+ * the transaction. Any SQL session can set it: the real control is that only
+ * the application role can write these tables.
  */
 return new class extends Migration
 {
@@ -41,7 +44,15 @@ ALTER TABLE accounting_accounts
   ADD CONSTRAINT accounting_accounts_type_check
   CHECK (type IN ('asset', 'liability', 'equity', 'revenue', 'expense'));
 
+ALTER TABLE accounting_sequences
+  ADD CONSTRAINT accounting_sequences_next_value_check CHECK (next_value >= 1);
+ALTER TABLE accounting_balance_locks
+  ADD CONSTRAINT accounting_balance_locks_version_check CHECK (version >= 0);
+ALTER TABLE accounting_period_balances
+  ADD CONSTRAINT accounting_period_balances_base_check CHECK (base_debit >= 0 AND base_credit >= 0);
+
 ALTER TABLE accounting_periods
+  ADD CONSTRAINT accounting_periods_entry_count_check CHECK (entry_count >= 0),
   ADD CONSTRAINT accounting_periods_status_check CHECK (status IN ('open', 'soft_closed', 'closed')),
   ADD CONSTRAINT accounting_periods_range_check CHECK (ends_before > starts_on),
   ADD CONSTRAINT accounting_periods_closed_check CHECK (
@@ -55,10 +66,15 @@ $$ LANGUAGE sql STABLE;
 
 -- ---- Append-only ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_refuse_change() RETURNS trigger AS $$
+DECLARE
+  p record;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     IF TG_TABLE_NAME = 'accounting_period_balances' THEN
-      IF accounting_purging((SELECT ledger_id FROM accounting_periods WHERE id = OLD.period_id)) THEN
+      SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = OLD.period_id;
+      -- Until its period closes, a row is no certificate yet: a stray one
+      -- must be removable, or the period could never close.
+      IF accounting_purging(p.ledger_id) OR p.status <> 'closed' THEN
         RETURN OLD;
       END IF;
     ELSIF accounting_purging(OLD.ledger_id) THEN
@@ -76,9 +92,28 @@ CREATE TRIGGER accounting_transfers_append_only BEFORE UPDATE OR DELETE ON accou
 CREATE TRIGGER accounting_period_balances_append_only BEFORE UPDATE OR DELETE ON accounting_period_balances
   FOR EACH ROW EXECUTE FUNCTION accounting_refuse_change();
 
+-- TRUNCATE fires no row trigger. Refused outright (CASCADE from another
+-- table included): one ledger is erased with the purge flag and DELETE.
+CREATE OR REPLACE FUNCTION accounting_refuse_truncate() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'accounting: % cannot be truncated; erase a ledger with purgeLedger()', TG_TABLE_NAME;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER accounting_entries_no_truncate BEFORE TRUNCATE ON accounting_entries
+  FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
+CREATE TRIGGER accounting_transfers_no_truncate BEFORE TRUNCATE ON accounting_transfers
+  FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
+CREATE TRIGGER accounting_period_balances_no_truncate BEFORE TRUNCATE ON accounting_period_balances
+  FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
+CREATE TRIGGER accounting_periods_no_truncate BEFORE TRUNCATE ON accounting_periods
+  FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
+
 -- ---- Entry insert --------------------------------------------------------
 -- The ledger row is locked FOR SHARE: every posting shares it, a close takes
--- it FOR UPDATE, so a close and a backdated posting cannot interleave.
+-- it FOR UPDATE, so a close and a backdated posting cannot interleave. The
+-- period row is locked FOR SHARE too: a transaction whose snapshot predates
+-- the close of its period then fails to serialize instead of reading it open.
 CREATE OR REPLACE FUNCTION accounting_entries_insert_guard() RETURNS trigger AS $$
 DECLARE
   l record;
@@ -92,9 +127,13 @@ BEGIN
     RAISE EXCEPTION 'accounting: entry date % is before the books start (%)', NEW.entry_date, l.starts_on;
   END IF;
 
-  SELECT ledger_id, starts_on, ends_before INTO p FROM accounting_periods WHERE id = NEW.period_id;
+  SELECT ledger_id, starts_on, ends_before INTO p FROM accounting_periods WHERE id = NEW.period_id FOR SHARE;
   IF p.ledger_id IS DISTINCT FROM NEW.ledger_id THEN
     RAISE EXCEPTION 'accounting: period % does not belong to ledger %', NEW.period_id, NEW.ledger_id;
+  END IF;
+  IF NEW.reverses_entry_id IS NOT NULL
+     AND (SELECT ledger_id FROM accounting_entries WHERE id = NEW.reverses_entry_id) IS DISTINCT FROM NEW.ledger_id THEN
+    RAISE EXCEPTION 'accounting: entry % reverses an entry of another ledger', NEW.id;
   END IF;
   IF NEW.entry_date < p.starts_on OR NEW.entry_date >= p.ends_before THEN
     RAISE EXCEPTION 'accounting: entry date % is outside its period [%, %)', NEW.entry_date, p.starts_on, p.ends_before;
@@ -191,7 +230,12 @@ CREATE CONSTRAINT TRIGGER accounting_entries_complete AFTER INSERT ON accounting
 CREATE OR REPLACE FUNCTION accounting_accounts_guard() RETURNS trigger AS $$
 DECLARE
   p record;
+  cur text;
+  depth integer := 0;
 BEGIN
+  IF TG_OP = 'INSERT' AND accounting_purging(NEW.ledger_id) THEN
+    RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
+  END IF;
   IF TG_OP = 'UPDATE' THEN
     IF NEW.ledger_id <> OLD.ledger_id OR NEW.code <> OLD.code OR NEW.type <> OLD.type THEN
       RAISE EXCEPTION 'accounting: an account''s ledger, code and type never change; open a new account';
@@ -201,23 +245,30 @@ BEGIN
        AND EXISTS (SELECT 1 FROM accounting_transfers WHERE debit_account_id = OLD.id OR credit_account_id = OLD.id) THEN
       RAISE EXCEPTION 'accounting: account % has transfers; its posting rules are fixed', OLD.id;
     END IF;
+    -- The row is locked before this runs, and a child insert share-locks
+    -- its parent: a concurrent child is seen here, or sees this change.
+    IF NEW.is_postable AND NOT OLD.is_postable
+       AND EXISTS (SELECT 1 FROM accounting_accounts WHERE parent_id = OLD.id) THEN
+      RAISE EXCEPTION 'accounting: account % has child accounts; a parent stays a group account', OLD.id;
+    END IF;
   END IF;
 
   IF NEW.parent_id IS NOT NULL AND (TG_OP = 'INSERT' OR NEW.parent_id IS DISTINCT FROM OLD.parent_id) THEN
-    SELECT ledger_id, type, is_postable INTO p FROM accounting_accounts WHERE id = NEW.parent_id;
+    SELECT ledger_id, type, is_postable INTO p FROM accounting_accounts WHERE id = NEW.parent_id FOR SHARE;
     IF p.ledger_id IS DISTINCT FROM NEW.ledger_id OR p.type IS DISTINCT FROM NEW.type OR p.is_postable THEN
       RAISE EXCEPTION 'accounting: a parent must be a group account of the same ledger and type';
     END IF;
-    IF EXISTS (
-      WITH RECURSIVE up(id, parent_id) AS (
-        SELECT id, parent_id FROM accounting_accounts WHERE id = NEW.parent_id
-        UNION
-        SELECT a.id, a.parent_id FROM accounting_accounts a JOIN up ON a.id = up.parent_id
-      )
-      SELECT 1 FROM up WHERE id = NEW.id
-    ) THEN
-      RAISE EXCEPTION 'accounting: account parents may not form a cycle';
-    END IF;
+    -- Walk up, share-locking each ancestor: two concurrent re-parentings
+    -- that would close a loop wait for (or deadlock on) each other instead
+    -- of each missing the other's change.
+    cur := NEW.parent_id;
+    WHILE cur IS NOT NULL LOOP
+      depth := depth + 1;
+      IF cur = NEW.id OR depth > 64 THEN
+        RAISE EXCEPTION 'accounting: account parents may not form a cycle';
+      END IF;
+      SELECT parent_id INTO cur FROM accounting_accounts WHERE id = cur FOR SHARE;
+    END LOOP;
   END IF;
   RETURN NEW;
 END
@@ -244,6 +295,9 @@ CREATE TRIGGER accounting_ledgers_guard BEFORE UPDATE ON accounting_ledgers
 -- ---- Currencies ----------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_currencies_guard() RETURNS trigger AS $$
 BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'accounting: a defined currency is permanent';
+  END IF;
   IF NEW.code <> OLD.code OR NEW.decimals <> OLD.decimals THEN
     RAISE EXCEPTION 'accounting: a currency''s code and decimals never change';
   END IF;
@@ -251,7 +305,7 @@ BEGIN
 END
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER accounting_currencies_guard BEFORE UPDATE ON accounting_currencies
+CREATE TRIGGER accounting_currencies_guard BEFORE UPDATE OR DELETE ON accounting_currencies
   FOR EACH ROW EXECUTE FUNCTION accounting_currencies_guard();
 
 -- ---- Periods -------------------------------------------------------------
@@ -268,12 +322,31 @@ BEGIN
     IF NEW.status <> 'open' THEN
       RAISE EXCEPTION 'accounting: a period is created open';
     END IF;
+    IF accounting_purging(NEW.ledger_id) THEN
+      RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
+    END IF;
+    -- Periods tile time: an entry belongs to exactly one. (The same key is
+    -- the unique index's business, so INSERT ... ON CONFLICT still works.)
+    IF EXISTS (
+      SELECT 1 FROM accounting_periods
+      WHERE ledger_id = NEW.ledger_id AND key <> NEW.key
+        AND starts_on < NEW.ends_before AND NEW.starts_on < ends_before
+    ) THEN
+      RAISE EXCEPTION 'accounting: period % overlaps another period', NEW.key;
+    END IF;
     RETURN NEW;
   END IF;
   IF OLD.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: period % is closed and final; corrections post into an open period', OLD.key;
   END IF;
   IF NEW.status = 'closed' THEN
+    -- The posting/close lock, for a raw close too: in-flight postings commit
+    -- first and are counted. Under REPEATABLE READ the counts below would
+    -- read a snapshot from before that wait.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+      RAISE EXCEPTION 'accounting: close period % under READ COMMITTED', OLD.key;
+    END IF;
+    PERFORM 1 FROM accounting_ledgers WHERE id = NEW.ledger_id FOR UPDATE;
     -- The certificate must be exactly what the period holds: balances roll
     -- forward from it, so a forged one would change every later balance.
     IF NEW.entry_count IS DISTINCT FROM (SELECT count(*) FROM accounting_entries WHERE period_id = NEW.id) THEN
@@ -327,9 +400,15 @@ CREATE TRIGGER accounting_periods_guard BEFORE INSERT OR UPDATE OR DELETE ON acc
 -- Certificate rows are written only while their period is being closed,
 -- never into a period that is already closed.
 CREATE OR REPLACE FUNCTION accounting_period_balances_insert_guard() RETURNS trigger AS $$
+DECLARE
+  p record;
 BEGIN
-  IF (SELECT status FROM accounting_periods WHERE id = NEW.period_id) = 'closed' THEN
+  SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = NEW.period_id;
+  IF p.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: the certificate of a closed period is final';
+  END IF;
+  IF accounting_purging(p.ledger_id) THEN
+    RAISE EXCEPTION 'accounting: ledger % is being purged', p.ledger_id;
   END IF;
   RETURN NEW;
 END
@@ -358,6 +437,11 @@ DROP TRIGGER IF EXISTS accounting_entries_complete ON accounting_entries;
 DROP TRIGGER IF EXISTS accounting_transfers_insert_guard ON accounting_transfers;
 DROP TRIGGER IF EXISTS accounting_entries_insert_guard ON accounting_entries;
 DROP TRIGGER IF EXISTS accounting_period_balances_append_only ON accounting_period_balances;
+DROP TRIGGER IF EXISTS accounting_periods_no_truncate ON accounting_periods;
+DROP TRIGGER IF EXISTS accounting_period_balances_no_truncate ON accounting_period_balances;
+DROP TRIGGER IF EXISTS accounting_transfers_no_truncate ON accounting_transfers;
+DROP TRIGGER IF EXISTS accounting_entries_no_truncate ON accounting_entries;
+DROP FUNCTION IF EXISTS accounting_refuse_truncate();
 DROP TRIGGER IF EXISTS accounting_transfers_append_only ON accounting_transfers;
 DROP TRIGGER IF EXISTS accounting_entries_append_only ON accounting_entries;
 DROP FUNCTION IF EXISTS accounting_periods_guard();
@@ -373,6 +457,10 @@ DROP FUNCTION IF EXISTS accounting_purging(text);
 ALTER TABLE accounting_periods DROP CONSTRAINT IF EXISTS accounting_periods_closed_check;
 ALTER TABLE accounting_periods DROP CONSTRAINT IF EXISTS accounting_periods_range_check;
 ALTER TABLE accounting_periods DROP CONSTRAINT IF EXISTS accounting_periods_status_check;
+ALTER TABLE accounting_periods DROP CONSTRAINT IF EXISTS accounting_periods_entry_count_check;
+ALTER TABLE accounting_period_balances DROP CONSTRAINT IF EXISTS accounting_period_balances_base_check;
+ALTER TABLE accounting_balance_locks DROP CONSTRAINT IF EXISTS accounting_balance_locks_version_check;
+ALTER TABLE accounting_sequences DROP CONSTRAINT IF EXISTS accounting_sequences_next_value_check;
 ALTER TABLE accounting_accounts DROP CONSTRAINT IF EXISTS accounting_accounts_type_check;
 ALTER TABLE accounting_currencies DROP CONSTRAINT IF EXISTS accounting_currencies_code_check;
 ALTER TABLE accounting_currencies DROP CONSTRAINT IF EXISTS accounting_currencies_decimals_check;

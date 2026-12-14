@@ -3,6 +3,7 @@
 namespace Jd1378\Accounting\Reports;
 
 use Jd1378\Accounting\Enums\AccountType;
+use Jd1378\Accounting\Support\Ints;
 
 final class TrialBalanceRow
 {
@@ -24,12 +25,12 @@ final class TrialBalanceRow
 
     public function credit(): int
     {
-        return max(-$this->net, 0);
+        return max(Ints::neg($this->net), 0);
     }
 
     /** Positive when the account holds what its type normally holds. */
     public function balance(): int
     {
-        return $this->type->increasesOnDebit($this->contra) ? $this->net : -$this->net;
+        return $this->type->increasesOnDebit($this->contra) ? $this->net : Ints::neg($this->net);
     }
 }

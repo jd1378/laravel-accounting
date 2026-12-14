@@ -54,8 +54,9 @@ class Period extends Model
             }
         });
         static::deleting(function (Period $period) {
-            if ($period->getOriginal('status') === PeriodStatus::Closed) {
-                throw new ImmutableRecord("Period {$period->key} is closed and final.");
+            // Only an open period may go (it holds nothing a close relied on).
+            if ($period->getOriginal('status') !== PeriodStatus::Open) {
+                throw new ImmutableRecord("Period {$period->key} is {$period->getOriginal('status')->value}; only an open period can be deleted.");
             }
         });
     }

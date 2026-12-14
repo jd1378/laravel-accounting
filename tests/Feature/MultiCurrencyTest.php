@@ -172,7 +172,9 @@ class MultiCurrencyTest extends TestCase
 
     public function test_a_revaluable_exchange_account_is_refused(): void
     {
-        $this->ledger->account('7900')->update(['revaluable' => true]);
+        // An asset-type exchange account (revenue cannot be revaluable at all).
+        $this->accounting->seedChart($this->ledger, [['code' => '7950', 'name' => 'Currency position', 'type' => 'asset', 'revaluable' => true]]);
+        config(['accounting.exchange.account' => '7950']);
 
         $this->expectException(InvalidEntry::class);
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
@@ -218,5 +220,75 @@ class MultiCurrencyTest extends TestCase
 
         $this->expectException(InvalidEntry::class);
         $this->accounting->revalue($this->ledger, '2026-03-10', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
+    }
+
+    public function test_sums_past_64_bits_are_refused_not_crashed(): void
+    {
+        $drafts = [
+            // The exchange-account lines merge past PHP_INT_MAX.
+            EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'x')
+                ->decrease('1100', 100, currency: 'USDT', baseAmount: PHP_INT_MAX)
+                ->increase('5000', 100, currency: 'USDT', baseAmount: 0)
+                ->exchangeLoss('USDT', PHP_INT_MAX)->exchangeLoss('USDT', 1),
+            // A currency nets to exactly PHP_INT_MIN, whose negation does not fit.
+            EntryDraft::forRef('x', '2', 'r', '2026-03-10', 'x')
+                ->decrease('1100', PHP_INT_MAX, currency: 'USDT', baseAmount: PHP_INT_MAX)
+                ->increase('4000', 1, currency: 'USDT', baseAmount: 1)
+                ->increase('5000', PHP_INT_MAX, currency: 'EUR', baseAmount: PHP_INT_MAX)
+                ->increase('5000', 1),
+        ];
+        foreach ($drafts as $draft) {
+            try {
+                $this->accounting->preview($this->ledger, $draft);
+                $this->fail('overflowing entry accepted');
+            } catch (InvalidEntry $e) {
+                $this->assertStringContainsString('overflow', $e->getMessage());
+            }
+        }
+    }
+
+    public function test_revaluation_uses_a_usable_exchange_account(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+        $rate = fn ($a, $c, int $u) => intdiv($u * 110, 1_000000);
+
+        $this->ledger->account('7900')->update(['archived_at' => now()]);
+        try {
+            $this->accounting->revalue($this->ledger, '2026-03-14', $rate);
+            $this->fail('revalued into an archived exchange account');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('Exchange account', $e->getMessage());
+        }
+    }
+
+    public function test_revaluation_dates_are_capped_like_postings(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->revalue($this->ledger, '2030-01-01', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
+    }
+
+    public function test_a_reversed_revaluation_no_longer_blocks_earlier_dates(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+        $later = $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
+        $this->accounting->reverse($later, 'wrong rate');
+
+        // Back at cost: an unchanged run posts nothing and returns no reversed entry.
+        $this->assertNull($this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 100, 1_000000)));
+        $earlier = $this->accounting->revalue($this->ledger, '2026-03-12', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
+
+        $this->assertSame(10_500, $this->accounting->balance($this->ledger->account('1150'))->baseAmount);
+        $this->assertSame('2026-03-12', $earlier->entry_date->toDateString());
+    }
+
+    public function test_revaluation_totals_past_64_bits_are_refused(): void
+    {
+        $this->accounting->post($this->ledger, $this->deposit('1', 100_000000, 10_000));
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('overflow');
+        $this->accounting->revalue($this->ledger, '2026-03-14', fn () => 6_000_000_000_000_000_000);
     }
 }

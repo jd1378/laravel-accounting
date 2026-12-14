@@ -29,6 +29,7 @@ use Jd1378\Accounting\Reports\StatementLine;
 use Jd1378\Accounting\Reports\TrialBalance;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Dates;
 
 /** The package's public API. Also available as the Accounting facade. */
 final class Accounting
@@ -71,6 +72,9 @@ final class Accounting
         if (! in_array($timezone, timezone_identifiers_list(), true)) {
             throw new InvalidArgumentException("Unknown timezone {$timezone}.");
         }
+        if ($owner !== null && ! $owner->exists) {
+            throw new InvalidArgumentException('A ledger owner must be a saved model.');
+        }
 
         return Ledger::query()->create([
             'name' => $name,
@@ -78,7 +82,7 @@ final class Accounting
             'timezone' => $timezone,
             'owner_type' => $owner?->getMorphClass(),
             'owner_id' => $owner === null ? null : (string) $owner->getKey(),
-            'starts_on' => $startsOn instanceof DateTimeInterface ? $startsOn->format('Y-m-d') : $startsOn,
+            'starts_on' => $startsOn === null ? null : Dates::ymd($startsOn),
         ]);
     }
 
@@ -128,15 +132,19 @@ final class Accounting
 
     /**
      * Post an entry. Inside the transaction that saves the source document.
-     * A replay with the same lines returns the existing entry
-     * ($entry->wasRecentlyCreated === false).
+     * $entry->wasRecentlyCreated is true when it was just written; a replay
+     * with the same lines returns the existing entry with false.
      */
     public function post(Ledger $ledger, EntryDraft $draft): Entry
     {
         return $this->poster->post($ledger, $draft);
     }
 
-    /** What post() would store (sides decided, exchange rows, transfers), without writing. */
+    /**
+     * What post() would store (sides decided, exchange rows, transfers),
+     * without writing. Checks the draft and its accounts, not the period,
+     * never_negative balances or an entry already posted under the key.
+     */
     public function preview(Ledger $ledger, EntryDraft $draft): EntryPreview
     {
         return $this->poster->preview($ledger, $draft);
@@ -154,15 +162,26 @@ final class Accounting
         return new Holds($this->poster, $ledger);
     }
 
-    /** A gapless number for your own documents. Call it inside the transaction that saves the document. */
+    /**
+     * A gapless number for your own documents. Call it inside the transaction
+     * that saves the document. The entry-number series (numbering.series) is
+     * the ledger's own and refused here.
+     */
     public function nextNumber(Ledger $ledger, string $series, string $scope): int
     {
+        if ($series === (string) config('accounting.numbering.series', 'JE')) {
+            throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
+        }
+
         return $this->sequences->next($ledger, $series, $scope);
     }
 
     // ---- Periods ---------------------------------------------------------
 
-    /** Create period rows ahead of time, from a scheduled job (avoids lock contention). */
+    /**
+     * Create period rows ahead of time, from a scheduled job (avoids lock
+     * contention). Skips periods before the books start or behind a close.
+     */
     public function preparePeriods(Ledger $ledger, DateTimeInterface $from, DateTimeInterface $to): void
     {
         $this->periods->ensureRange(
@@ -223,6 +242,10 @@ final class Accounting
      */
     public function balance(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
+        if ($currency !== null) {
+            $this->currencies->decimals($currency); // a typo is refused, not read as an empty balance
+        }
+
         return $this->balances->of($account, $asOf, $party, $currency);
     }
 

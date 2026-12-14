@@ -7,8 +7,10 @@ use Illuminate\Database\Eloquent\Model;
 
 /**
  * An entry the package builds itself (reversal, revaluation, year-end close).
- * Not reachable from application code: nothing public can claim to be a
- * reversal or write to the exchange account directly.
+ * Internal: it skips the draft checks (the package builds the lines), so
+ * application code must not construct one or call Poster::postSystem(). The
+ * public API cannot reach it: EntryDraft refuses the reserved source types,
+ * and the exchange account cannot be written through it.
  *
  * @internal
  */
@@ -37,16 +39,16 @@ final class SystemEntry
         $parts = [];
         if ($this->transfers !== null) {
             foreach ($this->transfers as $t) {
-                $parts[] = implode("\x1f", ['t', $t->debit->accountCode, $t->debit->partyKey(), $t->credit->accountCode,
-                    $t->credit->partyKey(), $t->currency, $t->amount, $t->baseAmount]);
+                $parts[] = json_encode(['t', $t->debit->accountCode, $t->debit->partyType, $t->debit->partyId, $t->credit->accountCode,
+                    $t->credit->partyType, $t->credit->partyId, $t->currency, $t->amount, $t->baseAmount], JSON_THROW_ON_ERROR);
             }
         } else {
             foreach ($this->lines as $l) {
-                $parts[] = implode("\x1f", ['l', $l->accountCode, $l->partyKey(), $l->currency, $l->amount, $l->baseAmount]);
+                $parts[] = json_encode(['l', $l->accountCode, $l->partyType, $l->partyId, $l->currency, $l->amount, $l->baseAmount], JSON_THROW_ON_ERROR);
             }
         }
         sort($parts, SORT_STRING);
 
-        return hash('sha256', 'v2'."\x1e".($this->reversesEntryId ?? '')."\x1e".implode("\x1e", $parts));
+        return hash('sha256', json_encode(['v3', $this->reversesEntryId, $this->adjusting, $parts], JSON_THROW_ON_ERROR));
     }
 }

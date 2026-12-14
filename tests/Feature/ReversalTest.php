@@ -4,6 +4,7 @@ namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Jd1378\Accounting\Exceptions\CannotReverse;
+use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
 
@@ -83,5 +84,38 @@ class ReversalTest extends TestCase
         } finally {
             Relation::requireMorphMap(false);
         }
+    }
+
+    public function test_an_explicit_reversal_date_is_checked_like_a_posting_date(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        foreach (['2099-01-01' => InvalidEntry::class, '2026-02-30' => \InvalidArgumentException::class, 'not-a-date' => \InvalidArgumentException::class] as $date => $error) {
+            try {
+                $this->accounting->reverse($original, 'typo', null, $date);
+                $this->fail("reversal dated {$date} accepted");
+            } catch (\Throwable $e) {
+                $this->assertInstanceOf($error, $e, $date);
+            }
+        }
+        $this->assertSame(1, $this->entryCount());
+    }
+
+    public function test_a_reason_too_long_for_the_description_is_refused(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->expectException(CannotReverse::class);
+        $this->accounting->reverse($original, str_repeat('x', 490));
+    }
+
+    public function test_a_lowered_line_cap_does_not_block_a_reversal(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 50_000_000_000));
+        config(['accounting.posting.max_line_amount' => 1_000_000_000]);
+
+        $this->accounting->reverse($original, 'wrong amount');
+
+        $this->assertSame(0, $this->bal('1100'));
     }
 }

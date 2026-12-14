@@ -121,4 +121,92 @@ class PeriodCloseTest extends TestCase
         $this->expectException(ImmutableRecord::class);
         $period->update(['status' => 'open']);
     }
+
+    public function test_a_month_nobody_posted_in_still_closes_in_order(): void
+    {
+        $this->freezeAt('2026-05-01 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-03-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        try {
+            $this->accounting->hardClosePeriod($this->ledger, '2026-03');
+            $this->fail('skipped February');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('2026-02', $e->getMessage());
+        }
+        $this->accounting->post($this->ledger, $this->sale('S3', 100, '2026-02-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-03');
+        $this->assertSame(300, $this->bal('1100'));
+    }
+
+    public function test_prepared_periods_skip_closed_history_and_refuse_a_reversed_range(): void
+    {
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2025-06-01'), new \DateTimeImmutable('2026-03-31'));
+        $this->assertSame(['2026-01', '2026-02', '2026-03'], $this->ledger->periods()->orderBy('starts_on')->pluck('key')->all());
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');   // no open row behind the close blocks it
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2027-01-01'), new \DateTimeImmutable('2026-01-01'));
+    }
+
+    public function test_a_day_before_the_books_start_is_not_open(): void
+    {
+        $ledger = $this->accounting->createLedger('Later books', 'USD', startsOn: '2026-03-01');
+        $periods = app(\Jd1378\Accounting\Periods\PeriodManager::class);
+
+        $this->assertFalse($periods->isOpenOn($ledger, '2026-02-15'));
+        $this->assertTrue($periods->isOpenOn($ledger, '2026-03-01'));
+    }
+
+    public function test_only_an_open_period_can_be_deleted(): void
+    {
+        $period = $this->accounting->softClosePeriod($this->ledger, '2026-02');
+
+        $this->expectException(ImmutableRecord::class);
+        $period->delete();
+    }
+
+    public function test_a_long_statement_pages_by_key_and_can_be_read_twice(): void
+    {
+        config(['accounting.numbering.enabled' => false]);
+        for ($i = 1; $i <= 520; $i++) {
+            $this->accounting->post($this->ledger, $this->sale("S{$i}", 1, '2026-03-'.str_pad((string) (1 + $i % 14), 2, '0', STR_PAD_LEFT)));
+        }
+
+        foreach ([false, true] as $detailed) {
+            $statement = $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31', detailed: $detailed);
+            $first = $statement->all();
+            $second = $statement->all();
+
+            $this->assertCount(520, $first);
+            $this->assertEquals($first, $second);
+            $this->assertCount(520, array_unique(array_map(fn ($l) => $l->entryId, $first)));
+            $this->assertSame(520, end($first)->balance);
+        }
+    }
+
+    public function test_balances_inside_a_closed_period_and_after_an_out_of_order_close(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $this->accounting->post($this->ledger, $this->sale('S2', 200, '2026-01-20'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        $this->assertSame(100, $this->bal('1100', '2026-01-15'));  // strictly inside the closed month
+        $this->assertSame(300, $this->bal('1100', '2026-01-31'));  // its last day
+
+        // Without sequential close, a later month closes first: its
+        // certificate cannot be rolled forward over the open month before it.
+        config(['accounting.periods.sequential_close' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S3', 400, '2026-02-10'));
+        $this->accounting->post($this->ledger, $this->expense('E1', 50, '2026-03-02'));
+        $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2026-02-01'), new \DateTimeImmutable('2026-03-01'));
+        $this->freezeAt('2026-04-15 10:00:00');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-03');
+        $this->assertSame(650, $this->bal('1100'));
+        $this->assertSame(700, $this->bal('1100', '2026-02-28'));
+    }
 }

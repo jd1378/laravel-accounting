@@ -83,7 +83,8 @@ class PostingTest extends TestCase
                 $this->accounting->post($this->ledger, EntryDraft::forRef('x', $code, 'r', '2026-03-10', 'bad')
                     ->increase($code, 100)->increase('4000', 100));
                 $this->fail("posted to {$code}");
-            } catch (InvalidEntry) {
+            } catch (InvalidEntry $e) {
+                $this->assertMatchesRegularExpression('/Unknown account|group account/', $e->getMessage());
             }
         }
         $this->assertSame(0, $this->entryCount());
@@ -96,10 +97,12 @@ class PostingTest extends TestCase
             $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
                 ->increase('1200', 100)->increase('4000', 100));
             $this->fail('receivable without party');
-        } catch (InvalidEntry) {
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('needs a party', $e->getMessage());
         }
         // None: a stray party on sales is refused.
         $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('takes no party');
         $this->accounting->post($this->ledger, EntryDraft::forRef('x', '2', 'r', '2026-03-10', 'bad')
             ->increase('1100', 100)->increase('4000', 100, $this->customer));
     }
@@ -200,7 +203,8 @@ class PostingTest extends TestCase
             try {
                 $this->accounting->seedChart($this->ledger, [$row]);
                 $this->fail('bad parent accepted');
-            } catch (InvalidArgumentException) {
+            } catch (InvalidArgumentException $e) {
+                $this->assertMatchesRegularExpression('/must be a group account|same type/', $e->getMessage());
             }
         }
         $this->assertNull($this->ledger->accounts()->where('code', '1300')->first());
@@ -239,5 +243,63 @@ class PostingTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->assertSame(1, DB::table('accounting_transfers')->count());
+    }
+
+    public function test_a_parent_with_children_stays_a_group(): void
+    {
+        $this->expectException(ImmutableRecord::class);
+        $this->ledger->account('1000')->update(['is_postable' => true]);
+    }
+
+    public function test_only_assets_and_liabilities_are_revaluable(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->accounting->seedChart($this->ledger, [['code' => '4500', 'name' => 'x', 'type' => 'revenue', 'revaluable' => true]]);
+    }
+
+    public function test_a_ledger_needs_a_saved_owner_and_a_real_start_date(): void
+    {
+        foreach ([
+            fn () => $this->accounting->createLedger('x', 'USD', owner: new \Jd1378\Accounting\Tests\Fixtures\Customer(['name' => 'x'])),
+            fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-02-30'),
+            fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-12-14T23:00:00-05:00'),
+        ] as $create) {
+            try {
+                $create();
+                $this->fail('bad ledger accepted');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function test_an_unknown_currency_is_refused_on_read(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->balance($this->ledger->account('1100'), currency: 'usd');
+    }
+
+    public function test_year_zero_is_not_a_date(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        EntryDraft::forRef('x', '1', 'r', '0000-01-01', 'x');
+    }
+
+    public function test_preview_refuses_what_post_refuses_in_the_draft(): void
+    {
+        foreach ([
+            EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')->increase('1100', 100)->increase('4000', 90),
+            EntryDraft::forRef('x', '2', 'r', '2026-09-10', 'too far ahead')->increase('1100', 100)->increase('4000', 100),
+            EntryDraft::forRef('x', '3', 'r', '2026-03-10', 'bad')->increase('1200', 100)->increase('4000', 100),
+        ] as $draft) {
+            foreach (['preview', 'post'] as $call) {
+                try {
+                    $this->accounting->{$call}($this->ledger, $draft);
+                    $this->fail("{$call} accepted {$draft->description}");
+                } catch (InvalidEntry) {
+                    $this->addToAssertionCount(1);
+                }
+            }
+        }
     }
 }

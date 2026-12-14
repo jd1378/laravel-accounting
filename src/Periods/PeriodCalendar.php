@@ -11,7 +11,11 @@ use Carbon\CarbonImmutable;
  */
 interface PeriodCalendar
 {
-    /** The key of the period containing $date, e.g. "2026-12". */
+    /**
+     * The key of the period containing $date, e.g. "2026-12". $date is a
+     * calendar date: its wall date counts, not its instant (callers pass
+     * UTC midnight of the accounting date).
+     */
     public function key(CarbonImmutable $date): string;
 
     /**

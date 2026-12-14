@@ -2,6 +2,8 @@
 
 namespace Jd1378\Accounting\Reports;
 
+use Jd1378\Accounting\Support\Ints;
+
 final class TrialBalance
 {
     /** @param  list<TrialBalanceRow>  $rows */
@@ -11,12 +13,12 @@ final class TrialBalance
 
     public function totalDebit(): int
     {
-        return array_sum(array_map(fn (TrialBalanceRow $r) => $r->debit(), $this->rows));
+        return Ints::sum(array_map(fn (TrialBalanceRow $r) => $r->debit(), $this->rows));
     }
 
     public function totalCredit(): int
     {
-        return array_sum(array_map(fn (TrialBalanceRow $r) => $r->credit(), $this->rows));
+        return Ints::sum(array_map(fn (TrialBalanceRow $r) => $r->credit(), $this->rows));
     }
 
     /**

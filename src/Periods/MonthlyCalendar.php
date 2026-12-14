@@ -18,6 +18,7 @@ final class MonthlyCalendar implements PeriodCalendar
         }
     }
 
+    /** By the date's own wall date (Y-m), whatever its timezone. */
     public function key(CarbonImmutable $date): string
     {
         return $date->format('Y-m');
@@ -35,7 +36,7 @@ final class MonthlyCalendar implements PeriodCalendar
     {
         [$y, $m] = $this->parse($key);
 
-        return (string) ($m >= $this->fiscalYearStartMonth ? $y : $y - 1);
+        return sprintf('%04d', $m >= $this->fiscalYearStartMonth ? $y : $y - 1);
     }
 
     public function fiscalYearBounds(string $fiscalYear): array

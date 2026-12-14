@@ -125,14 +125,14 @@ class PostgresGuardsTest extends TestCase
     public function test_nothing_is_written_behind_a_close(): void
     {
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
-        $march = $this->accounting->post($this->ledger, $this->sale('S1'))->period_id;
+        $jan = app(PeriodManager::class)->ensure($this->ledger, '2026-01')->getKey();
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
         $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
 
-        $this->assertRefused(fn () => DB::transaction(function () use ($march) {
-            $id = $this->rawEntry('2026-01-15', 1, $march);
+        $this->assertRefused(fn () => DB::transaction(function () use ($jan) {
+            $id = $this->rawEntry('2026-01-15', 1, $jan);
             $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-01-15']);
-        }), 'behind a hard close');
+        }), 'behind a hard close', 'inside a closed period');
         $this->assertRefused(fn () => DB::transaction(function () use ($feb) {
             $id = $this->rawEntry('2026-02-10', 1, $feb);
             $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-02-10']);
@@ -192,7 +192,8 @@ class PostgresGuardsTest extends TestCase
         DB::statement('set transaction isolation level repeatable read');
         DB::select('select 1 from accounting_ledgers limit 1');          // the snapshot starts here
 
-        // Another session withdraws the whole balance and commits.
+        // Another session takes the wallet's balance lock (as a withdrawal
+        // does) and commits.
         $cfg = config('database.connections.pgsql');
         $other = new \PDO("pgsql:host={$cfg['host']};port={$cfg['port']};dbname={$cfg['database']}", $cfg['username'], $cfg['password'],
             [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
@@ -299,14 +300,13 @@ class PostgresGuardsTest extends TestCase
             ->decrease('2150', 600, $this->customer)->decrease('1100', 600));
 
         $account = $this->ledger->account('2150')->getKey();
-        // Exactly what the poster does: claim the lock row, then lock it.
-        // The claim waits on another session's uncommitted claim of the same key.
+        // Exactly what the poster does: one upsert that writes the lock row.
+        // It waits on another session's uncommitted write of the same key.
         $lockOf = fn ($user) => function (\PDO $pdo) use ($account, $user) {
             $key = $user->getMorphClass().':'.$user->getKey();
-            $pdo->exec("insert into accounting_balance_locks (account_id, currency, party_key)
-                values ('{$account}', 'USD', '{$key}') on conflict do nothing");
-            $pdo->exec("select 1 from accounting_balance_locks where account_id = '{$account}'
-                and currency = 'USD' and party_key = '{$key}' for update");
+            $pdo->exec("insert into accounting_balance_locks (account_id, currency, party_key, version)
+                values ('{$account}', 'USD', '{$key}', 1)
+                on conflict (account_id, currency, party_key) do update set version = accounting_balance_locks.version + 1");
         };
         $this->assertSame('55P03', $this->otherSession($lockOf($this->customer)), 'same wallet must wait');
         $this->assertNull($this->otherSession($lockOf($other)), 'another wallet must not wait');
@@ -314,14 +314,15 @@ class PostgresGuardsTest extends TestCase
         DB::commit();
     }
 
-    private function assertRefused(callable $write, string $what = ''): void
+    /** @param  string  $expect  a fragment of the refusal, so another error cannot pass for the guard */
+    private function assertRefused(callable $write, string $what = '', string $expect = ''): void
     {
         try {
             $write();
-        } catch (PDOException) {
+        } catch (PDOException $e) {
             // QueryException (a PDOException) for statement-time guards; a
             // bare PDOException for the deferred check, which fails at COMMIT.
-            $this->addToAssertionCount(1);
+            $this->assertStringContainsString($expect, $e->getMessage(), $what);
 
             return;
         }
@@ -372,5 +373,242 @@ class PostgresGuardsTest extends TestCase
             'credit_account_id' => $this->ledger->account($creditCode)->getKey(),
             'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 100, 'base_amount' => 100, 'kind' => 'normal',
         ]);
+    }
+
+    public function test_truncate_is_refused(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        foreach (['accounting_transfers', 'accounting_period_balances', 'accounting_entries cascade', 'accounting_periods cascade', 'accounting_ledgers cascade'] as $table) {
+            $this->assertRefused(fn () => DB::statement("truncate {$table}"), $table, 'cannot be truncated');
+        }
+        $this->assertSame(100, $this->bal('1100'));
+    }
+
+    public function test_a_stray_certificate_row_does_not_block_the_close(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 300, '2026-02-10'));
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02');
+        DB::table('accounting_period_balances')->insert([
+            'period_id' => $feb->getKey(), 'account_id' => $this->ledger->account('1100')->getKey(), 'currency' => 'USD',
+            'party_key' => 'x:1', 'net_amount' => 1, 'base_debit' => 1, 'base_credit' => 0,
+        ]);
+
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+
+        $this->assertSame(300, $this->bal('1100'));
+        $this->assertSame(0, DB::table('accounting_period_balances')->where('party_key', 'x:1')->count());
+    }
+
+    public function test_an_entry_cannot_reverse_another_ledgers_entry(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $this->accounting->seedChart($other, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $theirs = $this->accounting->post($other, $this->sale('S1'));
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($theirs) {
+            $id = $this->rawEntry('2026-03-10', 1, null, ['reverses_entry_id' => $theirs->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false]);
+            $this->rawTransfer($id, 1, '4000', '1100');
+        }), 'cross-ledger reversal', 'another ledger');
+        $this->accounting->reverse($theirs, 'still reversible by its own ledger');
+    }
+
+    public function test_period_rows_tile_time(): void
+    {
+        app(PeriodManager::class)->ensure($this->ledger, '2026-02');
+
+        $this->assertRefused(fn () => DB::table('accounting_periods')->insert([
+            'id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(), 'key' => 'Q', 'fiscal_year' => '2026',
+            'starts_on' => '2026-02-15', 'ends_before' => '2026-03-15', 'status' => 'open',
+        ]), 'overlapping period', 'overlaps');
+    }
+
+    public function test_a_purge_refuses_new_rows_in_its_ledger(): void
+    {
+        foreach ([
+            'account' => fn () => DB::table('accounting_accounts')->insert(['id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(),
+                'code' => '9000', 'name' => 'x', 'type' => 'asset']),
+            'period' => fn () => DB::table('accounting_periods')->insert(['id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(),
+                'key' => '2031-01', 'fiscal_year' => '2031', 'starts_on' => '2031-01-01', 'ends_before' => '2031-02-01', 'status' => 'open']),
+        ] as $what => $insert) {
+            $this->assertRefused(fn () => DB::transaction(function () use ($insert) {
+                DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
+                $insert();
+            }), $what, 'being purged');
+        }
+    }
+
+    public function test_counters_currencies_and_certificates_stay_sane(): void
+    {
+        DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
+
+        $this->assertRefused(fn () => DB::table('accounting_sequences')->update(['next_value' => -5]), 'negative counter', 'next_value_check');
+        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'EUR')->delete(), 'currency delete', 'permanent');
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('1000')->getKey())
+            ->update(['is_postable' => true]), 'group with children made postable', 'child accounts');
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('4000')->getKey())
+            ->update(['revaluable' => true]), 'revaluable revenue', 'revaluable_check');
+    }
+
+    public function test_a_close_runs_under_read_committed_only(): void
+    {
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        try {
+            $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+            $this->fail('closed under REPEATABLE READ');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('READ COMMITTED', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_posting_whose_period_closed_after_its_snapshot_fails_to_serialize(): void
+    {
+        config(['accounting.numbering.enabled' => false]);
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
+
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        DB::select('select 1 from accounting_ledgers limit 1');          // the snapshot starts here
+        $this->otherConnection()->exec("update accounting_periods set status = 'soft_closed', soft_closed_at = now() where id = '{$feb}'");
+
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
+            $this->fail('posted into a period that closed after the snapshot');
+        } catch (\Illuminate\Database\DeadlockException $e) {
+            $this->assertStringContainsString('40001', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_raw_close_waits_for_an_open_posting(): void
+    {
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
+        DB::beginTransaction();
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+
+        $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+            "update accounting_periods set status = 'closed', entry_count = 0, checksum = '".str_repeat('0', 64)."', closed_at = now() where id = '{$feb}'",
+        )));
+
+        DB::commit();
+    }
+
+    public function test_a_posting_share_locks_the_accounts_it_reads_rules_from(): void
+    {
+        $sql = [];
+        DB::listen(function ($q) use (&$sql) {
+            $sql[] = $q->sql;
+        });
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $read = array_key_first(preg_grep('/from "accounting_accounts" where .*"code" in .* for share/', $sql));
+        $insert = array_key_first(preg_grep('/insert into "accounting_transfers"/', $sql));
+        $this->assertNotNull($read);
+        $this->assertLessThan($insert, $read);
+    }
+
+    public function test_reparenting_share_locks_the_ancestors(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1800', 'name' => 'A', 'type' => 'asset', 'postable' => false],
+            ['code' => '1900', 'name' => 'B', 'type' => 'asset', 'postable' => false],
+        ]);
+        $a = $this->ledger->account('1800')->getKey();
+        $b = $this->ledger->account('1900')->getKey();
+
+        DB::beginTransaction();
+        DB::table('accounting_accounts')->where('id', $b)->update(['parent_id' => $a]);   // uncommitted: B under A
+
+        // A under B would close the loop: it must wait for B's change, not miss it.
+        $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+            "update accounting_accounts set parent_id = '{$b}' where id = '{$a}'",
+        )));
+
+        DB::rollBack();
+    }
+
+    public function test_the_first_balance_lock_of_a_wallet_serializes_under_repeatable_read(): void
+    {
+        config(['accounting.numbering.enabled' => false]);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('2150', 100, $this->customer));
+
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        DB::select('select 1 from accounting_ledgers limit 1');
+        // Another withdrawal creates the wallet's first lock row and commits.
+        $account = $this->ledger->account('2150')->getKey();
+        $key = $this->customer->getMorphClass().':'.$this->customer->getKey();
+        $this->otherConnection()->exec("insert into accounting_balance_locks (account_id, currency, party_key, version) values ('{$account}', 'USD', '{$key}', 1)");
+
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdraw')
+                ->decrease('2150', 80, $this->customer)->decrease('1100', 80));
+            $this->fail('the balance check read a stale snapshot');
+        } catch (\Illuminate\Database\DeadlockException $e) {
+            $this->assertStringContainsString('40001', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_counter_committed_after_the_snapshot_is_never_number_zero(): void
+    {
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        DB::select('select 1 from accounting_ledgers limit 1');
+        $this->otherConnection()->exec("insert into accounting_sequences (ledger_id, series, scope, next_value) values ('{$this->ledger->getKey()}', 'INV', '2026', 2)");
+
+        try {
+            $this->accounting->nextNumber($this->ledger, 'INV', '2026');
+            $this->fail('took a number from an invisible counter');
+        } catch (PDOException $e) {
+            $this->assertStringContainsString('40001', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_hold_outcome_and_a_reversal_of_the_hold_lock_the_placement(): void
+    {
+        $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required'],
+            ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
+        ]);
+        $holds = $this->accounting->holds($this->ledger);
+        $placed = $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
+        $lock = fn (\PDO $pdo) => $pdo->exec("select 1 from accounting_entries where id = '{$placed->getKey()}' for update");
+
+        DB::beginTransaction();
+        $holds->release($withdrawal);
+        $this->assertSame('55P03', $this->otherSession($lock), 'an outcome locks the placement');
+        DB::rollBack();
+
+        DB::beginTransaction();
+        $this->accounting->reverse($placed, 'cancelled');
+        $this->assertSame('55P03', $this->otherSession($lock), 'a reversal locks the placement');
+        DB::rollBack();
+    }
+
+    private function otherConnection(): \PDO
+    {
+        $cfg = config('database.connections.pgsql');
+
+        $pdo = new \PDO("pgsql:host={$cfg['host']};port={$cfg['port']};dbname={$cfg['database']}", $cfg['username'], $cfg['password'],
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+        $pdo->exec("set lock_timeout = '2s'");   // a regression fails the test instead of hanging it
+
+        return $pdo;
     }
 }

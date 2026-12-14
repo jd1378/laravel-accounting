@@ -2,6 +2,8 @@
 
 namespace Jd1378\Accounting\Reports;
 
+use Jd1378\Accounting\Support\Ints;
+
 /** Revenue and expense accounts over a date range, in the base currency. */
 final class IncomeStatement
 {
@@ -13,6 +15,6 @@ final class IncomeStatement
     /** Revenue minus expenses: positive is a profit. */
     public function netIncome(): int
     {
-        return -array_sum(array_map(fn (TrialBalanceRow $r) => $r->net, $this->rows));
+        return Ints::neg(Ints::sum(array_map(fn (TrialBalanceRow $r) => $r->net, $this->rows)));
     }
 }

@@ -86,4 +86,40 @@ class CalendarTest extends TestCase
 
         return new JalaliMonthlyCalendar();
     }
+
+    public function test_fiscal_year_bounds_contain_their_periods(): void
+    {
+        foreach ([new MonthlyCalendar(1), new MonthlyCalendar(7), new JalaliMonthlyCalendar()] as $cal) {
+            $day = CarbonImmutable::parse('2026-01-01', 'UTC');
+            for ($i = 0; $i < 1200; $i += 9) {
+                $d = $day->addDays($i);
+                $key = $cal->key($d);
+                [$start, $end] = $cal->fiscalYearBounds($cal->fiscalYear($key));
+                $this->assertTrue($start->lte($d) && $d->lt($end), get_class($cal)." {$d->toDateString()}");
+            }
+        }
+        $this->assertSame(['2026-07-01', '2027-07-01'], array_map(fn ($d) => $d->toDateString(), (new MonthlyCalendar(7))->fiscalYearBounds('2026')));
+        $this->assertSame(['2026-03-21', '2027-03-21'], array_map(fn ($d) => $d->toDateString(), (new JalaliMonthlyCalendar())->fiscalYearBounds('1405')));
+    }
+
+    public function test_a_fiscal_year_name_round_trips_below_year_1000(): void
+    {
+        $cal = new MonthlyCalendar();
+
+        $this->assertSame('0999', $cal->fiscalYear('0999-03'));
+        $this->assertSame('0999-01-01', $cal->fiscalYearBounds('0999')[0]->toDateString());
+    }
+
+    public function test_malformed_keys_and_years_are_refused(): void
+    {
+        foreach ([fn () => (new MonthlyCalendar())->bounds('2026-13'), fn () => (new MonthlyCalendar())->fiscalYearBounds('26'),
+            fn () => new MonthlyCalendar(13)] as $call) {
+            try {
+                $call();
+                $this->fail('accepted');
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
 }

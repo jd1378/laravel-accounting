@@ -8,7 +8,8 @@ use LogicException;
 /**
  * Turns balanced lines into balanced transfers. Deterministic (the same set
  * of lines always gives the same transfers, whatever order they were written
- * in), integer-only and without multiplication, so it cannot overflow.
+ * in), integer-only and without multiplication. A line of PHP_INT_MIN (whose
+ * negation does not fit) and a balance paired with itself are refused.
  *
  * Per currency, debit lines are matched against credit lines twice:
  *   A. on units: each step moves min(units left) and min(base left);
@@ -29,6 +30,9 @@ final class Pairer
     {
         $byCurrency = [];
         foreach ($lines as $line) {
+            if ($line->amount === PHP_INT_MIN || $line->baseAmount === PHP_INT_MIN) {
+                throw new LogicException('A line amount does not fit a 64-bit integer once negated.');
+            }
             if ($line->amount === 0 && $line->baseAmount === 0) {
                 continue;
             }
@@ -84,6 +88,10 @@ final class Pairer
                 $j++;
                 continue;
             }
+            if ($debits[$i][0]->accountCode === $credits[$j][0]->accountCode && $debits[$i][0]->partyKey() === $credits[$j][0]->partyKey()) {
+                // Callers never put one balance on both sides; a transfer to itself means they did.
+                throw new LogicException("Account {$debits[$i][0]->accountCode} would be paired with itself.");
+            }
             $units = $onUnits ? min($debits[$i][1], $credits[$j][1]) : 0;
             $base = min($debits[$i][2], $credits[$j][2]);
             $debits[$i][1] -= $units;
@@ -110,7 +118,7 @@ final class Pairer
     {
         return implode("\x1f", [
             $l->isDebit() ? '0' : '1', $l->accountCode, $l->partyKey(),
-            sprintf('%020d', abs($l->amount)), sprintf('%020d', abs($l->baseAmount)), $l->memo ?? '',
+            sprintf('%020d', abs($l->amount)), sprintf('%020d', abs($l->baseAmount)), $l->memo ?? '', $l->kind->value,
         ]);
     }
 }

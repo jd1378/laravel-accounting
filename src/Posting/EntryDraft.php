@@ -8,6 +8,7 @@ use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
 use Jd1378\Accounting\Models\Account;
+use Jd1378\Accounting\Support\Dates;
 
 /**
  * An entry before it is posted: one business event, written as lines. Each
@@ -52,6 +53,12 @@ final class EntryDraft
         if ($sourceType === '' || $sourceId === '' || $purpose === '') {
             throw new InvalidArgumentException('An entry needs a source type, source id and purpose.');
         }
+        if (in_array($sourceType, [Poster::REVERSAL_SOURCE, Poster::FISCAL_YEAR_SOURCE, Poster::REVALUATION_SOURCE], true)) {
+            throw new InvalidArgumentException("Source type {$sourceType} is reserved for entries the package builds itself.");
+        }
+        self::fits($sourceType, 100, 'source type');
+        self::fits($sourceId, 128, 'source id');
+        self::fits($purpose, 64, 'purpose');
     }
 
     /**
@@ -131,6 +138,13 @@ final class EntryDraft
 
     public function by(?Model $actor): self
     {
+        if ($actor !== null) {
+            if (! $actor->exists) {
+                throw new InvalidArgumentException('An actor must be a saved model.');
+            }
+            self::fits($actor->getMorphClass(), 100, "actor's morph type");
+            self::fits((string) $actor->getKey(), 64, "actor's key");
+        }
         $this->actor = $actor;
 
         return $this;
@@ -174,25 +188,27 @@ final class EntryDraft
 
     /**
      * What makes two postings "the same": direction, account, currency,
-     * amount, base amount (foreign lines only), party, and the exchange
-     * results; order-insensitive. Date, description, memo and meta are left
-     * out, so a retry after midnight or with reworded text is still a retry.
+     * amount, base amount (foreign lines only), party, the exchange results
+     * and whether it is an adjusting entry; order-insensitive. Date,
+     * description, memo and meta are left out, so a retry after midnight or
+     * with reworded text is still a retry.
      *
      * @internal
      */
     public function fingerprint(string $baseCurrency): string
     {
-        $parts = array_map(fn (DraftLine $l) => implode("\x1f", [
-            $l->increase ? '+' : '-', $l->accountCode, $l->currency ?? $baseCurrency, (string) $l->amount,
-            ($l->currency ?? $baseCurrency) === $baseCurrency ? '' : (string) $l->baseAmount,
-            $l->partyType ?? '', $l->partyId ?? '',
-        ]), $this->lines);
+        // JSON-encoded parts: no field value can imitate a separator.
+        $parts = array_map(fn (DraftLine $l) => json_encode([
+            $l->increase ? '+' : '-', $l->accountCode, $l->currency ?? $baseCurrency, $l->amount,
+            ($l->currency ?? $baseCurrency) === $baseCurrency ? null : $l->baseAmount,
+            $l->partyType, $l->partyId,
+        ], JSON_THROW_ON_ERROR), $this->lines);
         foreach ($this->exchangeResults as [$currency, $base]) {
-            $parts[] = "x\x1f{$currency}\x1f{$base}";
+            $parts[] = json_encode(['x', $currency, $base], JSON_THROW_ON_ERROR);
         }
         sort($parts, SORT_STRING);
 
-        return hash('sha256', 'v2'."\x1e".implode("\x1e", $parts));
+        return hash('sha256', json_encode(['v3', $this->adjusting, $parts], JSON_THROW_ON_ERROR));
     }
 
     private function add(bool $increase, string|Account $account, int $amount, ?Model $party, ?string $currency, ?int $baseAmount, ?string $memo): self
@@ -207,6 +223,10 @@ final class EntryDraft
         if ($party !== null && str_contains($party->getMorphClass(), ':')) {
             // Party balances are keyed "type:id"; a colon in the type would make two parties share a key.
             throw new InvalidArgumentException("A party's morph type cannot contain ':' (got {$party->getMorphClass()}).");
+        }
+        if ($party !== null) {
+            self::fits($party->getMorphClass(), 100, "party's morph type");
+            self::fits((string) $party->getKey(), 64, "party's key");
         }
 
         $this->lines[] = new DraftLine(
@@ -241,12 +261,14 @@ final class EntryDraft
     {
         // The accounting date is a calendar date, not an instant: keep the
         // Y-m-d as written and drop the time.
-        $ymd = $date instanceof DateTimeInterface ? $date->format('Y-m-d') : $date;
-        $parsed = preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) ? CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC') : false;
-        if ($parsed === false || $parsed->format('Y-m-d') !== $ymd) {
-            throw new InvalidArgumentException("Entry date must be Y-m-d (got {$ymd}).");
-        }
+        return Dates::day($date);
+    }
 
-        return $parsed;
+    /** Refused here, not as a database error: the column holds at most $max characters. */
+    private static function fits(string $value, int $max, string $what): void
+    {
+        if (mb_strlen($value) > $max) {
+            throw new InvalidArgumentException("An entry's {$what} has at most {$max} characters.");
+        }
     }
 }

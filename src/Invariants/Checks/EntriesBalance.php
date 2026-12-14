@@ -2,16 +2,19 @@
 
 namespace Jd1378\Accounting\Invariants\Checks;
 
+use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * Every entry has all its transfers and every transfer is well-formed
- * (amounts >= 0, not both zero, base = amount in the base currency, not
- * the same account and party on both sides). On PostgreSQL and MySQL the
- * row rules are CHECK constraints; on SQLite this is the only check.
+ * Every entry has all its transfers (at least one) and every transfer is
+ * well-formed: amounts >= 0, not both zero, the ledger's base currency,
+ * base = amount in the base currency, a party type exactly when a party id,
+ * not the same account and party on both sides, a known kind. On
+ * PostgreSQL and MySQL these are CHECK constraints and foreign keys; on
+ * SQLite this is the only check.
  */
 final class EntriesBalance implements Invariant
 {
@@ -28,7 +31,7 @@ final class EntriesBalance implements Invariant
             ->leftJoin('accounting_transfers as t', 't.entry_id', '=', 'e.id')
             ->where('e.ledger_id', $ledger->getKey())
             ->groupBy('e.id', 'e.transfer_count')
-            ->havingRaw('count(t.id) <> e.transfer_count')
+            ->havingRaw('count(t.id) <> e.transfer_count or e.transfer_count < 1')
             ->selectRaw('e.id as id, e.transfer_count as declared, count(t.id) as n')
             ->limit(1000)
             ->get();
@@ -44,9 +47,14 @@ final class EntriesBalance implements Invariant
                 ->where('t.amount', '<', 0)
                 ->orWhere('t.base_amount', '<', 0)
                 ->orWhere(fn ($q) => $q->where('t.amount', 0)->where('t.base_amount', 0))
+                ->orWhere('t.base_currency', '<>', $ledger->base_currency)
                 ->orWhere(fn ($q) => $q->whereColumn('t.currency', 't.base_currency')->whereColumn('t.amount', '<>', 't.base_amount'))
+                ->orWhereRaw('(t.debit_party_type is null) <> (t.debit_party_id is null)')
+                ->orWhereRaw('(t.credit_party_type is null) <> (t.credit_party_id is null)')
                 ->orWhere(fn ($q) => $q->whereColumn('t.debit_account_id', 't.credit_account_id')
-                    ->whereRaw("coalesce(t.debit_party_id, '') = coalesce(t.credit_party_id, '')")))
+                    ->whereRaw("coalesce(t.debit_party_type, '') = coalesce(t.credit_party_type, '')")
+                    ->whereRaw("coalesce(t.debit_party_id, '') = coalesce(t.credit_party_id, '')"))
+                ->orWhereNotIn('t.kind', array_map(fn (TransferKind $k) => $k->value, TransferKind::cases())))
             ->limit(1000)
             ->pluck('t.id');
         foreach ($bad as $id) {

@@ -3,6 +3,7 @@
 namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
+use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
 use PDOException;
 
@@ -46,5 +47,107 @@ class InvariantsTest extends TestCase
         $this->assertContains('entries_balance', $names);
         $this->assertContains('closed_periods_unchanged', $names);
         $this->artisan('accounting:verify')->assertExitCode(1);
+    }
+
+    public function test_one_account_between_two_party_types_is_not_malformed(): void
+    {
+        $this->accounting->seedChart($this->ledger, [['code' => '2200', 'name' => 'Deposits', 'type' => 'liability', 'parties' => 'optional']]);
+        $invoice = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'I-1']);
+        $this->assertSame((string) $this->customer->getKey(), (string) $invoice->getKey());   // same id, other type
+
+        $this->accounting->post($this->ledger, EntryDraft::forRef('move', '1', 'move', '2026-03-10', 'Move')
+            ->increase('2200', 100, $this->customer)->decrease('2200', 100, $invoice));
+
+        $this->assertSame([], $this->accounting->verify()->breaches);
+    }
+
+    public function test_raw_rows_a_constraint_would_refuse_are_reported_on_sqlite(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these rows itself.');
+        }
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+        $raw = fn (array $row) => DB::table('accounting_transfers')->insert($row + [
+            'entry_id' => $entry->getKey(), 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10',
+            'debit_account_id' => $this->ledger->account('5000')->getKey(), 'credit_account_id' => $this->ledger->account('1100')->getKey(),
+            'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 1, 'base_amount' => 1, 'kind' => 'normal',
+        ]);
+
+        DB::statement('PRAGMA foreign_keys = OFF');
+        try {
+            $raw(['seq' => 2, 'debit_party_type' => 'customer']);                                        // type without id
+            $raw(['seq' => 3, 'currency' => 'EUR', 'base_currency' => 'EUR']);                             // not the ledger's base
+            $raw(['seq' => 4, 'entry_id' => 'NO-SUCH-ENTRY']);                                             // orphan entry
+            $raw(['seq' => 5, 'debit_account_id' => 'NO-SUCH-ACCOUNT']);                                   // orphan account
+            DB::table('accounting_entries')->insert(['id' => (string) \Illuminate\Support\Str::ulid(), 'ledger_id' => $this->ledger->getKey(),
+                'period_id' => $entry->period_id, 'entry_date' => '2026-03-10', 'description' => 'raw', 'source_type' => 'raw',
+                'source_id' => '1', 'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'transfer_count' => 0, 'created_at' => now()]);
+        } finally {
+            DB::statement('PRAGMA foreign_keys = ON');
+        }
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertCount(2, preg_grep('/^entries_balance: transfer \d+ is malformed/', $messages));
+        $this->assertCount(1, preg_grep('/^entries_balance: entry \w+ has 0 of its 0 transfers/', $messages));
+        $this->assertCount(2, preg_grep('/^transfers_match_their_accounts: debit side/', $messages));
+    }
+
+    public function test_a_reversal_that_is_not_an_exact_mirror_is_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('Raw entries need the triggers bypassed.');
+        }
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 100));
+        $id = (string) \Illuminate\Support\Str::ulid();
+        DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $original->period_id,
+            'entry_date' => '2026-03-10', 'description' => 'forged', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
+            'fingerprint' => str_repeat('0', 64), 'transfer_count' => 3, 'reverses_entry_id' => $original->getKey(),
+            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
+        $row = fn (int $seq, string $debit, string $credit) => DB::table('accounting_transfers')->insert([
+            'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'seq' => $seq,
+            'debit_account_id' => $this->ledger->account($debit)->getKey(), 'credit_account_id' => $this->ledger->account($credit)->getKey(),
+            'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 100, 'base_amount' => 100, 'kind' => 'normal',
+        ]);
+        $row(1, '4000', '1100');     // the true mirror
+        $row(2, '5000', '2300');     // plus two rows on other accounts
+        $row(3, '2300', '5000');     // that net to zero
+
+        $this->assertContains('reversals_mirror_originals', array_map(fn ($b) => $b->invariant, $this->accounting->verify()->breaches));
+    }
+
+    public function test_a_period_key_the_calendar_rejects_is_a_breach_not_a_crash(): void
+    {
+        DB::table('accounting_periods')->insert(['id' => (string) \Illuminate\Support\Str::ulid(), 'ledger_id' => $this->ledger->getKey(),
+            'key' => '2030-Q1', 'fiscal_year' => '2030', 'starts_on' => '2030-01-01', 'ends_before' => '2030-04-01', 'status' => 'open']);
+
+        $breaches = $this->accounting->verify()->breaches;
+
+        $this->assertSame(['entries_within_their_period'], array_values(array_unique(array_map(fn ($b) => $b->invariant, $breaches))));
+        $this->assertStringContainsString('not a key of the calendar', $breaches[0]->message);
+    }
+
+    public function test_a_check_that_cannot_load_does_not_hide_the_others(): void
+    {
+        config(['accounting.invariants' => ['App\\NoSuchCheck', \Jd1378\Accounting\Invariants\Checks\EntriesBalance::class]]);
+
+        $breaches = $this->accounting->verify()->breaches;
+
+        $this->assertSame('App\\NoSuchCheck', $breaches[0]->invariant);
+        $this->assertStringStartsWith('check failed', $breaches[0]->message);
+        $this->assertCount(1, $breaches);
+    }
+
+    public function test_verifying_an_unknown_ledger_fails(): void
+    {
+        $this->artisan('accounting:verify', ['--ledger' => ['01HZZZZZZZZZZZZZZZZZZZZZZZ']])->assertExitCode(1);
+        $this->artisan('accounting:verify', ['--ledger' => [$this->ledger->getKey()]])->assertExitCode(0);
+    }
+
+    public function test_a_non_ascii_entry_series_is_gapless(): void
+    {
+        config(['accounting.numbering.series' => 'فاکتور']);
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->assertSame([], $this->accounting->verify()->breaches);
     }
 }

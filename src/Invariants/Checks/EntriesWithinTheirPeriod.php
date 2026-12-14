@@ -30,7 +30,13 @@ final class EntriesWithinTheirPeriod implements Invariant
         $db = AccountingDb::connection();
 
         foreach (Period::query()->where('ledger_id', $ledger->getKey())->get() as $p) {
-            [$start, $end] = $this->calendar->bounds($p->key);
+            try {
+                [$start, $end] = $this->calendar->bounds($p->key);
+            } catch (\InvalidArgumentException) {
+                yield new Breach($this->name(), $ledger->getKey(), "period {$p->key} is not a key of the calendar", ['period' => $p->key]);
+
+                continue;
+            }
             if ($start->toDateString() !== $p->starts_on->toDateString() || $end->toDateString() !== $p->ends_before->toDateString()) {
                 yield new Breach($this->name(), $ledger->getKey(), "period {$p->key} bounds disagree with the calendar", [
                     'period' => $p->key, 'stored' => [$p->starts_on->toDateString(), $p->ends_before->toDateString()],

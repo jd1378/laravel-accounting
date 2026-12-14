@@ -2,7 +2,6 @@
 
 namespace Jd1378\Accounting\Closing;
 
-use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Jd1378\Accounting\Enums\AccountType;
@@ -18,7 +17,9 @@ use Jd1378\Accounting\Posting\ResolvedLine;
 use Jd1378\Accounting\Posting\SystemEntry;
 use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Dates;
 use Jd1378\Accounting\Support\Ints;
+use OverflowException;
 
 /**
  * Period-end adjustments built from balances: foreign-currency revaluation
@@ -42,10 +43,14 @@ final class PeriodEnd
      * balance is the exchange result. The rate stays in your code:
      *
      *   fn (Account $account, string $currency, int $amount): int  // signed in, signed out
+     *
+     * The callback runs under the ledger's exclusive lock, so postings to the
+     * ledger wait for it: have the rates ready, do not fetch them in it.
      */
     public function revalue(Ledger $ledger, DateTimeInterface|string $date, callable $toBaseAmount, ?Model $actor = null): ?Entry
     {
-        $day = self::day($date);
+        $day = Dates::ymd($date);
+        $this->poster->assertNotTooFarAhead($ledger, Dates::day($day));
 
         return $this->locked($ledger, fn () => $this->revalueLocked($ledger, $day, $toBaseAmount, $actor));
     }
@@ -56,6 +61,7 @@ final class PeriodEnd
             ->where('ledger_id', $ledger->getKey())
             ->where('source_type', Poster::REVALUATION_SOURCE)
             ->where('entry_date', '>', $day)
+            ->whereDoesntHave('reversal')   // a reversed one left nothing at target
             ->value('entry_date');
         if ($later !== null) {
             // An earlier revaluation would shift the book values a later one
@@ -63,7 +69,7 @@ final class PeriodEnd
             throw new InvalidEntry("A revaluation dated {$later} exists; revalue on or after it.");
         }
 
-        $exchange = $this->exchangeAccountCode();
+        $exchange = $this->poster->exchangeAccount($ledger)->code;
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('s.ledger_id', $ledger->getKey())
@@ -89,7 +95,7 @@ final class PeriodEnd
             }
             if ($diff !== 0) {
                 $lines[] = new ResolvedLine($r->code, (string) $r->currency, 0, $diff, $r->party_type, $r->party_id, 'Revaluation', TransferKind::Revaluation);
-                $toExchange[$r->currency] = ($toExchange[$r->currency] ?? 0) - $diff;
+                $toExchange[$r->currency] = self::add($toExchange[$r->currency] ?? 0, self::neg($diff));
             }
         }
         // One exchange line per currency: the account never meets itself.
@@ -118,28 +124,39 @@ final class PeriodEnd
     private function closeYearLocked(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor): ?Entry
     {
         $retained = $ledger->account($retainedEarningsCode);
-        if ($retained->type !== AccountType::Equity || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required) {
-            throw new InvalidEntry('Retained earnings must be an equity account open to every currency, without parties.');
+        if ($retained->type !== AccountType::Equity || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required
+            || ! $retained->is_postable || $retained->isArchived()) {
+            throw new InvalidEntry('Retained earnings must be a postable, unarchived equity account open to every currency, without parties.');
         }
 
         [$start, $end] = $this->calendar->fiscalYearBounds($fiscalYear);
         $endDay = $end->toDateString();
+        if (! config('accounting.periods.allow_early_close', false) && $ledger->today()->toDateString() < $endDay) {
+            throw new InvalidEntry("Fiscal year {$fiscalYear} has not ended yet.");
+        }
 
-        // Years close in order: anything still on revenue or expense accounts
-        // from before this year belongs to an earlier, unclosed year. (A year
+        // Years close in order: at the end of every earlier year, revenue and
+        // expense accounts must be empty, or that year was not closed. (A year
         // with nothing to close, e.g. an idle one, needs no closing entry.)
-        $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
-            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
-            ->where('s.ledger_id', $ledger->getKey())
-            ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-            ->where('s.entry_date', '<', $start->toDateString())
-            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
-            ->havingRaw('sum(s.base_amount) <> 0')
-            ->selectRaw('1')
-            ->exists();
-        if ($unclosed) {
-            $previous = (string) ((int) $fiscalYear - 1);
-            throw new InvalidEntry("Close fiscal year {$previous} (and any earlier year) before {$fiscalYear}.");
+        $earlierYears = AccountingDb::connection()->table('accounting_periods')
+            ->where('ledger_id', $ledger->getKey())
+            ->where('starts_on', '<', $start->toDateString())
+            ->distinct()
+            ->pluck('fiscal_year');
+        foreach ($earlierYears->sort()->values() as $year) {
+            $yearEnd = min($this->calendar->fiscalYearBounds((string) $year)[1]->toDateString(), $start->toDateString());
+            $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
+                ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+                ->where('s.ledger_id', $ledger->getKey())
+                ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
+                ->where('s.entry_date', '<', $yearEnd)
+                ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
+                ->havingRaw('sum(s.base_amount) <> 0')
+                ->selectRaw('1')
+                ->exists();
+            if ($unclosed) {
+                throw new InvalidEntry("Close fiscal year {$year} before {$fiscalYear}.");
+            }
         }
         $lastDay = $end->subDay()->toDateString();
 
@@ -159,11 +176,8 @@ final class PeriodEnd
             if ($value === 0) {
                 continue;
             }
-            $lines[] = $this->valueLine($ledger, $r->code, (string) $r->currency, -$value, $r->party_type, $r->party_id);
-            $toRetained[$r->currency] = ($toRetained[$r->currency] ?? 0) + $value;
-            if (! is_int($toRetained[$r->currency])) {
-                throw new InvalidEntry('Year-end totals overflow a 64-bit integer.');
-            }
+            $lines[] = $this->valueLine($ledger, $r->code, (string) $r->currency, self::neg($value), $r->party_type, $r->party_id);
+            $toRetained[$r->currency] = self::add($toRetained[$r->currency] ?? 0, $value);
         }
         foreach ($toRetained as $currency => $value) {
             if ($value !== 0) {
@@ -187,6 +201,7 @@ final class PeriodEnd
     {
         return AccountingDb::connection()->transaction(function () use ($ledger, $work) {
             Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            AccountingDb::assertReadCommitted('Revaluation and the year-end close');
 
             return $work();
         });
@@ -202,15 +217,28 @@ final class PeriodEnd
             $partyType, $partyId, null, TransferKind::Closing);
     }
 
-    private function exchangeAccountCode(): string
+    private static function add(int $a, int $b): int
     {
-        return (string) (config('accounting.exchange.account')
-            ?: throw new InvalidEntry('Revaluation needs accounting.exchange.account configured.'));
+        try {
+            return Ints::add($a, $b);
+        } catch (OverflowException $e) {
+            throw new InvalidEntry('Period-end totals overflow a 64-bit integer.', 0, $e);
+        }
+    }
+
+    private static function neg(int $a): int
+    {
+        try {
+            return Ints::neg($a);
+        } catch (OverflowException $e) {
+            throw new InvalidEntry('Period-end totals overflow a 64-bit integer.', 0, $e);
+        }
     }
 
     /**
      * First run: purpose "$purpose". Later runs, when something is left:
-     * "$purpose:2", "$purpose:3"... An unchanged re-run (or a retry) posts nothing.
+     * "$purpose:2", "$purpose:3"... An unchanged re-run (or a retry) posts
+     * nothing and returns the latest run that still stands (null if none).
      *
      * @param  list<ResolvedLine>  $lines
      */
@@ -224,7 +252,7 @@ final class PeriodEnd
             ->get();
 
         if ($lines === []) {
-            return $previous->last();
+            return $previous->reverse()->first(fn (Entry $e) => ! $e->reversal()->exists());
         }
 
         $n = $previous->count();
@@ -233,22 +261,11 @@ final class PeriodEnd
             $sourceType,
             $sourceId,
             $n === 0 ? $purpose : "{$purpose}:".($n + 1),
-            CarbonImmutable::createFromFormat('!Y-m-d', $day, 'UTC'),
+            Dates::day($day),
             $description,
             lines: $lines,
             adjusting: true,
             actor: $actor,
         ));
-    }
-
-    private static function day(DateTimeInterface|string $d): string
-    {
-        $ymd = $d instanceof DateTimeInterface ? $d->format('Y-m-d') : $d;
-        $parsed = preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) ? CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC') : false;
-        if ($parsed === false || $parsed->format('Y-m-d') !== $ymd) {
-            throw new \InvalidArgumentException("Expected a Y-m-d date (got {$ymd}).");
-        }
-
-        return $ymd;
     }
 }

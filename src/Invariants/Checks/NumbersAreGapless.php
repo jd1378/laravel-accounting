@@ -40,7 +40,8 @@ final class NumbersAreGapless implements Invariant
             $numbered = $db->table('accounting_entries')
                 ->where('ledger_id', $ledger->getKey())
                 // substr, not LIKE: LIKE escaping differs per driver.
-                ->whereRaw('substr(number, 1, ?) = ?', [strlen($prefix), $prefix])
+                // substr counts characters on every driver: so must the length.
+                ->whereRaw('substr(number, 1, ?) = ?', [mb_strlen($prefix), $prefix])
                 ->count();
 
             if ($numbered !== $issued) {

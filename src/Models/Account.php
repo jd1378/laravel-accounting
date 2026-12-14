@@ -11,6 +11,7 @@ use Jd1378\Accounting\Enums\PartyRule;
 use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\Ints;
 
 /**
  * @property string $id
@@ -64,6 +65,10 @@ class Account extends Model
             if ($account->parent_id !== null && ($account->isDirty('parent_id') || ! $account->exists)) {
                 $account->assertValidParent();
             }
+            if ($account->revaluable && ! in_array($account->type, [AccountType::Asset, AccountType::Liability], true)) {
+                // Re-measuring revenue, expenses or equity would bring a closed year's result back.
+                throw new InvalidArgumentException("Account {$account->code}: only asset and liability accounts are revaluable.");
+            }
         });
 
         static::updating(function (Account $account) {
@@ -72,6 +77,9 @@ class Account extends Model
             }
             if ($account->isDirty(['is_postable', 'parties', 'fixed_currency', 'contra', 'never_negative']) && $account->isUsed()) {
                 throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed.");
+            }
+            if ($account->isDirty('is_postable') && $account->is_postable && $account->children()->exists()) {
+                throw new ImmutableRecord("Account {$account->code} has child accounts; a parent stays a group account.");
             }
         });
     }
@@ -108,7 +116,7 @@ class Account extends Model
     /** A debit-positive signed sum as this account's natural balance. */
     public function natural(int $signedSum): int
     {
-        return $this->increasesOnDebit() ? $signedSum : -$signedSum;
+        return $this->increasesOnDebit() ? $signedSum : Ints::neg($signedSum);
     }
 
     /** The parent is a group account of the same ledger and type, and not a descendant. */

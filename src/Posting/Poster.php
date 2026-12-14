@@ -14,6 +14,7 @@ use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Exceptions\InsufficientBalance;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Holds;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
@@ -21,6 +22,7 @@ use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Dates;
 
 /**
  * The single writer of the journal. Lines are checked here for a clear error
@@ -50,7 +52,9 @@ final class Poster
     /**
      * Post a draft. Idempotent on (ledger, source, purpose): posting the same
      * lines again returns the entry already written ($entry->wasRecentlyCreated
-     * is false); different lines under the same key throw IdempotencyConflict.
+     * is true for a fresh write, false for a replay); different lines under
+     * the same key throw IdempotencyConflict. A key stays taken after its
+     * entry is reversed: post the correction under another purpose.
      *
      * Call it inside the transaction that saves the source document, so the
      * document and its entry commit or roll back together.
@@ -69,7 +73,11 @@ final class Poster
         );
     }
 
-    /** What post() would store, without writing. */
+    /**
+     * The lines and transfers post() would store, without writing. It checks
+     * the draft and its accounts, not the period, never_negative balances or
+     * an entry already posted under the same key: post() still can refuse.
+     */
     public function preview(Ledger $ledger, EntryDraft $draft): EntryPreview
     {
         $this->validate($ledger, $draft);
@@ -78,9 +86,14 @@ final class Poster
         return new EntryPreview($lines, self::pairOrRefuse($lines));
     }
 
-    /** @internal for reversal, revaluation and the year-end close */
+    /** @internal for reversal, revaluation and the year-end close; never call it from application code */
     public function postSystem(Ledger $ledger, SystemEntry $entry): Entry
     {
+        self::assertDescription($entry->description);
+        if ($entry->actor !== null && ! $entry->actor->exists) {
+            throw new \InvalidArgumentException('An actor must be a saved model.');
+        }
+
         return $this->idempotently(
             $ledger,
             $entry->sourceType, $entry->sourceId, $entry->purpose,
@@ -92,7 +105,7 @@ final class Poster
                 }
                 $this->assertBalanced($entry->lines);
 
-                return [Pairer::pair($entry->lines), false];
+                return [self::pairOrRefuse($entry->lines), false];
             },
             $entry->date, $entry->description, $entry->adjusting, $entry->actor, null,
         );
@@ -101,10 +114,12 @@ final class Poster
     /**
      * Correct an entry by posting its exact mirror: every transfer with its
      * sides swapped. Dated on the original's date while that period is open,
-     * else today in the ledger's timezone; an explicit $date overrides.
-     * Idempotent: reversing twice returns the same reversal. A reversal may
-     * take a never_negative balance below zero: the books must be able to
-     * say what really happened, and the invariant check reports it.
+     * else today in the ledger's timezone; an explicit $date (Y-m-d, within
+     * max_future_days) overrides. Idempotent: reversing twice returns the
+     * same reversal. A hold's placement is not reversed while its outcome
+     * stands (reverse the outcome first). A reversal may take a
+     * never_negative balance below zero: the books must be able to say what
+     * really happened, and the invariant check reports it.
      */
     public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
     {
@@ -124,9 +139,15 @@ final class Poster
 
         if ($date === null) {
             $originalDay = $original->entry_date->toDateString();
-            $date = $this->periods->isOpenOn($ledger, $originalDay) ? $originalDay : $ledger->today();
+            $day = Dates::day($this->periods->isOpenOn($ledger, $originalDay) ? $originalDay : $ledger->today());
+        } else {
+            $day = Dates::day($date);
+            $this->assertNotTooFarAhead($ledger, $day);
         }
-        $day = $date instanceof DateTimeInterface ? $date->format('Y-m-d') : $date;
+        $description = "Reversal of {$label}: ".trim($reason);
+        if (mb_strlen($description) > 500) {
+            throw new CannotReverse('A reversal description has at most 500 characters; shorten the reason.');
+        }
 
         $codes = Account::query()->whereKey(
             $original->transfers->flatMap(fn ($t) => [$t->debit_account_id, $t->credit_account_id])->unique()->all()
@@ -144,8 +165,8 @@ final class Poster
             self::REVERSAL_SOURCE,
             (string) $original->getKey(),
             'reversal',
-            CarbonImmutable::createFromFormat('!Y-m-d', $day, 'UTC'),
-            "Reversal of {$label}: ".trim($reason),
+            $day,
+            $description,
             transfers: $mirror,
             adjusting: $original->is_adjustment,
             actor: $actor,
@@ -154,7 +175,8 @@ final class Poster
     }
 
     /**
-     * @param  callable(Ledger): array{0: list<PairedTransfer>, 1: bool}  $build  transfers, and whether never_negative applies
+     * @param  callable(Ledger): array{0: list<PairedTransfer>, 1: bool}  $build  transfers, and whether it is an ordinary
+     *                                                                     posting (never_negative and max_line_amount apply)
      * @param  array<string, mixed>|null  $meta
      */
     private function idempotently(
@@ -198,14 +220,16 @@ final class Poster
         // Lock order: ledger (shared), then the number counter, then the
         // period, then balance locks.
         $ledger = $this->periods->lockForPosting($ledger);
-        [$transfers, $guardBalances] = $build($ledger);
+        [$transfers, $ordinary] = $build($ledger);
         if ($transfers === []) {
             throw new InvalidEntry('An entry needs at least one transfer.');
         }
         if (count($transfers) > self::MAX_TRANSFERS) {
             throw new InvalidEntry('An entry has at most '.self::MAX_TRANSFERS.' transfers; split it.');
         }
-        $max = config('accounting.posting.max_line_amount');
+        // A typo guard on what callers write; reversals, revaluations and
+        // closes only restate amounts already in the books.
+        $max = $ordinary ? config('accounting.posting.max_line_amount') : null;
         foreach ($transfers as $t) {
             if ($max !== null && $t->baseAmount > (int) $max) {
                 throw new InvalidEntry("Base amount {$t->baseAmount} exceeds the configured maximum ({$max}).");
@@ -217,13 +241,17 @@ final class Poster
             $codes[$t->debit->accountCode] = true;
             $codes[$t->credit->accountCode] = true;
         }
-        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', array_keys($codes))->get()->keyBy('code');
+        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', array_keys($codes))->sharedLock()->get()->keyBy('code');
 
-        $reversed = null;
         if ($reverses !== null) {
-            $reversed = Entry::query()->whereKey($reverses)->first();
+            // Locked: a hold outcome posting at the same time locks the
+            // placement too, so the check below cannot miss it.
+            $reversed = Entry::query()->whereKey($reverses)->lockForUpdate()->first();
             if ($reversed === null || $reversed->ledger_id !== $ledger->getKey()) {
                 throw new CannotReverse('The entry to reverse does not exist in this ledger.');
+            }
+            if ($reversed->purpose === Holds::PLACE && Holds::standingOutcome($reversed) !== null) {
+                throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
             }
         }
 
@@ -237,7 +265,7 @@ final class Poster
 
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
-        $guarded = $guardBalances ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
+        $guarded = $ordinary ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
 
         $db = AccountingDb::connection();
         $entryId = (string) Str::ulid();
@@ -303,7 +331,10 @@ final class Poster
             }
         }
 
-        return Entry::query()->findOrFail($entryId);
+        $entry = Entry::query()->findOrFail($entryId);
+        $entry->wasRecentlyCreated = true;
+
+        return $entry;
     }
 
     /**
@@ -332,14 +363,16 @@ final class Poster
         ksort($keys, SORT_STRING);
 
         $db = AccountingDb::connection();
+        $version = $db->raw($db->getQueryGrammar()->wrap('accounting_balance_locks.version').' + 1');
         foreach ($keys as [$account, $currency, $partyType, $partyId]) {
             $key = ['account_id' => $account->getKey(), 'currency' => $currency, 'party_key' => $partyId === null ? '' : "{$partyType}:{$partyId}"];
-            $db->table('accounting_balance_locks')->insertOrIgnore($key);
-            // An UPDATE, not SELECT ... FOR UPDATE: under REPEATABLE READ a
-            // concurrent withdrawal that committed after this snapshot makes it
-            // fail with a serialization error (retry) instead of letting the
-            // balance check below read a stale snapshot.
-            $db->table('accounting_balance_locks')->where($key)->increment('version');
+            // One upsert that always writes the row, never SELECT ... FOR
+            // UPDATE or ON CONFLICT DO NOTHING: under REPEATABLE READ a
+            // concurrent withdrawal that committed after this snapshot (even
+            // the one that created the row) makes it fail with a serialization
+            // error (retry) instead of letting the check below read a stale
+            // balance.
+            $db->table('accounting_balance_locks')->upsert($key + ['version' => 1], array_keys($key), ['version' => $version]);
         }
 
         return array_values($keys);
@@ -367,7 +400,10 @@ final class Poster
         $baseCurrency = $ledger->base_currency;
         $exchangeCode = config('accounting.exchange.account');
         $codes = array_unique(array_map(fn (DraftLine $l) => $l->accountCode, $draft->lines()));
-        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', $codes)->get()->keyBy('code');
+        // FOR SHARE: a concurrent change of an account's rules (allowed only
+        // while it has no transfers) waits for this posting, which then sees
+        // the rules it was posted under, and the database refuses the change.
+        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', $codes)->sharedLock()->get()->keyBy('code');
 
         $lines = [];
         $seen = [];
@@ -450,7 +486,7 @@ final class Poster
                     .'or record a realized difference with ->exchangeGain() / ->exchangeLoss().',
                 );
             }
-            $lines[] = new ResolvedLine($this->exchangeAccount($ledger)->code, (string) $currency, -$g['amount'], -$g['base'], null, null,
+            $lines[] = new ResolvedLine($this->exchangeAccount($ledger)->code, (string) $currency, self::neg($g['amount']), self::neg($g['base']), null, null,
                 $g['amount'] === 0 ? 'Currency rounding' : 'Currency exchange',
                 $g['amount'] === 0 ? TransferKind::Rounding : TransferKind::Exchange);
         }
@@ -460,7 +496,9 @@ final class Poster
 
     /**
      * One exchange-account line per currency, so the account never meets
-     * itself in a transfer.
+     * itself in a transfer. An explicit exchange result in a currency whose
+     * units also move is folded into that currency's exchange row (kind
+     * exchange): only its base amount, never its cause, survives there.
      *
      * @param  list<ResolvedLine>  $lines
      * @return list<ResolvedLine>
@@ -479,8 +517,8 @@ final class Poster
             }
             $m = $merged[$l->currency] ?? ['amount' => 0, 'base' => 0, 'result' => false];
             $merged[$l->currency] = [
-                'amount' => $m['amount'] + $l->amount,
-                'base' => $m['base'] + $l->baseAmount,
+                'amount' => self::add($m['amount'], $l->amount),
+                'base' => self::add($m['base'], $l->baseAmount),
                 'result' => $m['result'] || $l->kind === TransferKind::ExchangeResult,
             ];
         }
@@ -549,8 +587,8 @@ final class Poster
         }
     }
 
-    /** The configured exchange account, checked to be usable for every currency. */
-    private function exchangeAccount(Ledger $ledger): Account
+    /** The configured exchange account, checked to be usable for every currency. @internal */
+    public function exchangeAccount(Ledger $ledger): Account
     {
         $code = (string) (config('accounting.exchange.account')
             ?: throw new InvalidEntry('This entry needs accounting.exchange.account configured.'));
@@ -561,6 +599,15 @@ final class Poster
         }
 
         return $account;
+    }
+
+    private static function neg(int $a): int
+    {
+        if ($a === PHP_INT_MIN) {
+            throw new InvalidEntry('Amounts overflow a 64-bit integer.');
+        }
+
+        return -$a;
     }
 
     private static function add(int $a, int $b): int
@@ -575,20 +622,30 @@ final class Poster
 
     private function validate(Ledger $ledger, EntryDraft $draft): void
     {
-        if (trim($draft->description) === '' || mb_strlen(trim($draft->description)) > 500) {
-            throw new InvalidEntry('An entry needs a description of at most 500 characters.');
-        }
+        self::assertDescription($draft->description);
         foreach ($draft->lines() as $line) {
             if ($line->memo !== null && mb_strlen($line->memo) > 500) {
                 throw new InvalidEntry('A line memo has at most 500 characters.');
             }
         }
+        $this->assertNotTooFarAhead($ledger, $draft->date);
+    }
 
+    private static function assertDescription(string $description): void
+    {
+        if (trim($description) === '' || mb_strlen(trim($description)) > 500) {
+            throw new InvalidEntry('An entry needs a description of at most 500 characters.');
+        }
+    }
+
+    /** max_future_days, for every date a caller chooses. @internal */
+    public function assertNotTooFarAhead(Ledger $ledger, CarbonImmutable $date): void
+    {
         $maxFuture = config('accounting.posting.max_future_days');
         if ($maxFuture !== null) {
             $limit = CarbonImmutable::parse($ledger->today()->toDateString(), 'UTC')->addDays((int) $maxFuture);
-            if ($draft->date->gt($limit)) {
-                throw new InvalidEntry("Entry date {$draft->date->toDateString()} is more than {$maxFuture} days ahead.");
+            if ($date->gt($limit)) {
+                throw new InvalidEntry("Entry date {$date->toDateString()} is more than {$maxFuture} days ahead.");
             }
         }
     }

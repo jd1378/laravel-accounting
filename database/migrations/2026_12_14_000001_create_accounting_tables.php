@@ -134,7 +134,7 @@ return new class extends Migration
             $t->string('description', 500);
             // Idempotency key: one entry per (source document, purpose).
             $t->string('source_type', 100);
-            $t->string('source_id', 64);
+            $t->string('source_id', 128);     // fits a 0x-prefixed 32-byte hash
             $t->string('purpose', 64);
             // sha256 of the resolved lines, to tell a replay from a conflict.
             $t->char('fingerprint', 64);
@@ -160,6 +160,7 @@ return new class extends Migration
             $t->unique(['id', 'ledger_id', 'entry_date']); // target of transfers' entry FK
             $t->unique(['id', 'is_reversal']);             // target of the reversal FK
             $t->index(['ledger_id', 'entry_date', 'id']);
+            $t->index('period_id');                        // close certificates, roll-forward checks
         });
         $schema->table('accounting_entries', function (Blueprint $t) {
             $t->foreign(['reverses_entry_id', 'reversed_is_reversal'], 'accounting_entries_reverses_fk')
@@ -238,7 +239,8 @@ return new class extends Migration
                     OR (reverses_entry_id IS NOT NULL AND is_reversal AND reversed_is_reversal = false)),
                 ADD CONSTRAINT accounting_entries_transfer_count_check CHECK (transfer_count >= 1)');
             $db->statement("ALTER TABLE accounting_accounts
-                ADD CONSTRAINT accounting_accounts_parties_check CHECK (parties IN ('none', 'optional', 'required'))");
+                ADD CONSTRAINT accounting_accounts_parties_check CHECK (parties IN ('none', 'optional', 'required')),
+                ADD CONSTRAINT accounting_accounts_revaluable_check CHECK (NOT revaluable OR type IN ('asset', 'liability'))");
         }
 
         // Each transfer seen from each side: the signed, debit-positive view

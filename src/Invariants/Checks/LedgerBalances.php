@@ -8,7 +8,12 @@ use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
 
-/** The ledger's sides sum to zero in base amounts and in every currency (the trial balance balances). */
+/**
+ * The sides view every report reads sums to zero in base amounts and in
+ * every currency, so every report sees balanced books. Stored rows balance
+ * by construction (EntriesBalance checks them): this catches a view or a
+ * reader that no longer sees each transfer from both sides.
+ */
 final class LedgerBalances implements Invariant
 {
     public function name(): string
@@ -25,7 +30,7 @@ final class LedgerBalances implements Invariant
             ->get();
         $base = 0;
         foreach ($rows as $r) {
-            $base += Ints::fromDb($r->base);
+            $base = Ints::add($base, Ints::fromDb($r->base));
             if (Ints::fromDb($r->amount) !== 0) {
                 yield new Breach($this->name(), $ledger->getKey(), "ledger does not balance in {$r->currency}", ['currency' => $r->currency]);
             }

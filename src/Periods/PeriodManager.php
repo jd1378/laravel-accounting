@@ -5,6 +5,7 @@ namespace Jd1378\Accounting\Periods;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\PeriodClosed;
 use Jd1378\Accounting\Exceptions\PeriodNotClosable;
@@ -72,7 +73,8 @@ final class PeriodManager
     /** Whether an ordinary (non-adjustment) entry may be dated $day. */
     public function isOpenOn(Ledger $ledger, string $day): bool
     {
-        return $this->lockedThrough($ledger) <= $day;
+        return ($ledger->starts_on === null || $ledger->starts_on->toDateString() <= $day)
+            && $this->lockedThrough($ledger) <= $day;
     }
 
     /**
@@ -80,10 +82,19 @@ final class PeriodManager
      * outside posting transactions (e.g. a monthly job): postings then only
      * read period rows, and two transactions that each post into several
      * new periods cannot deadlock on each other's uncommitted period rows.
+     * Periods before the books start or behind a close are skipped: nothing
+     * can post there, and an open row there would block later closes.
      */
     public function ensureRange(Ledger $ledger, CarbonImmutable $from, CarbonImmutable $to): void
     {
-        $key = $this->calendar->key($from);
+        if ($from->toDateString() > $to->toDateString()) {
+            throw new InvalidArgumentException("Period range starts after it ends ({$from->toDateString()} > {$to->toDateString()}).");
+        }
+        $first = max($from->toDateString(), $ledger->starts_on?->toDateString() ?? '', $this->lockedThrough($ledger));
+        if ($first > $to->toDateString()) {
+            return;
+        }
+        $key = $this->calendar->key(CarbonImmutable::parse($first, 'UTC'));
         $last = $this->calendar->key($to);
         while (true) {
             $this->ensure($ledger, $key);
@@ -220,6 +231,16 @@ final class PeriodManager
         if (! config('accounting.periods.sequential_close', true)) {
             return;
         }
+        // A month nobody posted in has no row yet; give every period between
+        // the books' start (or first period) and this one a row, so an
+        // earlier open month cannot be skipped by its absence.
+        $first = substr((string) Period::query()->where('ledger_id', $ledger->getKey())->min('starts_on'), 0, 10);
+        if ($ledger->starts_on !== null && $ledger->starts_on->toDateString() < $first) {
+            $first = $ledger->starts_on->toDateString();
+        }
+        if ($first < $period->starts_on->toDateString()) {
+            $this->ensureRange($ledger, CarbonImmutable::parse($first, 'UTC'), $period->starts_on->subDay());
+        }
         $earlier = Period::query()
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $blocking))
@@ -248,7 +269,11 @@ final class PeriodManager
 
             $this->assertEnded($ledger, $period);
             $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open, PeriodStatus::SoftClosed], 'Close');
+            AccountingDb::assertReadCommitted('A hard close');
 
+            // Rows a raw writer left in a period that is not closed yet are
+            // no certificate: replace them with the real one.
+            AccountingDb::connection()->table('accounting_period_balances')->where('period_id', $period->getKey())->delete();
             $certificate = $this->certify($period);
 
             foreach ($certificate->totals as $key2 => [$net, $baseDebit, $baseCredit]) {

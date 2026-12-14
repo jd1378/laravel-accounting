@@ -2,8 +2,10 @@
 
 namespace Jd1378\Accounting\Tests\Unit;
 
+use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Posting\Pairer;
 use Jd1378\Accounting\Posting\ResolvedLine;
+use LogicException;
 use PHPUnit\Framework\TestCase;
 
 class PairerTest extends TestCase
@@ -100,5 +102,41 @@ class PairerTest extends TestCase
         }
 
         return $out;
+    }
+
+    public function test_lines_it_cannot_store_are_refused(): void
+    {
+        foreach ([
+            'opposite directions' => [new ResolvedLine('A', 'USD', 5, -5), new ResolvedLine('B', 'USD', -5, 5)],
+            'unbalanced' => [new ResolvedLine('A', 'USD', 5, 5), new ResolvedLine('B', 'USD', -4, -4)],
+            'paired with itself' => [new ResolvedLine('A', 'USD', 5, 5), new ResolvedLine('A', 'USD', -5, -5)],
+            'PHP_INT_MIN' => [new ResolvedLine('A', 'USD', PHP_INT_MAX, PHP_INT_MAX), new ResolvedLine('B', 'USD', 1, 1),
+                new ResolvedLine('C', 'USD', PHP_INT_MIN, PHP_INT_MIN)],
+        ] as $what => $lines) {
+            try {
+                Pairer::pair($lines);
+                $this->fail("paired lines with {$what}");
+            } catch (LogicException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function test_one_account_pairs_between_two_parties(): void
+    {
+        $t = Pairer::pair([new ResolvedLine('2150', 'USD', 5, 5, 'user', '1'), new ResolvedLine('2150', 'USD', -5, -5, 'user', '2')]);
+
+        $this->assertSame([['user:1', 'user:2']], array_map(fn ($p) => [$p->debit->partyKey(), $p->credit->partyKey()], $t));
+    }
+
+    public function test_lines_differing_only_in_kind_pair_the_same_whatever_their_order(): void
+    {
+        $lines = [
+            new ResolvedLine('1000', 'USD', 100, 100), new ResolvedLine('1000', 'USD', 100, 100, kind: TransferKind::Exchange),
+            new ResolvedLine('2000', 'USD', -100, -100), new ResolvedLine('3000', 'USD', -100, -100),
+        ];
+        $shape = fn (array $ts) => array_map(fn ($p) => [$p->debit->accountCode, $p->credit->accountCode, $p->kind->value], $ts);
+
+        $this->assertSame($shape(Pairer::pair($lines)), $shape(Pairer::pair([$lines[1], $lines[0], $lines[2], $lines[3]])));
     }
 }

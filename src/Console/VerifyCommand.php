@@ -21,6 +21,14 @@ class VerifyCommand extends Command
     {
         $ids = (array) $this->option('ledger');
         $ledgers = $ids === [] ? null : Ledger::query()->whereKey($ids)->get();
+        $missing = $ledgers === null ? [] : array_values(array_diff($ids, $ledgers->modelKeys()));
+        if ($missing !== []) {
+            // A typo or a purged ledger must not turn the check into a silent pass.
+            $this->error('No such ledger: '.implode(', ', $missing));
+            Log::error('accounting.invariants unknown ledger', ['ledger_ids' => $missing]);
+
+            return self::FAILURE;
+        }
 
         $report = $accounting->verify($ledgers);
 

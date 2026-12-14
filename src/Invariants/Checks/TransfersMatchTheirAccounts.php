@@ -8,9 +8,9 @@ use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * Every side of every transfer agrees with its account: same ledger,
- * postable, the account's fixed currency, and its party rule. A
- * cross-ledger side is a tenant leak.
+ * Every side of every transfer has its entry and its account and agrees
+ * with that account: same ledger, postable, the account's fixed currency,
+ * and its party rule. A cross-ledger side is a tenant leak.
  */
 final class TransfersMatchTheirAccounts implements Invariant
 {
@@ -22,11 +22,13 @@ final class TransfersMatchTheirAccounts implements Invariant
     public function check(Ledger $ledger): iterable
     {
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
-            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
-            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
+            ->leftJoin('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->leftJoin('accounting_entries as e', 'e.id', '=', 's.entry_id')
             ->where('s.ledger_id', $ledger->getKey())
             ->where(fn ($q) => $q
-                ->whereColumn('a.ledger_id', '<>', 's.ledger_id')
+                ->whereNull('a.id')
+                ->orWhereNull('e.id')
+                ->orWhereColumn('a.ledger_id', '<>', 's.ledger_id')
                 ->orWhereColumn('e.ledger_id', '<>', 's.ledger_id')
                 ->orWhereColumn('e.entry_date', '<>', 's.entry_date')
                 ->orWhere('a.is_postable', false)

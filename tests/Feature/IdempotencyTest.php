@@ -4,6 +4,8 @@ namespace Jd1378\Accounting\Tests\Feature;
 
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Posting\EntryDraft;
+use Jd1378\Accounting\Posting\Poster;
+use Jd1378\Accounting\Tests\Fixtures\Customer;
 use Jd1378\Accounting\Tests\Fixtures\Invoice;
 use Jd1378\Accounting\Tests\TestCase;
 
@@ -67,5 +69,75 @@ class IdempotencyTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         EntryDraft::for(new Invoice(['number' => 'X']), 'issue', '2026-03-10', 'x');
+    }
+
+    public function test_a_fresh_post_says_it_was_just_written(): void
+    {
+        $first = $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->assertTrue($first->wasRecentlyCreated);
+        $this->assertFalse($this->accounting->post($this->ledger, $this->sale('S1'))->wasRecentlyCreated);
+    }
+
+    public function test_a_retry_as_an_adjusting_entry_is_a_conflict(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->expectException(IdempotencyConflict::class);
+        $this->accounting->post($this->ledger, $this->sale('S1')->asAdjustingEntry());
+    }
+
+    public function test_package_source_types_are_reserved(): void
+    {
+        foreach ([Poster::REVERSAL_SOURCE, Poster::FISCAL_YEAR_SOURCE, Poster::REVALUATION_SOURCE] as $type) {
+            try {
+                EntryDraft::forRef($type, 'x', 'issue', '2026-03-10', 'x');
+                $this->fail("{$type} accepted");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('reserved', $e->getMessage());
+            }
+        }
+    }
+
+    public function test_keys_are_checked_against_their_columns(): void
+    {
+        // A 0x-prefixed 32-byte chain hash fits.
+        $hash = '0x'.str_repeat('a', 64);
+        $entry = $this->accounting->post($this->ledger, EntryDraft::forRef('chain_tx', $hash, 'settle', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('4000', 100));
+        $this->assertSame($hash, $entry->source_id);
+
+        foreach ([
+            fn () => EntryDraft::forRef('chain_tx', str_repeat('a', 129), 'settle', '2026-03-10', 'x'),
+            fn () => EntryDraft::forRef('chain_tx', 'x', str_repeat('p', 65), '2026-03-10', 'x'),
+            fn () => EntryDraft::forRef(str_repeat('t', 101), 'x', 'settle', '2026-03-10', 'x'),
+        ] as $draft) {
+            try {
+                $draft();
+                $this->fail('over-long key accepted');
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('at most', $e->getMessage());
+            }
+        }
+    }
+
+    public function test_a_field_cannot_imitate_another_line_in_the_fingerprint(): void
+    {
+        $party = fn (string $key) => tap(new Customer, function (Customer $c) use ($key) {
+            $c->id = $key;
+            $c->exists = true;
+        });
+        $a = EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
+            ->increase('1100', 100, $party('7'))->decrease('1200', 100);
+        $b = EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
+            ->increase('1100', 100, $party("7\x1e-\x1f1200\x1fUSD\x1f100\x1f\x1f\x1f"));
+
+        $this->assertNotSame($a->fingerprint('USD'), $b->fingerprint('USD'));
+    }
+
+    public function test_an_actor_must_be_saved(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->sale('S1')->by(new Customer(['name' => 'not saved']));
     }
 }

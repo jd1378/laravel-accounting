@@ -41,7 +41,7 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
 
     public function fiscalYear(string $key): string
     {
-        return (string) $this->parse($key)[0];
+        return sprintf('%04d', $this->parse($key)[0]);
     }
 
     public function fiscalYearBounds(string $fiscalYear): array

@@ -5,6 +5,7 @@ namespace Jd1378\Accounting\Currencies;
 use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Currency;
+use Jd1378\Accounting\Support\AccountingDb;
 
 /**
  * The currencies a ledger may use. Exchange rates are not kept here: the
@@ -17,11 +18,13 @@ final class CurrencyBook
 
     /**
      * Define a currency (idempotent): the decimals of its minor unit, the unit
-     * amounts are stored in. At most 8; never changes once defined.
+     * amounts are stored in. At most 8; never changes once defined, and a
+     * defined currency is never deleted. $name is kept from the first
+     * definition.
      */
     public function define(string $code, int $decimals, ?string $name = null): Currency
     {
-        if (! preg_match('/^[A-Z0-9]{2,10}$/', $code)) {
+        if (! preg_match('/\A[A-Z0-9]{2,10}\z/', $code)) {
             throw new InvalidArgumentException("Currency code must be 2-10 upper-case letters or digits (got {$code}).");
         }
         if ($decimals < 0 || $decimals > 8) {
@@ -38,7 +41,14 @@ final class CurrencyBook
 
     public function decimals(string $code): int
     {
-        return $this->decimals[$code] ??= Currency::query()->whereKey($code)->value('decimals')
+        if (isset($this->decimals[$code])) {
+            return $this->decimals[$code];
+        }
+        $decimals = Currency::query()->whereKey($code)->value('decimals')
             ?? throw new InvalidEntry("Unknown currency {$code}; define it first.");
+        // Cached once committed: a definition that rolls back is forgotten.
+        AccountingDb::connection()->afterCommit(fn () => $this->decimals[$code] = (int) $decimals);
+
+        return (int) $decimals;
     }
 }

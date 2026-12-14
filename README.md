@@ -3,7 +3,7 @@
 A double-entry accounting core for Laravel. It is designed so that the books cannot silently go wrong:
 
 - **One way to write**: each line says an account goes **up** or **down**. The ledger knows each account's type, decides debit or credit, and refuses an entry that does not balance, showing you the journal it would have made.
-- **Balanced rows**: entries are stored as transfers, each moving one positive amount from one account to another, so every stored row balances by construction (TigerBeetle's model, with an entry header). Row CHECKs and composite foreign keys enforce it on any database; PostgreSQL triggers add completeness at commit, append-only and account rules.
+- **Balanced rows**: entries are stored as transfers, each moving one positive amount from one account to another, so every stored row balances by construction (TigerBeetle's model, with an entry header). Row CHECKs (PostgreSQL, MySQL) and composite foreign keys (every database) enforce it; on SQLite the invariant checker covers the CHECKs. PostgreSQL triggers add completeness at commit, append-only and account rules.
 - **Idempotent posting**: one entry per `(source document, purpose)`. A retry returns the existing entry; a conflicting replay is refused.
 - **Soft and hard period close**: a soft close lets only adjusting entries in and can be reopened. A hard close is final and stores a certificate. A lock protocol keeps postings and closes from racing, and nothing can be dated behind the last close.
 - **Several currencies, integers only**: each row records how much of its currency it moves and what that is worth in the ledger's base currency. Exchanges go through an exchange account automatically. Your code converts; the ledger never sees a decimal or a rate.
@@ -77,7 +77,8 @@ Accounting::post($ledger, EntryDraft::for($invoice, 'payment', today(), "Payment
 Accounting::preview($ledger, $draft)->journal();   // ['Dr 1200 11000 USD (base 11000) [customer:7]', 'Cr 4000 ...']
 
 // Correct a mistake (never edit): the exact mirror, dated on the original's
-// date while its period is open, else today.
+// date while its period is open, else today. The original keeps its key:
+// post the corrected entry under another purpose (e.g. 'issue-2').
 Accounting::reverse($entry, 'Wrong customer', auth()->user());
 
 // Read
@@ -99,9 +100,11 @@ Allocation::split(1_000, [3, 3, 3]);   // [334, 333, 333]
 
 Amounts are **positive integers in minor units** (cents for USD, rials for IRR); `increase()` and `decrease()` give them their direction. "Up" means what it says for every account type: an asset you have more of, a liability you owe more of, revenue you earned more of. A contra account (`'contra' => true`, e.g. sales returns or accumulated depreciation) goes up on the opposite side of its type.
 
-There is no `debit()` / `credit()`: one way to write leaves one way to be wrong, and an unbalanced entry is refused with its journal in the message. An account cannot go both up and down in one entry (net it into one line).
+There is no `debit()` / `credit()`: one way to write leaves one way to be wrong, and an unbalanced entry is refused with its journal in the message. An account cannot go both up and down in one entry for the same currency and party (net it into one line); moving money between two parties of one account is fine.
 
-Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException`, or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. See ARCHITECTURE.md.
+`post()` returns the entry with `wasRecentlyCreated` true when it was just written and false for a replay. `preview()` checks the draft and its accounts only: the period, `never_negative` balances and an existing entry under the same key are checked by `post()`.
+
+Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException` (also a serialization failure under REPEATABLE READ), or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. Hard close, revaluation and the year-end close refuse to run under any other level. See ARCHITECTURE.md.
 
 ### Closing periods and years
 
@@ -122,7 +125,7 @@ Accounting::postYearEndClose($ledger, '2026', retainedEarnings: '3900', actor: a
 Accounting::hardClosePeriod($ledger, '2026-11', auth()->user());
 ```
 
-Years close in order (`postYearEndClose` refuses a year whose predecessor is unclosed), and a year-end close is never reversed: post the adjustment and run `postYearEndClose` again.
+A year closes only after it ends, years close in order (`postYearEndClose` refuses a year while an earlier one is unclosed), and a year-end close is never reversed: post the adjustment and run `postYearEndClose` again. Periods close in order too: a month nobody posted in still has to be closed before a later one.
 
 ### Several currencies
 
@@ -171,18 +174,18 @@ Accounting::balance($ledger->account('2150'), party: $user)->amount;   // USDT o
 Accounting::baseBalance($ledger->account('7900'));                     // exchange result in USD
 ```
 
-Every entry balances in the base currency and in each currency on its own. Your lines must balance in base amounts (conversion rounding of 1 per foreign line is absorbed onto the exchange account), so a mistyped base amount is refused rather than booked as exchange profit. The exchange account is never written directly.
+Every entry balances in the base currency and in each currency on its own. Your lines must balance in base amounts (conversion rounding of 1 per foreign line is absorbed onto the exchange account), so a mistyped base amount is refused rather than booked as exchange profit. Units unbalanced in two currencies whose base amounts balance are an exchange at the rate those amounts state: check `preview()` when that is not what you meant. The exchange account is never written directly. Only asset and liability accounts can be `revaluable`.
 
 ### Wallets: never negative, and withdrawal holds
 
-An account with `'never_negative' => true` refuses an ordinary posting that would take any of its balances (per currency and party) below zero, with `InsufficientBalance`. Two concurrent withdrawals from one user's balance wait for each other; withdrawals of different users do not. No balance is stored: a small lock row per (account, currency, party) serializes the check.
+An account with `'never_negative' => true` refuses an ordinary posting that would take any of its balances (per currency and party) below zero, with `InsufficientBalance`. Two concurrent withdrawals from one user's balance wait for each other; withdrawals of different users do not wait on each other's balance (with gapless numbering on, every posting of a ledger-year still serializes on the entry counter). No balance is stored: a small lock row per (account, currency, party) serializes the check.
 
 A **reversal may go below zero**: a deposit charged back after the user spent it really did leave them owing. The books say so, and `accounting:verify` lists every such balance.
 
 ```php
 $holds = Accounting::holds($ledger);
 
-// Requested: move the amount aside (refused beyond what the user has).
+// Requested: move the amount aside (refused beyond what the user has, as `from` is never_negative).
 $holds->place($withdrawal, from: '2150', heldIn: '2160', amount: 70_000000,
     party: $user, currency: 'USDT', baseAmount: 7_000);
 
@@ -190,24 +193,24 @@ $holds->settle($withdrawal, paidFrom: '1150');   // sent: out of pending and out
 // or
 $holds->release($withdrawal);                    // cancelled: back to the user's balance
 
-$holds->status($withdrawal);                     // 'held', 'ended' or null
+$holds->status($withdrawal);                     // 'held', 'ended', 'reversed' or null
 ```
 
-Settle and release share one idempotency key, so a hold ends exactly once, even when two requests race. Retrying the same outcome returns the same entry.
+Settle and release share one idempotency key, so a hold ends exactly once, even when two requests race. Retrying the same outcome returns the same entry. A hold's placement cannot be reversed while its outcome stands: reverse the outcome first.
 
 ### Errors
 
-Every refusal extends `Jd1378\Accounting\Exceptions\AccountingException`:
+Every refusal of an entry or operation extends `Jd1378\Accounting\Exceptions\AccountingException`. Malformed arguments are programming errors and throw `InvalidArgumentException` instead (a non-positive amount, a date that is not a real Y-m-d day, an unsaved model, a key longer than its column, a reserved source type, an unknown timezone); `Ledger::account()` throws `ModelNotFoundException` for an unknown code.
 
 | Exception | When |
 |---|---|
-| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, an account up and down in one entry, a line on the exchange account, wrong currency for the account, undefined currency, foreign line without its base amount, missing or stray party, amount over the cap, date too far ahead |
+| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, an account up and down in one entry, a line on the exchange account, wrong currency for the account, undefined currency, foreign line without its base amount, missing or stray party, amount over the cap, date too far ahead, a sum past 64 bits, a fiscal year closed before it ends |
 | `InsufficientBalance` | An ordinary posting would take a `never_negative` balance below zero |
 | `PeriodClosed` | Date inside or behind a hard-closed period (or a soft-closed one, unless an adjusting entry), or before the books start |
 | `PeriodNotClosable` | Period not ended yet, an earlier period still open, or reopening behind a hard close |
 | `IdempotencyConflict` | Same source and purpose already posted with different lines |
-| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, or already reversed |
-| `ImmutableRecord` | Updating or deleting an entry, transfer or hard-closed period; changing an account's identity or posting rules once used, a currency's decimals, or a used ledger's base currency, timezone or start date |
+| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, a reason too long, or a hold placement whose outcome stands. Reversing twice returns the first reversal |
+| `ImmutableRecord` | Updating or deleting an entry or transfer; updating a hard-closed period or deleting one that is not open; changing an account's identity or posting rules once used, or making a parent with children postable; a currency's decimals, or a used ledger's base currency, timezone or start date |
 
 A write that bypasses the package and breaks a row rule fails with a `QueryException` on any database with CHECK constraints. On PostgreSQL the deferred completeness check fails at COMMIT, which Laravel raises as a bare `PDOException`.
 
@@ -231,7 +234,7 @@ php artisan accounting:verify            # all ledgers; exit code 1 on any breac
 php artisan accounting:verify --ledger=01J...
 ```
 
-Schedule it daily. Add domain checks (for example "the receivables balance per customer equals that customer's open invoices") by implementing `Jd1378\Accounting\Invariants\Invariant` and listing the class under `accounting.invariants`.
+Schedule it daily. An unknown `--ledger` id fails the run. Add domain checks (for example "the receivables balance per customer equals that customer's open invoices") by implementing `Jd1378\Accounting\Invariants\Invariant` and listing the class under `accounting.invariants`.
 
 ## Develop
 

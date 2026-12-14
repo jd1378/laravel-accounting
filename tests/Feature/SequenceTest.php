@@ -44,4 +44,16 @@ class SequenceTest extends TestCase
 
         $this->assertSame([], $this->accounting->verify()->breaches);
     }
+
+    public function test_the_entry_series_is_not_for_documents(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'JE', '2026'));
+    }
+
+    public function test_an_unsaved_ledger_has_no_numbers(): void
+    {
+        $this->expectException(LogicException::class);
+        DB::transaction(fn () => $this->accounting->nextNumber(new \Jd1378\Accounting\Models\Ledger(['name' => 'x']), 'INV', '2026'));
+    }
 }

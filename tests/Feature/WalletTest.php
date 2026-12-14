@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Tests\Feature;
 
+use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\InsufficientBalance;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Posting\EntryDraft;
@@ -168,5 +169,64 @@ class WalletTest extends TestCase
         $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
         $this->expectException(InvalidEntry::class);
         $holds->settle($withdrawal, paidFrom: '1150');
+    }
+
+    public function test_a_hold_is_not_reversed_while_its_outcome_stands(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $placed = $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+        $sent = $holds->settle($withdrawal, paidFrom: '1150');
+
+        try {
+            $this->accounting->reverse($placed, 'mistake');
+            $this->fail('refunded a hold that was already paid out');
+        } catch (CannotReverse) {
+        }
+        $this->assertSame(30_000000, $this->usdt('2150'));
+
+        // Undo the outcome first, then the hold itself.
+        $this->accounting->reverse($sent, 'chain failed');
+        $this->accounting->reverse($placed, 'cancelled');
+        $this->assertSame(100_000000, $this->usdt('2150'));
+        $this->assertSame(0, $this->usdt('2160'));
+        $this->assertSame('reversed', $holds->status($withdrawal));
+    }
+
+    public function test_a_hold_ends_for_a_party_hidden_by_a_global_scope(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+
+        Customer::addGlobalScope('hidden', fn ($q) => $q->whereRaw('1 = 0')); // e.g. soft-deleted since
+        try {
+            $holds->release($withdrawal);
+        } finally {
+            Customer::clearBootedModels();
+        }
+        $this->assertSame(100_000000, $this->usdt('2150'));
+    }
+
+    public function test_a_contra_never_negative_account_is_guarded_on_its_own_side(): void
+    {
+        // A contra asset (e.g. an allowance) increases on the credit side.
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1190', 'name' => 'Allowance', 'type' => 'asset', 'contra' => true, 'never_negative' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('a', '1', 'up', '2026-03-10', 'Allowance')
+            ->increase('1190', 500)->increase('5000', 500));
+
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('a', '2', 'down', '2026-03-10', 'Write-off')
+                ->decrease('1190', 600)->decrease('5000', 600));
+            $this->fail('took a contra account below zero');
+        } catch (InsufficientBalance) {
+        }
+        $this->accounting->post($this->ledger, EntryDraft::forRef('a', '3', 'down', '2026-03-10', 'Write-off')
+            ->decrease('1190', 500)->decrease('5000', 500));
+        $this->assertSame(0, $this->bal('1190'));
     }
 }

@@ -23,4 +23,36 @@ final class Ints
 
         return (int) $s;
     }
+
+    /** $a + $b, refusing instead of turning into a float. */
+    public static function add(int $a, int $b): int
+    {
+        $sum = $a + $b;
+        if (! is_int($sum)) {
+            throw new OverflowException('Accounting sum does not fit a 64-bit integer.');
+        }
+
+        return $sum;
+    }
+
+    /** -$a, refusing PHP_INT_MIN (its negation does not fit). */
+    public static function neg(int $a): int
+    {
+        if ($a === PHP_INT_MIN) {
+            throw new OverflowException('Accounting amount does not fit a 64-bit integer.');
+        }
+
+        return -$a;
+    }
+
+    /** @param  iterable<int>  $values */
+    public static function sum(iterable $values): int
+    {
+        $sum = 0;
+        foreach ($values as $v) {
+            $sum = self::add($sum, $v);
+        }
+
+        return $sum;
+    }
 }

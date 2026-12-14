@@ -13,6 +13,7 @@ use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Dates;
 use Jd1378\Accounting\Support\Ints;
 
 /**
@@ -28,7 +29,8 @@ final class Balances
     /**
      * An account's balance in one currency, at the end of $asOf (default: all
      * time), optionally for one party. $currency defaults to the account's
-     * fixed currency, else the ledger's base currency.
+     * fixed currency, else the ledger's base currency. A DateTimeInterface
+     * counts by its own wall date: give it in the ledger's timezone.
      */
     public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
@@ -109,9 +111,11 @@ final class Balances
      * An account's movements between two dates (inclusive) with a running
      * balance, oldest first. One line per entry by default, so an invoice
      * with 20 revenue lines shows once, with the accounts on the other side
-     * of the entry as counter-accounts; $detailed shows every row with its
-     * memo. $currency null: base amounts across currencies; a code: that
-     * currency's amounts. Streams: safe on any history size.
+     * of the entry as counter-accounts (an entry that nets to zero on the
+     * account is left out); $detailed shows every row with its memo.
+     * $currency null: base amounts across currencies; a code: that
+     * currency's amounts. Streams in keyset pages: safe on any history size,
+     * and an entry committed mid-stream is never shown twice.
      *
      * @return LazyCollection<int, StatementLine>
      */
@@ -144,21 +148,37 @@ final class Balances
         }
 
         if ($detailed) {
+            $keys = ['entry_date', 'entry_id', 'seq', 'side'];
             $query->leftJoin('accounting_accounts as c', 'c.id', '=', 's.counter_account_id')
-                ->orderBy('s.entry_date')->orderBy('s.entry_id')->orderBy('s.seq')->orderBy('s.side')
-                ->select(['s.entry_date', 's.entry_id', 'e.number', 'e.description', 's.memo', 'c.code as counter', "{$column} as net"]);
+                ->select(['s.entry_date', 's.entry_id', 's.seq', 's.side', 'e.number', 'e.description', 's.memo', 'c.code as counter', "{$column} as net"]);
         } else {
+            $keys = ['entry_date', 'entry_id'];
             $query->groupBy('s.entry_id', 's.entry_date', 'e.number', 'e.description')
-                ->orderBy('s.entry_date')->orderBy('s.entry_id')
                 ->select(['s.entry_date', 's.entry_id', 'e.number', 'e.description'])
                 ->selectRaw("sum({$column}) as net");
+        }
+        foreach ($keys as $k) {
+            $query->orderBy("s.{$k}");
         }
 
         $accountId = $account->getKey();
 
-        return LazyCollection::make(function () use ($query, $opening, $account, $detailed, $accountId) {
+        return LazyCollection::make(function () use ($query, $keys, $opening, $account, $detailed, $accountId) {
             $running = $opening;
-            foreach ($query->lazy(500)->chunk(500) as $chunk) {
+            $after = null;
+            do {
+                // A fresh query per page, continuing after the last row seen:
+                // offsets would skip or repeat rows when entries are posted
+                // mid-stream, and would carry over between enumerations.
+                $page = clone $query;
+                if ($after !== null) {
+                    self::after($page, $keys, $after);
+                }
+                $chunk = $page->limit(500)->get();
+                if ($chunk->isNotEmpty()) {
+                    $last = $chunk->last();
+                    $after = array_map(fn (string $k) => $last->{$k}, $keys);
+                }
                 $counters = $detailed ? [] : $this->counterAccounts($accountId, $chunk->pluck('entry_id')->all());
                 foreach ($chunk as $r) {
                     $net = Ints::fromDb($r->net);
@@ -179,6 +199,26 @@ final class Balances
                         $running,
                     );
                 }
+            } while ($chunk->count() === 500);
+        });
+    }
+
+    /**
+     * Rows strictly after $values in the order of $keys.
+     *
+     * @param  list<string>  $keys
+     * @param  list<mixed>  $values
+     */
+    private static function after(\Illuminate\Database\Query\Builder $query, array $keys, array $values): void
+    {
+        $query->where(function ($q) use ($keys, $values) {
+            foreach ($keys as $i => $key) {
+                $q->orWhere(function ($q) use ($keys, $values, $i, $key) {
+                    for ($j = 0; $j < $i; $j++) {
+                        $q->where("s.{$keys[$j]}", $values[$j]);
+                    }
+                    $q->where("s.{$key}", '>', $values[$i]);
+                });
             }
         });
     }
@@ -237,14 +277,15 @@ final class Balances
         $end = $q->max('ends_before');
         $cutoff = $end === null ? null : substr((string) $end, 0, 10);
 
-        // Roll forward only over a contiguous closed history: if an entry
-        // before the cutoff sits in a period that is not hard-closed
-        // (possible after out-of-order closes), scan everything.
-        if ($cutoff !== null && $db->table('accounting_entries as e')
-            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
-            ->where('e.ledger_id', $ledgerId)
+        // Roll forward only over a contiguous closed history: if a period
+        // before the cutoff is not hard-closed (possible after out-of-order
+        // closes) and holds an entry, scan everything. Periods tile time, so
+        // this looks at the few unclosed periods, not at the history.
+        if ($cutoff !== null && $db->table('accounting_periods as p')
+            ->where('p.ledger_id', $ledgerId)
             ->where('p.status', '<>', PeriodStatus::Closed->value)
-            ->where('e.entry_date', '<', $cutoff)
+            ->where('p.starts_on', '<', $cutoff)
+            ->whereExists(fn ($q) => $q->selectRaw('1')->from('accounting_entries as e')->whereColumn('e.period_id', 'p.id'))
             ->exists()) {
             $cutoff = null;
         }
@@ -311,12 +352,6 @@ final class Balances
 
     private static function day(DateTimeInterface|string $d): string
     {
-        $ymd = $d instanceof DateTimeInterface ? $d->format('Y-m-d') : $d;
-        $parsed = preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) ? CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC') : false;
-        if ($parsed === false || $parsed->format('Y-m-d') !== $ymd) {
-            throw new InvalidArgumentException("Expected a Y-m-d date (got {$ymd}).");
-        }
-
-        return $ymd;
+        return Dates::ymd($d);
     }
 }
