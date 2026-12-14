@@ -151,7 +151,7 @@ BEGIN
   END IF;
   IF NEW.currency = (SELECT currency FROM accounting_ledgers WHERE id = NEW.ledger_id)
      AND NEW.amount <> NEW.amount_fx THEN
-    RAISE EXCEPTION 'accounting: a functional-currency line has amount = amount_fx';
+    RAISE EXCEPTION 'accounting: a functional-currency line must have amount = amount_fx';
   END IF;
   -- An entry's lines are written once, with it. Rows of the same statement
   -- processed earlier are visible here, so a bulk insert counts correctly.

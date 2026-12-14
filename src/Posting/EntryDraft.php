@@ -90,6 +90,25 @@ final class EntryDraft
     }
 
     /**
+     * A value-only line on the currency trading account: a realized FX result
+     * in $currency, e.g. a USDT receivable booked at $100 and settled when the
+     * 100 USDT were worth $110 records fxResult('USDT', 1_000) (a gain; a loss
+     * is negative). Units do not move.
+     */
+    public function fxResult(string $currency, int $value): self
+    {
+        if ($value === 0 || $value === PHP_INT_MIN) {
+            throw new InvalidArgumentException('An FX result is a non-zero amount.');
+        }
+        $this->lines[] = new DraftLine(self::TRADING, 0, null, null, 'FX result', $currency, -$value);
+
+        return $this;
+    }
+
+    /** Placeholder for the configured trading account. */
+    public const TRADING = '@trading';
+
+    /**
      * Mark as an adjustment: allowed into a soft-closed period (accruals,
      * audit adjustments). Authorize who may do this in your application.
      */
@@ -170,7 +189,10 @@ final class EntryDraft
         $parts = array_map(
             fn (DraftLine $l) => implode("\x1f", [
                 $l->accountCode, $l->currency ?? $functionalCurrency, (string) $l->amount,
-                $l->functional === null ? '' : (string) $l->functional, $l->partyType ?? '', $l->partyId ?? '',
+                // A functional-currency line's value is its amount: omit it, so
+                // debit(x, 500) and debit(x, 500, currency: F, functional: 500) match.
+                $l->functional === null || ($l->currency ?? $functionalCurrency) === $functionalCurrency ? '' : (string) $l->functional,
+                $l->partyType ?? '', $l->partyId ?? '',
             ]),
             $this->lines,
         );

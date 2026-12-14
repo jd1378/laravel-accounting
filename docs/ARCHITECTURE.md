@@ -89,7 +89,14 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 **One trading account, two jobs.** `accounting.fx.trading_account` nets every exchange and is the counter-account of every revaluation. Its balance per currency is the open position; its functional balance is the FX result (realized and unrealized together). Separate realized from unrealized only if you need it: that requires open-item matching.
 
-**Revaluation and year-end close are re-runnable.** Each run posts only what is still left (a supplementary entry with role `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left, so a retry or a late adjustment is handled without conflicts. The income statement leaves out `year_end_close*` entries.
+**Typos never become FX results.** Before any trading line is added, the caller's lines must balance in value (within 1 per foreign line), and unbalanced units must span at least two currencies (an exchange). A realized difference at settlement goes on an explicit `->fxResult($currency, $gain)` line. The trading account must be postable, take every currency and need no party; that is checked when it is first used.
+
+**Revaluation and year-end close are re-runnable and locked.** Each run reads balances and posts under the ledger's exclusive lock, so nothing lands in between. It posts only what is still left (a supplementary entry with role `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left. A retry or a late adjustment is therefore handled without conflicts. Further rules:
+- years close in order;
+- a year-end close is never reversed (post the adjustment and re-run `closeYear()`);
+- a revaluation cannot be dated before an existing one;
+- the income statement leaves out entries whose source is a fiscal-year close;
+- a reversal of an adjustment is itself an adjustment.
 
 **Late postings are refused, not rolled forward.** `PeriodClosed` tells the caller to date the entry in an open period. A pipeline that must never stall can catch it and re-date explicitly, keeping the original date in `meta` (BEST_PRACTICES 8.6).
 

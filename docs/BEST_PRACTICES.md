@@ -197,9 +197,17 @@ The trading lines can be added automatically: the ledger sees which currencies d
 - its balance **per currency** is your open position in that currency;
 - its **functional** balance is your FX result, realized and unrealized together. Make it a revenue-type "FX gains and losses" account and the result appears in P&L.
 
-**Rounding.** When an entry has no exchange in a currency (its units net to zero), its values must net to zero too. The caller should allocate with largest-remainder. A residue of up to one unit per line can be absorbed onto the trading account as conversion rounding. Anything larger is a typo and MUST be refused: it must not be booked as FX profit.
+**Checks that keep typos out of the FX result.** The trading account absorbs whatever does not net, so the ledger MUST check the caller's own lines first:
+
+- **Value.** The caller's lines balance in functional value, within conversion rounding of one unit per foreign line. Otherwise "100 USDT worth $1,000" typed instead of $100 becomes a $900 FX gain.
+- **Units.** Units are unbalanced in either zero currencies or at least two (an exchange). Unbalanced units in exactly one currency (100 USDT in, 90 USDT out) are an error, not an exchange.
+- **Rounding.** In a currency whose units net to zero, values may differ by at most one unit per line. The caller should allocate with largest remainder.
+
+**Realized differences at settlement.** A receivable booked at $100 for 100 USDT and settled when 100 USDT is worth $110 leaves a $10 value gap with no units moving. Record it as an explicit value-only line on the trading account: a realized FX result, never a silent absorption.
 
 **Revaluation.** At period end, **monetary** foreign-currency balances (cash, wallets, receivables, payables, user balances) are brought to the closing rate with a revaluation entry: per account, currency and party, a value-only line (units 0) against the trading account. Non-monetary items (inventory, prepayments, fixed assets) stay at historical rates, so mark revaluable accounts explicitly. The application supplies the closing value; the rate stays in application code.
+
+**Year-end and foreign units.** Closing a year moves revenue and expense **value** into retained earnings; foreign **units** on P&L accounts stay put. Unit balances of P&L accounts therefore only mean something per period (turnover), not as balances.
 
 **Realized vs unrealized.** The trading-account method reports them together. Splitting them requires knowing the carrying value of what was settled, i.e. open-item matching (section 14.2). Build that only if your reporting framework requires the split.
 
@@ -486,6 +494,7 @@ Write each invariant as a **separate** check with a stable name. Make one failin
 - **Advisory lock keys:** `hashtext()` is 32 bits, so collisions are possible. A collision only adds waiting, never incorrectness, but use the two-int form `(class, key)` to namespace lock kinds.
 - **Plan outside, verify inside.** Heavy computation (planning many entries) can run before taking the lock, as long as everything it relied on is re-verified inside the locked transaction: the claim is still free, the cost is still the same. The studied pipeline threw a `StalePrice` error and re-planned on the next pass.
 - **One posting pass per tenant at a time.** If an in-process guard ensures that, every other entry point (a cron catch-up, for example) must go through the same guard. Where one bypasses it, database locks may still prevent double posting, but the guard is no longer a guarantee.
+- **Retries that re-fetch a live rate** produce different values, so the retry becomes an idempotency conflict, not a replay. Fix the rate on the source document when it is created and convert from that.
 - **Isolation level matters for idempotency.** "Catch the unique violation, then re-read the winner" only works under READ COMMITTED. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction), the re-read uses the old snapshot and cannot see the winner, so the caller must retry the whole transaction.
 - **Deadlocks between multi-period transactions.** A transaction that posts into several periods takes several counter and period locks. Pre-create period rows outside posting transactions (a monthly job), take locks in one fixed order, and retry the transaction on deadlock (SQLSTATE `40P01`).
 - Test races with **two real database sessions** and a short `lock_timeout`, asserting that the second session blocks (SQLSTATE `55P03`). Unit tests with mocks cannot show this.

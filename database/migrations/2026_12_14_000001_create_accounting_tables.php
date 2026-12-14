@@ -188,6 +188,7 @@ return new class extends Migration
             $t->bigInteger('fx_net');
 
             $t->primary(['period_id', 'account_id', 'currency']);
+            $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
 
         // Gapless counters (entry numbers, invoice numbers, ...).

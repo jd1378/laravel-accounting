@@ -98,4 +98,44 @@ class YearEndTest extends TestCase
         $this->expectException(\Jd1378\Accounting\Exceptions\InvalidEntry::class);
         $this->accounting->closeYear($this->ledger, '2025', '4000');
     }
+
+    public function test_years_close_in_order(): void
+    {
+        $this->freezeAt('2027-01-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-10'));
+        $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-06-10'));
+
+        try {
+            $this->accounting->closeYear($this->ledger, '2026', '3900');
+            $this->fail('Closed 2026 before 2025.');
+        } catch (\Jd1378\Accounting\Exceptions\InvalidEntry) {
+        }
+
+        $this->accounting->closeYear($this->ledger, '2025', '3900');
+        $this->accounting->closeYear($this->ledger, '2026', '3900');
+        $this->assertSame(3_000, $this->accounting->balance($this->ledger->account('3900')));
+        $this->assertSame(0, $this->accounting->balance($this->ledger->account('4000')));
+    }
+
+    public function test_a_year_end_close_is_not_reversed(): void
+    {
+        $this->freezeAt('2026-01-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-10'));
+        $close = $this->accounting->closeYear($this->ledger, '2025', '3900');
+
+        $this->expectException(\Jd1378\Accounting\Exceptions\CannotReverse::class);
+        $this->accounting->reverse($close, 'oops');
+    }
+
+    public function test_a_reversed_adjustment_stays_an_adjustment(): void
+    {
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        $accrual = $this->accounting->post($this->ledger, EntryDraft::forRef('accrual', 'x', 'accrue', '2026-02-28', 'Accrual')
+            ->debit('5000', 900)->credit('2300', 900)->asAdjustment());
+
+        $reversal = $this->accounting->reverse($accrual, 'wrong amount', null, '2026-02-28');
+
+        $this->assertTrue($reversal->is_adjustment);
+        $this->assertSame('2026-02', $reversal->period->key);
+    }
 }

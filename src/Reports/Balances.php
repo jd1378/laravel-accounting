@@ -11,6 +11,7 @@ use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
 
@@ -63,7 +64,7 @@ final class Balances
             ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
             ->where('l.entry_date', '>=', self::day($from))
             ->where('l.entry_date', '<=', self::day($to))
-            ->where('e.posting_role', 'not like', self::YEAR_END_ROLE.'%')
+            ->where('e.source_type', '<>', Poster::FISCAL_YEAR_SOURCE)
             ->groupBy('l.account_id')
             ->selectRaw('l.account_id as account_id, sum(l.amount) as net')
             ->pluck('net', 'account_id');

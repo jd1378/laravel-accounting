@@ -30,6 +30,10 @@ final class Poster
     /** Source type of a reversal: a fixed string, so apps that enforce a morph map need no entry for Entry. */
     public const REVERSAL_SOURCE = 'accounting_entry';
 
+    public const FISCAL_YEAR_SOURCE = 'accounting_fiscal_year';
+
+    public const REVALUATION_SOURCE = 'accounting_revaluation';
+
     public function __construct(
         private readonly PeriodManager $periods,
         private readonly SequenceAllocator $sequences,
@@ -89,6 +93,9 @@ final class Poster
         if ($original->isReversal()) {
             throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
         }
+        if ($original->source_type === self::FISCAL_YEAR_SOURCE) {
+            throw new CannotReverse('A year-end close is not reversed: post the adjustment and run closeYear() again.');
+        }
         if (trim($reason) === '') {
             throw new CannotReverse('A reversal needs a reason.');
         }
@@ -109,6 +116,10 @@ final class Poster
             $date,
             "Reversal of {$label}: ".trim($reason),
         )->reversing((string) $original->getKey())->by($actor);
+        if ($original->is_adjustment) {
+            // An adjustment in a soft-closed period is undone the same way.
+            $draft->asAdjustment();
+        }
 
         foreach (self::mirror($original) as $line) {
             $draft->signedLine($line);
@@ -280,7 +291,7 @@ final class Poster
         }
 
         foreach ($lines as $line) {
-            if ($line->amount === PHP_INT_MIN || ($line->amount === 0 && ! $line->functional)) {
+            if ($line->amount === PHP_INT_MIN || $line->functional === PHP_INT_MIN || ($line->amount === 0 && ! $line->functional)) {
                 throw new InvalidEntry('A line amount must be a non-zero integer.');
             }
             if ($line->memo !== null && mb_strlen($line->memo) > 500) {
@@ -316,6 +327,11 @@ final class Poster
     {
         $functional = $ledger->currency;
 
+        $trading = null;
+        $tradingCode = function () use ($ledger, &$trading): string {
+            return $trading ??= $this->tradingAccount($ledger);
+        };
+
         $out = [];
         foreach ($draft->lines() as $l) {
             $currency = $l->currency ?? $functional;
@@ -330,43 +346,57 @@ final class Poster
                     ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its functional value (functional: ...).");
             }
             $out[] = [
-                'code' => $l->accountCode, 'currency' => $currency, 'fx' => $l->amount, 'amount' => $amount,
+                'code' => $l->accountCode === EntryDraft::TRADING ? $tradingCode() : $l->accountCode,
+                'currency' => $currency, 'fx' => $l->amount, 'amount' => $amount,
                 'partyType' => $l->partyType, 'partyId' => $l->partyId, 'memo' => $l->memo,
             ];
         }
 
         $groups = [];
+        $value = 0;
+        $foreignLines = 0;
         foreach ($out as $line) {
             $g = &$groups[$line['currency']];
             $g['fx'] = self::add($g['fx'] ?? 0, $line['fx']);
             $g['amount'] = self::add($g['amount'] ?? 0, $line['amount']);
             $g['lines'] = ($g['lines'] ?? 0) + 1;
             unset($g);
+            $value = self::add($value, $line['amount']);
+            $foreignLines += $line['currency'] === $functional ? 0 : 1;
         }
 
-        if (array_keys($groups) === [$functional]) {
-            if ($groups[$functional]['fx'] !== 0) {
-                throw new InvalidEntry("Debits and credits differ by {$groups[$functional]['fx']}; an entry must balance.");
+        $unbalancedUnits = array_keys(array_filter($groups, fn ($g) => $g['fx'] !== 0));
+        if (count($unbalancedUnits) === 1) {
+            // Units moving in one currency only is not an exchange: an error.
+            $c = $unbalancedUnits[0];
+            throw new InvalidEntry("Debits and credits in {$c} differ by {$groups[$c]['fx']}; an entry must balance.");
+        }
+        // The caller's own lines must balance in value; only conversion
+        // rounding (1 per foreign line) is tolerated. Otherwise a mistyped
+        // value would be absorbed by the trading account as FX profit.
+        if (abs($value) > $foreignLines) {
+            throw new InvalidEntry(
+                "Functional values differ by {$value}; an entry must balance in value "
+                .'(an exchange gain or loss goes on an explicit ->fxResult() line).',
+            );
+        }
+
+        foreach ($groups as $currency => $g) {
+            if ($g['fx'] === 0 && $g['amount'] === 0) {
+                continue;
             }
-        } else {
-            foreach ($groups as $currency => $g) {
-                if ($g['fx'] === 0 && $g['amount'] === 0) {
-                    continue;
-                }
-                if ($g['fx'] === 0 && abs($g['amount']) > $g['lines']) {
-                    throw new InvalidEntry(
-                        "The {$currency} lines net to zero but their functional values differ by {$g['amount']}; "
-                        .'allocate the conversion so values balance (rounding of 1 per line is absorbed).',
-                    );
-                }
-                $trading = config('accounting.fx.trading_account')
-                    ?: throw new InvalidEntry('An entry with foreign currencies needs accounting.fx.trading_account configured.');
-                $out[] = [
-                    'code' => (string) $trading, 'currency' => $currency, 'fx' => -$g['fx'], 'amount' => -$g['amount'],
-                    'partyType' => null, 'partyId' => null,
-                    'memo' => $g['fx'] === 0 ? 'Currency rounding' : 'Currency trading',
-                ];
+            if ($g['fx'] === 0 && abs($g['amount']) > $g['lines']) {
+                throw new InvalidEntry(
+                    "The {$currency} lines net to zero but their functional values differ by {$g['amount']}; "
+                    .'allocate the conversion so values balance (rounding of 1 per line is absorbed), '
+                    .'or record a realized difference with ->fxResult().',
+                );
             }
+            $out[] = [
+                'code' => $tradingCode(), 'currency' => $currency, 'fx' => -$g['fx'], 'amount' => -$g['amount'],
+                'partyType' => null, 'partyId' => null,
+                'memo' => $g['fx'] === 0 ? 'Currency rounding' : 'Currency trading',
+            ];
         }
 
         if (count($out) > self::MAX_LINES) {
@@ -383,6 +413,20 @@ final class Poster
         }
 
         return $out;
+    }
+
+    /** The configured trading account, checked to be usable for every currency. */
+    private function tradingAccount(Ledger $ledger): string
+    {
+        $code = (string) (config('accounting.fx.trading_account')
+            ?: throw new InvalidEntry('This entry needs accounting.fx.trading_account configured.'));
+        $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->first();
+        if ($account === null || ! $account->is_postable || $account->currency !== null
+            || $account->requires_party || $account->isArchived()) {
+            throw new InvalidEntry("Trading account {$code} must exist in this ledger, be postable, take every currency, need no party and not be archived.");
+        }
+
+        return $code;
     }
 
     private static function add(int $a, int $b): int

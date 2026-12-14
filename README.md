@@ -130,7 +130,17 @@ Accounting::balanceIn($ledger->account('2150'), 'USDT', party: $user);   // unit
 Accounting::balance($ledger->account('7900'));                           // FX result
 ```
 
-Every entry balances in value and in each currency's units. When an entry has no exchange in a currency, values must also net to zero; a rounding residue of 1 unit per line is absorbed onto the trading account, and anything larger is refused.
+Every entry balances in value and in each currency's units. Your own lines must balance in value (conversion rounding of 1 unit per foreign line is absorbed onto the trading account); a mistyped value is refused rather than booked as FX profit. A realized difference at settlement is explicit:
+
+```php
+// Invoiced 100 USDT at $100, paid when worth $110:
+EntryDraft::for($payment, 'payment', $payment->date, 'USDT payment')
+    ->debit('1150', 100_000000, currency: 'USDT', functional: 11_000)
+    ->credit('1250', 100_000000, $customer, currency: 'USDT', functional: 10_000)
+    ->fxResult('USDT', 1_000);   // realized gain, on the trading account
+```
+
+Years close in order (`closeYear` refuses a year whose predecessor is unclosed), and a year-end close is never reversed: post the adjustment and run `closeYear` again.
 
 ### Errors
 

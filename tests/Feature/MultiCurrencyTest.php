@@ -182,4 +182,70 @@ class MultiCurrencyTest extends TestCase
         $this->assertSame(8_000000, $statement[0]->balance);
         $this->assertTrue($this->accounting->verify()->ok());
     }
+
+    public function test_a_mistyped_value_in_an_exchange_is_refused_not_booked_as_fx(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('swap', '1', 'convert', '2026-03-10', 'Buy USDT')
+            ->debit('1150', 100_000000, currency: 'USDT', functional: 100_000)
+            ->credit('1100', 10_000));
+    }
+
+    public function test_units_moving_in_one_currency_only_are_refused(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'x')
+            ->debit('1150', 100_000000, currency: 'USDT', functional: 10_000)
+            ->credit('2150', 90_000000, $this->customer, currency: 'USDT', functional: 10_000));
+    }
+
+    public function test_a_realized_difference_at_settlement_is_explicit(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1250', 'name' => 'USDT receivables', 'type' => 'asset', 'currency' => 'USDT', 'requires_party' => true],
+        ]);
+        // Invoiced 100 USDT when worth $100; paid when worth $110.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('inv', '1', 'issue', '2026-03-01', 'Invoice')
+            ->debit('1250', 100_000000, $this->customer, currency: 'USDT', functional: 10_000)
+            ->credit('4000', 10_000));
+        $this->accounting->post($this->ledger, EntryDraft::forRef('inv', '1', 'payment', '2026-03-10', 'Payment')
+            ->debit('1150', 100_000000, currency: 'USDT', functional: 11_000)
+            ->credit('1250', 100_000000, $this->customer, currency: 'USDT', functional: 10_000)
+            ->fxResult('USDT', 1_000));
+
+        $this->assertSame(0, $this->accounting->balance($this->ledger->account('1250'), null, $this->customer));
+        $this->assertSame(1_000, $this->accounting->balance($this->ledger->account('7900')));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_trading_account_must_take_every_currency(): void
+    {
+        config(['accounting.fx.trading_account' => '1150']);
+
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('swap', '1', 'convert', '2026-03-10', 'Buy USDT')
+            ->debit('1150', 100_000000, currency: 'USDT', functional: 10_000)
+            ->credit('1100', 10_000));
+    }
+
+    public function test_fingerprint_treats_explicit_functional_currency_values_alike(): void
+    {
+        $a = $this->accounting->post($this->ledger, $this->sale('S1', 500));
+        $b = $this->accounting->post($this->ledger, EntryDraft::forRef('test_sale', 'S1', 'issue', '2026-03-10', 'Sale S1')
+            ->debit('1100', 500, currency: 'USD', functional: 500)
+            ->credit('4000', 500));
+
+        $this->assertSame($a->getKey(), $b->getKey());
+    }
+
+    public function test_a_revaluation_cannot_be_backdated_before_a_later_one(): void
+    {
+        $this->accounting->post($this->ledger, EntryDraft::forRef('swap', '1', 'convert', '2026-03-01', 'Buy USDT')
+            ->debit('1150', 100_000000, currency: 'USDT', functional: 10_000)
+            ->credit('1100', 10_000));
+        $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
+
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->revalue($this->ledger, '2026-03-10', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
+    }
 }

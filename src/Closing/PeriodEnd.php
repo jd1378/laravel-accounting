@@ -44,8 +44,22 @@ final class PeriodEnd
     public function revalue(Ledger $ledger, DateTimeInterface|string $date, callable $valueOf, ?Model $actor = null): ?Entry
     {
         $day = self::day($date);
-        $trading = (string) (config('accounting.fx.trading_account')
-            ?: throw new InvalidEntry('Revaluation needs accounting.fx.trading_account configured.'));
+
+        return $this->locked($ledger, fn () => $this->revalueLocked($ledger, $day, $valueOf, $actor));
+    }
+
+    private function revalueLocked(Ledger $ledger, string $day, callable $valueOf, ?Model $actor): ?Entry
+    {
+        $later = Entry::query()
+            ->where('ledger_id', $ledger->getKey())
+            ->where('source_type', Poster::REVALUATION_SOURCE)
+            ->where('entry_date', '>', $day)
+            ->value('entry_date');
+        if ($later !== null) {
+            // An earlier revaluation would shift the book values a later one
+            // already brought to target.
+            throw new InvalidEntry("A revaluation dated {$later} exists; revalue on or after it.");
+        }
 
         $rows = AccountingDb::connection()->table('accounting_lines as l')
             ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
@@ -58,6 +72,7 @@ final class PeriodEnd
             ->get();
 
         $accounts = Account::query()->whereKey($rows->pluck('account_id')->unique()->all())->get()->keyBy('id');
+        $trading = EntryDraft::TRADING;
         $lines = [];
         foreach ($rows as $r) {
             $units = Ints::fromDb($r->units);
@@ -66,29 +81,52 @@ final class PeriodEnd
                 throw new InvalidEntry('The revaluation callback must return an integer functional amount.');
             }
             $diff = $target - Ints::fromDb($r->book);
+            if (! is_int($diff)) {
+                throw new InvalidEntry('Revaluation difference overflows a 64-bit integer.');
+            }
             if ($diff !== 0) {
                 $lines[] = new DraftLine($r->code, 0, $r->party_type, $r->party_id, 'Revaluation', $r->currency, $diff);
                 $lines[] = new DraftLine($trading, 0, null, null, 'Revaluation', $r->currency, -$diff);
             }
         }
 
-        return $this->post($ledger, 'accounting_revaluation', "{$ledger->getKey()}:{$day}", 'revaluation', $day, "Currency revaluation {$day}", $lines, $actor);
+        return $this->post($ledger, Poster::REVALUATION_SOURCE, "{$ledger->getKey()}:{$day}", 'revaluation', $day, "Currency revaluation {$day}", $lines, $actor);
     }
 
     /**
      * Close a fiscal year: move every revenue and expense balance (per
      * currency and party) into the retained earnings account, dated on the
      * last day of the year. Income statements leave these entries out.
+     * Years close in order: a year whose predecessor has unclosed revenue or
+     * expenses is refused (closing it would sweep the earlier year too).
      */
     public function closeYear(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor = null): ?Entry
+    {
+        return $this->locked($ledger, fn () => $this->closeYearLocked($ledger, $fiscalYear, $retainedEarningsCode, $actor));
+    }
+
+    private function closeYearLocked(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor): ?Entry
     {
         $retained = $ledger->account($retainedEarningsCode);
         if ($retained->type !== AccountType::Equity || $retained->currency !== null || $retained->requires_party) {
             throw new InvalidEntry('Retained earnings must be an equity account open to every currency, without parties.');
         }
 
-        [, $end] = $this->calendar->fiscalYearBounds($fiscalYear);
+        [$start, $end] = $this->calendar->fiscalYearBounds($fiscalYear);
         $endDay = $end->toDateString();
+
+        $earlier = AccountingDb::connection()->table('accounting_lines as l')
+            ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
+            ->where('l.ledger_id', $ledger->getKey())
+            ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
+            ->where('l.entry_date', '<', $start->toDateString())
+            ->exists();
+        $previous = (string) ((int) $fiscalYear - 1);
+        if ($earlier && ! Entry::query()->where('ledger_id', $ledger->getKey())
+            ->where('source_type', Poster::FISCAL_YEAR_SOURCE)
+            ->where('source_id', "{$ledger->getKey()}:{$previous}")->exists()) {
+            throw new InvalidEntry("Close fiscal year {$previous} before {$fiscalYear}.");
+        }
         $lastDay = $end->subDay()->toDateString();
 
         $rows = AccountingDb::connection()->table('accounting_lines as l')
@@ -109,6 +147,9 @@ final class PeriodEnd
             }
             $lines[] = $this->valueLine($ledger, $r->code, (string) $r->currency, -$value, $r->party_type, $r->party_id);
             $toRetained[$r->currency] = ($toRetained[$r->currency] ?? 0) + $value;
+            if (! is_int($toRetained[$r->currency])) {
+                throw new InvalidEntry('Year-end totals overflow a 64-bit integer.');
+            }
         }
         foreach ($toRetained as $currency => $value) {
             if ($value !== 0) {
@@ -116,7 +157,25 @@ final class PeriodEnd
             }
         }
 
-        return $this->post($ledger, 'accounting_fiscal_year', "{$ledger->getKey()}:{$fiscalYear}", Balances::YEAR_END_ROLE, $lastDay, "Close fiscal year {$fiscalYear}", $lines, $actor);
+        return $this->post($ledger, Poster::FISCAL_YEAR_SOURCE, "{$ledger->getKey()}:{$fiscalYear}", Balances::YEAR_END_ROLE, $lastDay, "Close fiscal year {$fiscalYear}", $lines, $actor);
+    }
+
+    /**
+     * Read balances and post under the ledger's exclusive lock: no posting
+     * can land between the computation and the entry built from it.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $work
+     * @return T
+     */
+    private function locked(Ledger $ledger, callable $work): mixed
+    {
+        return AccountingDb::connection()->transaction(function () use ($ledger, $work) {
+            Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+
+            return $work();
+        });
     }
 
     /** A line that moves only functional value (foreign units stay where they are). */
@@ -159,8 +218,12 @@ final class PeriodEnd
 
     private static function day(DateTimeInterface|string $d): string
     {
-        return $d instanceof DateTimeInterface
-            ? $d->format('Y-m-d')
-            : CarbonImmutable::createFromFormat('!Y-m-d', $d, 'UTC')->toDateString();
+        $ymd = $d instanceof DateTimeInterface ? $d->format('Y-m-d') : $d;
+        $parsed = preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) ? CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC') : false;
+        if ($parsed === false || $parsed->format('Y-m-d') !== $ymd) {
+            throw new \InvalidArgumentException("Expected a Y-m-d date (got {$ymd}).");
+        }
+
+        return $ymd;
     }
 }
