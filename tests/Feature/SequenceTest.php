@@ -1,0 +1,39 @@
+<?php
+
+namespace Jd1378\Accounting\Tests\Feature;
+
+use Illuminate\Support\Facades\DB;
+use Jd1378\Accounting\Tests\TestCase;
+use LogicException;
+
+class SequenceTest extends TestCase
+{
+    public function test_entry_numbers_restart_each_fiscal_year(): void
+    {
+        $a = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));
+        $b = $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-02'));
+        $c = $this->accounting->post($this->ledger, $this->sale('S3', 100, '2025-12-31'));
+
+        $this->assertSame(['JE-2025-000001', 'JE-2026-000001', 'JE-2025-000002'], [$a->number, $b->number, $c->number]);
+    }
+
+    public function test_numbers_need_a_transaction(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->accounting->nextNumber($this->ledger, 'INV', '2026');
+    }
+
+    public function test_a_rolled_back_number_is_reused(): void
+    {
+        DB::transaction(fn () => $this->assertSame(1, $this->accounting->nextNumber($this->ledger, 'INV', '2026')));
+        try {
+            DB::transaction(function () {
+                $this->assertSame(2, $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
+                throw new \RuntimeException('document failed to save');
+            });
+        } catch (\RuntimeException) {
+        }
+
+        DB::transaction(fn () => $this->assertSame(2, $this->accounting->nextNumber($this->ledger, 'INV', '2026')));
+    }
+}

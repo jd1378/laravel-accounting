@@ -1,0 +1,45 @@
+<?php
+
+namespace Jd1378\Accounting\Enums;
+
+enum AccountType: string
+{
+    case Asset = 'asset';
+    case Liability = 'liability';
+    case Equity = 'equity';
+    case Revenue = 'revenue';
+    case Expense = 'expense';
+
+    /**
+     * The one place direction is decided. Exhaustive on purpose: a new case
+     * is an UnhandledMatchError here, never a silent default.
+     */
+    public function isDebitNormal(): bool
+    {
+        return match ($this) {
+            self::Asset, self::Expense => true,
+            self::Liability, self::Equity, self::Revenue => false,
+        };
+    }
+
+    /**
+     * Balance-sheet accounts carry their balance across fiscal years;
+     * income-statement accounts are closed into equity at year end.
+     */
+    public function isPermanent(): bool
+    {
+        return match ($this) {
+            self::Asset, self::Liability, self::Equity => true,
+            self::Revenue, self::Expense => false,
+        };
+    }
+
+    /**
+     * A signed ledger sum (debit positive) as the balance a reader expects:
+     * positive when the account holds what its type normally holds.
+     */
+    public function naturalBalance(int $signedSum): int
+    {
+        return $this->isDebitNormal() ? $signedSum : -$signedSum;
+    }
+}

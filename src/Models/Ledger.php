@@ -1,0 +1,67 @@
+<?php
+
+namespace Jd1378\Accounting\Models;
+
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Concerns\HasUlids;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+
+/**
+ * @property string $id
+ * @property string $name
+ * @property string $currency
+ * @property int $currency_scale
+ * @property string $timezone
+ * @property CarbonImmutable|null $starts_on
+ */
+class Ledger extends Model
+{
+    use HasUlids;
+    use UsesAccountingConnection;
+
+    protected $table = 'accounting_ledgers';
+
+    protected $guarded = ['id'];
+
+    protected function casts(): array
+    {
+        return [
+            'currency_scale' => 'integer',
+            'starts_on' => 'immutable_date',
+        ];
+    }
+
+    public function owner(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    public function accounts(): HasMany
+    {
+        return $this->hasMany(Account::class);
+    }
+
+    public function periods(): HasMany
+    {
+        return $this->hasMany(Period::class);
+    }
+
+    public function entries(): HasMany
+    {
+        return $this->hasMany(Entry::class);
+    }
+
+    /** Today in the ledger's own timezone: the default accounting date. */
+    public function today(): CarbonImmutable
+    {
+        return CarbonImmutable::now($this->timezone)->startOfDay();
+    }
+
+    public function account(string $code): Account
+    {
+        return $this->accounts()->where('code', $code)->firstOrFail();
+    }
+}

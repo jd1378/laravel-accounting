@@ -1,0 +1,29 @@
+<?php
+
+namespace Jd1378\Accounting\Facades;
+
+use Illuminate\Support\Facades\Facade;
+
+/**
+ * @method static \Jd1378\Accounting\Models\Ledger createLedger(string $name, string $currency, int $currencyScale, string $timezone = 'UTC', ?\Illuminate\Database\Eloquent\Model $owner = null, \DateTimeInterface|string|null $startsOn = null)
+ * @method static void seedChart(\Jd1378\Accounting\Models\Ledger $ledger, array $chart)
+ * @method static \Jd1378\Accounting\Models\Entry post(\Jd1378\Accounting\Models\Ledger $ledger, \Jd1378\Accounting\Posting\EntryDraft $draft)
+ * @method static \Jd1378\Accounting\Models\Entry reverse(\Jd1378\Accounting\Models\Entry $entry, string $reason, ?\Illuminate\Database\Eloquent\Model $actor = null, \DateTimeInterface|string|null $date = null)
+ * @method static \Jd1378\Accounting\Models\Period closePeriod(\Jd1378\Accounting\Models\Ledger $ledger, string $key, ?\Illuminate\Database\Eloquent\Model $closedBy = null)
+ * @method static string periodKey(\DateTimeInterface $date)
+ * @method static int balance(\Jd1378\Accounting\Models\Account $account, \DateTimeInterface|string|null $asOf = null, ?\Illuminate\Database\Eloquent\Model $party = null)
+ * @method static \Jd1378\Accounting\Reports\TrialBalance trialBalance(\Jd1378\Accounting\Models\Ledger $ledger, \DateTimeInterface|string|null $asOf = null)
+ * @method static \Illuminate\Support\LazyCollection statement(\Jd1378\Accounting\Models\Account $account, \DateTimeInterface|string $from, \DateTimeInterface|string $to, ?\Illuminate\Database\Eloquent\Model $party = null)
+ * @method static int nextNumber(\Jd1378\Accounting\Models\Ledger $ledger, string $series, string $scope)
+ * @method static \Jd1378\Accounting\Invariants\InvariantReport verify(?iterable $ledgers = null)
+ * @method static void purgeLedger(\Jd1378\Accounting\Models\Ledger $ledger)
+ *
+ * @see \Jd1378\Accounting\Accounting
+ */
+class Accounting extends Facade
+{
+    protected static function getFacadeAccessor(): string
+    {
+        return \Jd1378\Accounting\Accounting::class;
+    }
+}

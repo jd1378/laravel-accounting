@@ -1,0 +1,125 @@
+<?php
+
+namespace Jd1378\Accounting\Tests;
+
+use Carbon\Carbon;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Foundation\Testing\DatabaseMigrations;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Jd1378\Accounting\Accounting;
+use Jd1378\Accounting\AccountingServiceProvider;
+use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Posting\EntryDraft;
+use Jd1378\Accounting\Tests\Fixtures\Customer;
+use Orchestra\Testbench\TestCase as Orchestra;
+
+/**
+ * Runs on in-memory SQLite by default (application guards only). Set
+ * ACCOUNTING_TEST_DB=pgsql (+ PG* env) to run the same suite against
+ * PostgreSQL with the database guards. No test wraps itself in a
+ * transaction: deferred constraint triggers only fire at a real commit.
+ */
+abstract class TestCase extends Orchestra
+{
+    use DatabaseMigrations;
+
+    protected Accounting $accounting;
+
+    protected Ledger $ledger;
+
+    protected Customer $customer;
+
+    protected function getPackageProviders($app): array
+    {
+        return [AccountingServiceProvider::class];
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        if (self::usingPgsql()) {
+            $app['config']->set('database.default', 'pgsql');
+            $app['config']->set('database.connections.pgsql', [
+                'driver' => 'pgsql',
+                'host' => getenv('PGHOST') ?: '127.0.0.1',
+                'port' => getenv('PGPORT') ?: '5432',
+                'database' => getenv('PGDATABASE') ?: 'accounting_test',
+                'username' => getenv('PGUSER') ?: 'postgres',
+                'password' => getenv('PGPASSWORD') ?: '',
+                'charset' => 'utf8',
+                'prefix' => '',
+                'search_path' => 'public',
+                'sslmode' => 'disable',
+            ]);
+        } else {
+            $app['config']->set('database.default', 'testing');
+            $app['config']->set('database.connections.testing', [
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+                'foreign_key_constraints' => true,
+            ]);
+        }
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // migrate:fresh (DatabaseMigrations) drops these before every test.
+        Schema::create('test_customers', function (Blueprint $t) {
+            $t->id();
+            $t->string('name');
+        });
+        Schema::create('test_invoices', function (Blueprint $t) {
+            $t->id();
+            $t->string('number');
+        });
+
+        $this->freezeAt('2026-03-15 10:00:00');
+        $this->accounting = $this->app->make(Accounting::class);
+        $this->ledger = $this->accounting->createLedger('Test books', 'USD', 2, 'UTC');
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false],
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset', 'parent' => '1000'],
+            ['code' => '1200', 'name' => 'Receivables', 'type' => 'asset', 'parent' => '1000', 'requires_party' => true],
+            ['code' => '2300', 'name' => 'VAT payable', 'type' => 'liability'],
+            ['code' => '3000', 'name' => 'Owner equity', 'type' => 'equity'],
+            ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+            ['code' => '5000', 'name' => 'Expenses', 'type' => 'expense'],
+        ]);
+        $this->customer = Customer::query()->create(['name' => 'Acme']);
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        CarbonImmutable::setTestNow();
+        parent::tearDown();
+    }
+
+    protected static function usingPgsql(): bool
+    {
+        return getenv('ACCOUNTING_TEST_DB') === 'pgsql';
+    }
+
+    protected function freezeAt(string $now): void
+    {
+        Carbon::setTestNow($now);
+        CarbonImmutable::setTestNow($now);
+    }
+
+    /** A cash sale of $amount on $date. */
+    protected function sale(string $ref, int $amount = 10_000, string $date = '2026-03-10'): EntryDraft
+    {
+        return EntryDraft::forRef('test_sale', $ref, 'issue', $date, "Sale {$ref}")
+            ->debit('1100', $amount)
+            ->credit('4000', $amount);
+    }
+
+    protected function entryCount(): int
+    {
+        return DB::table('accounting_entries')->count();
+    }
+}

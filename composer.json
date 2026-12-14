@@ -1,0 +1,45 @@
+{
+    "name": "jd1378/laravel-accounting",
+    "description": "Double-entry accounting core for Laravel: append-only journal, idempotent posting, period close, derived balances and invariant checks.",
+    "type": "library",
+    "license": "proprietary",
+    "keywords": ["laravel", "accounting", "ledger", "double-entry", "bookkeeping"],
+    "require": {
+        "php": "^8.2",
+        "illuminate/console": "^11.0|^12.0|^13.0",
+        "illuminate/database": "^11.0|^12.0|^13.0",
+        "illuminate/support": "^11.0|^12.0|^13.0"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^9.0|^10.0|^11.0",
+        "phpunit/phpunit": "^11.0|^12.0"
+    },
+    "suggest": {
+        "ext-intl": "Required by JalaliMonthlyCalendar (Persian fiscal calendar)."
+    },
+    "autoload": {
+        "psr-4": {
+            "Jd1378\\Accounting\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Jd1378\\Accounting\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Jd1378\\Accounting\\AccountingServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

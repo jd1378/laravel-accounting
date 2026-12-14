@@ -1,0 +1,34 @@
+<?php
+
+namespace Jd1378\Accounting\Invariants\Checks;
+
+use Jd1378\Accounting\Invariants\Breach;
+use Jd1378\Accounting\Invariants\Invariant;
+use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Support\AccountingDb;
+
+/** Every entry has its declared lines (at least two) and they sum to zero. */
+final class EntriesBalance implements Invariant
+{
+    public function name(): string
+    {
+        return 'entries_balance';
+    }
+
+    public function check(Ledger $ledger): iterable
+    {
+        $rows = AccountingDb::connection()->table('accounting_entries as e')
+            ->leftJoin('accounting_lines as l', 'l.entry_id', '=', 'e.id')
+            ->where('e.ledger_id', $ledger->getKey())
+            ->groupBy('e.id', 'e.line_count')
+            ->havingRaw('count(l.id) <> e.line_count or count(l.id) < 2 or coalesce(sum(l.amount), 0) <> 0')
+            ->selectRaw('e.id as id, e.line_count as declared, count(l.id) as n, coalesce(sum(l.amount), 0) as total')
+            ->get();
+
+        foreach ($rows as $r) {
+            yield new Breach($this->name(), $ledger->getKey(), "entry {$r->id} is not balanced", [
+                'entry_id' => $r->id, 'declared_lines' => (int) $r->declared, 'lines' => (int) $r->n, 'sum' => (int) $r->total,
+            ]);
+        }
+    }
+}

@@ -1,0 +1,34 @@
+<?php
+
+namespace Jd1378\Accounting\Reports;
+
+use Jd1378\Accounting\Enums\AccountType;
+
+final class TrialBalanceRow
+{
+    public function __construct(
+        public readonly string $accountId,
+        public readonly string $code,
+        public readonly string $name,
+        public readonly AccountType $type,
+        /** Signed sum, debit positive. */
+        public readonly int $net,
+    ) {
+    }
+
+    public function debit(): int
+    {
+        return max($this->net, 0);
+    }
+
+    public function credit(): int
+    {
+        return max(-$this->net, 0);
+    }
+
+    /** Positive when the account holds what its type normally holds. */
+    public function balance(): int
+    {
+        return $this->type->naturalBalance($this->net);
+    }
+}
