@@ -75,6 +75,24 @@ class ReversalTest extends TestCase
         $this->assertSame('2026-03-15', $this->accounting->reverse($original, 'late find')->entry_date->toDateString());
     }
 
+    public function test_today_is_the_ledgers_day_not_utc(): void
+    {
+        // 21:00 UTC on the 14th is 00:30 on the 15th in Tehran.
+        $this->freezeAt('2026-03-14 21:00:00');
+        $tehran = $this->accounting->createLedger('Tehran books', 'USD', 'Asia/Tehran');
+        $this->accounting->seedChart($tehran, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
+            ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $there = $this->accounting->post($tehran, $this->sale('T1', 100, '2026-01-10'));
+        $here = $this->accounting->post($this->ledger, $this->sale('U1', 100, '2026-01-10'));
+        $this->accounting->hardClosePeriod($tehran, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        $this->assertSame('2026-03-15', $this->accounting->reverse($there, 'late find')->entry_date->toDateString());
+        $this->assertSame('2026-03-14', $this->accounting->reverse($here, 'late find')->entry_date->toDateString());
+    }
+
     public function test_reversal_works_with_an_enforced_morph_map(): void
     {
         Relation::enforceMorphMap([]);

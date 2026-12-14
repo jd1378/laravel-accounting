@@ -39,5 +39,6 @@ class Currency extends Model
                 throw new ImmutableRecord("Currency {$c->getOriginal('code')}: code and decimals never change.");
             }
         });
+        static::deleted(fn (Currency $c) => app(\Jd1378\Accounting\Currencies\CurrencyBook::class)->forget($c->code));
     }
 }

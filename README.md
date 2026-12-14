@@ -104,7 +104,11 @@ There is no `debit()` / `credit()`: one way to write leaves one way to be wrong,
 
 `post()` returns the entry with `wasRecentlyCreated` true when it was just written and false for a replay. `preview()` checks the draft and its accounts only: the period, `never_negative` balances and an existing entry under the same key are checked by `post()`.
 
-Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException` (also a serialization failure under REPEATABLE READ), or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. Hard close, revaluation and the year-end close refuse to run under any other level. See ARCHITECTURE.md.
+Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException` (also a serialization failure under REPEATABLE READ), or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. Hard close, revaluation and the year-end close refuse to run under any other level. **On MySQL and MariaDB**, which default to REPEATABLE READ, set the accounting connection to READ COMMITTED (`'isolation_level' => 'READ COMMITTED'` in its `config/database.php` entry); closes and postings that decrease a `never_negative` balance refuse to run otherwise, because there a stale snapshot would pass silently. See ARCHITECTURE.md.
+
+### Testing your application
+
+The ledger tables are append-only and, on PostgreSQL, refuse `TRUNCATE`. Reset them between tests with `RefreshDatabase` (transactions) or `DatabaseMigrations`, not `DatabaseTruncation`. To erase one ledger on purpose, use `Accounting::purgeLedger()`.
 
 ### Closing periods and years
 

@@ -38,8 +38,8 @@ final class Balances
         $day = $asOf === null ? null : self::day($asOf);
         $only = self::party($party);
 
-        $units = $this->net($account->ledger_id, $day, [$account->getKey()], $only, $currency, true)[$account->getKey()] ?? 0;
-        $base = $this->net($account->ledger_id, $day, [$account->getKey()], $only, $currency, false)[$account->getKey()] ?? 0;
+        // Units and base from the same statements, so they describe one moment.
+        [$units, $base] = $this->sums($account->ledger_id, $day, [$account->getKey()], $only, $currency)[$account->getKey()] ?? [0, 0];
 
         return new Balance($currency, $account->natural($units), $account->natural($base));
     }
@@ -265,6 +265,22 @@ final class Balances
         if ($units && $currency === null) {
             throw new InvalidArgumentException('Units are only meaningful in one currency.');
         }
+
+        return array_map(fn (array $p) => $p[$units ? 0 : 1], $this->sums($ledgerId, $asOfDay, $accountIds, $party, $currency));
+    }
+
+    /**
+     * [units, base] per account id, signed debit-positive. Units are only
+     * meaningful with $currency. Closed-period totals are immutable and the
+     * open rows are read in one statement, so both numbers come from the
+     * same moment even while postings commit.
+     *
+     * @param  list<string>|null  $accountIds
+     * @param  array{0: ?string, 1: ?string}|null  $party
+     * @return array<string, array{0: int, 1: int}>
+     */
+    private function sums(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
+    {
         $db = AccountingDb::connection();
         [$partyType, $partyId] = $party ?? [null, null];
         $net = [];
@@ -297,9 +313,7 @@ final class Balances
                 ->where('p.status', PeriodStatus::Closed->value)
                 ->where('p.ends_before', '<=', $cutoff)
                 ->groupBy('b.account_id')
-                ->selectRaw($units
-                    ? 'b.account_id as account_id, sum(b.net_amount) as net'
-                    : 'b.account_id as account_id, sum(b.base_debit) - sum(b.base_credit) as net');
+                ->selectRaw('b.account_id as account_id, sum(b.net_amount) as units, sum(b.base_debit) - sum(b.base_credit) as base');
             if ($currency !== null) {
                 $closed->where('b.currency', $currency);
             }
@@ -310,15 +324,14 @@ final class Balances
                 $closed->whereIn('b.account_id', $accountIds);
             }
             foreach ($closed->get() as $r) {
-                $net[(string) $r->account_id] = Ints::fromDb($r->net);
+                $net[(string) $r->account_id] = [Ints::fromDb($r->units), Ints::fromDb($r->base)];
             }
         }
 
-        $column = $units ? 'amount' : 'base_amount';
         $open = $db->table('accounting_transfer_sides as s')
             ->where('s.ledger_id', $ledgerId)
             ->groupBy('s.account_id')
-            ->selectRaw("s.account_id as account_id, sum(s.{$column}) as net");
+            ->selectRaw('s.account_id as account_id, sum(s.amount) as units, sum(s.base_amount) as base');
         if ($cutoff !== null) {
             $open->where('s.entry_date', '>=', $cutoff);
         }
@@ -338,7 +351,8 @@ final class Balances
         }
         foreach ($open->get() as $r) {
             $id = (string) $r->account_id;
-            $net[$id] = ($net[$id] ?? 0) + Ints::fromDb($r->net);
+            [$u, $b] = $net[$id] ?? [0, 0];
+            $net[$id] = [Ints::add($u, Ints::fromDb($r->units)), Ints::add($b, Ints::fromDb($r->base))];
         }
 
         return $net;

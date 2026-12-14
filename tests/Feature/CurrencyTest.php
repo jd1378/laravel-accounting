@@ -18,6 +18,24 @@ class CurrencyTest extends TestCase
         $this->accounting->defineCurrency('USD', 3);
     }
 
+    public function test_an_unused_currency_can_be_deleted_and_a_used_one_cannot(): void
+    {
+        $book = app(CurrencyBook::class);
+        $this->accounting->defineCurrency('ZZZ', 2);
+        $this->assertSame(2, $book->decimals('ZZZ'));
+
+        \Jd1378\Accounting\Models\Currency::query()->findOrFail('ZZZ')->delete();
+
+        try {
+            $book->decimals('ZZZ');
+            $this->fail('a deleted currency is still known');
+        } catch (InvalidEntry) {
+        }
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        \Jd1378\Accounting\Models\Currency::query()->findOrFail('USD')->delete();
+    }
+
     public function test_codes_and_decimals_are_checked(): void
     {
         foreach ([["USD\n", 2], ['usd', 2], ['X', 2], ['ABC', 9], ['ABC', -1]] as [$code, $decimals]) {

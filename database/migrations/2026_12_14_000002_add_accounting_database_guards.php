@@ -293,11 +293,10 @@ CREATE TRIGGER accounting_ledgers_guard BEFORE UPDATE ON accounting_ledgers
   FOR EACH ROW EXECUTE FUNCTION accounting_ledgers_guard();
 
 -- ---- Currencies ----------------------------------------------------------
+-- A currency nothing uses can be deleted (a typo); once a ledger, account or
+-- transfer uses it, the RESTRICT foreign keys refuse the delete.
 CREATE OR REPLACE FUNCTION accounting_currencies_guard() RETURNS trigger AS $$
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    RAISE EXCEPTION 'accounting: a defined currency is permanent';
-  END IF;
   IF NEW.code <> OLD.code OR NEW.decimals <> OLD.decimals THEN
     RAISE EXCEPTION 'accounting: a currency''s code and decimals never change';
   END IF;
@@ -305,7 +304,7 @@ BEGIN
 END
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER accounting_currencies_guard BEFORE UPDATE OR DELETE ON accounting_currencies
+CREATE TRIGGER accounting_currencies_guard BEFORE UPDATE ON accounting_currencies
   FOR EACH ROW EXECUTE FUNCTION accounting_currencies_guard();
 
 -- ---- Periods -------------------------------------------------------------

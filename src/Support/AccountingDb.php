@@ -15,19 +15,52 @@ final class AccountingDb
     }
 
     /**
-     * Closing reads balances after waiting for the ledger lock. Under
-     * REPEATABLE READ the snapshot predates the wait and would miss postings
+     * Some reads happen after waiting for a lock: a close reads balances
+     * after the ledger lock, a never-negative check after the balance lock.
+     * Under REPEATABLE READ the snapshot can predate the wait and miss rows
      * that committed meanwhile, without any error: refuse instead.
+     *
+     * @param  list<string>  $drivers  where the check applies
      */
-    public static function assertReadCommitted(string $what): void
+    public static function assertReadCommitted(string $what, array $drivers = ['pgsql', 'mysql', 'mariadb']): void
     {
         $db = self::connection();
-        if ($db->getDriverName() !== 'pgsql') {
+        if (! in_array($db->getDriverName(), $drivers, true)) {
             return;
         }
-        $level = $db->selectOne("select current_setting('transaction_isolation') as level")->level;
-        if ($level !== 'read committed') {
-            throw new LogicException("{$what} must run under READ COMMITTED (got {$level}).");
+        $level = self::isolationLevel();
+        if ($level !== null && $level !== 'read committed') {
+            throw new LogicException("{$what} must run under READ COMMITTED (got {$level}). "
+                .'MySQL and MariaDB default to REPEATABLE READ: set transaction_isolation = READ-COMMITTED on the accounting connection.');
+        }
+    }
+
+    /** The current isolation level, lower-case with spaces ('read committed'); null where it does not apply (SQLite). */
+    public static function isolationLevel(): ?string
+    {
+        $db = self::connection();
+        $raw = match ($db->getDriverName()) {
+            'pgsql' => $db->selectOne("select current_setting('transaction_isolation') as level")->level,
+            'mysql', 'mariadb' => self::mysqlIsolation($db),
+            default => null,
+        };
+
+        return $raw === null ? null : self::normalizeIsolation($raw);
+    }
+
+    /** 'REPEATABLE-READ' (MySQL), 'repeatable read' (PostgreSQL) -> 'repeatable read'. */
+    public static function normalizeIsolation(string $level): string
+    {
+        return strtolower(str_replace(['-', '_'], ' ', trim($level)));
+    }
+
+    private static function mysqlIsolation(ConnectionInterface $db): string
+    {
+        try {
+            return (string) $db->selectOne('select @@session.transaction_isolation as level')->level;
+        } catch (\Throwable) {
+            // MySQL < 5.7.20 and MariaDB < 11.1 only know tx_isolation.
+            return (string) $db->selectOne('select @@session.tx_isolation as level')->level;
         }
     }
 }

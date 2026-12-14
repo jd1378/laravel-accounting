@@ -18,9 +18,10 @@ final class CurrencyBook
 
     /**
      * Define a currency (idempotent): the decimals of its minor unit, the unit
-     * amounts are stored in. At most 8; never changes once defined, and a
-     * defined currency is never deleted. $name is kept from the first
-     * definition.
+     * amounts are stored in. At most 8; never changes once defined. A
+     * currency nothing uses yet can be deleted (Currency::delete(), e.g. a
+     * typo); once a ledger, account or transfer uses it, the delete is
+     * refused. $name is kept from the first definition.
      */
     public function define(string $code, int $decimals, ?string $name = null): Currency
     {
@@ -37,6 +38,12 @@ final class CurrencyBook
         }
 
         return $currency;
+    }
+
+    /** @internal called when a currency row is deleted */
+    public function forget(string $code): void
+    {
+        unset($this->decimals[$code]);
     }
 
     public function decimals(string $code): int

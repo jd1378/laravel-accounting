@@ -27,27 +27,27 @@ class PostgresGuardsTest extends TestCase
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
 
-        $this->assertRefused(fn () => DB::table('accounting_entries')->where('id', $entry->getKey())->update(['description' => 'x']));
-        $this->assertRefused(fn () => DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->update(['amount' => 1]));
-        $this->assertRefused(fn () => DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete());
+        $this->assertRefused(fn () => DB::table('accounting_entries')->where('id', $entry->getKey())->update(['description' => 'x']), 'entry update', 'append-only');
+        $this->assertRefused(fn () => DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->update(['amount' => 1]), 'transfer update', 'append-only');
+        $this->assertRefused(fn () => DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete(), 'transfer delete', 'append-only');
     }
 
     public function test_every_row_is_balanced_by_construction(): void
     {
         foreach ([
-            'negative amount' => ['amount' => -100, 'base_amount' => -100],
-            'base differs in the base currency' => ['amount' => 100, 'base_amount' => 101],
-            'both zero' => ['amount' => 0, 'base_amount' => 0],
-        ] as $what => $amounts) {
+            'negative amount' => [['amount' => -100, 'base_amount' => -100], 'amounts_check'],
+            'base differs in the base currency' => [['amount' => 100, 'base_amount' => 101], 'base_check'],
+            'both zero' => [['amount' => 0, 'base_amount' => 0], 'amounts_check'],
+        ] as $what => [$amounts, $expect]) {
             $this->assertRefused(fn () => DB::transaction(function () use ($amounts) {
                 $id = $this->rawEntry('2026-03-10', 1);
                 $this->rawTransfer($id, 1, '1100', '4000', $amounts);
-            }), $what);
+            }), $what, $expect);
         }
         $this->assertRefused(fn () => DB::transaction(function () {
             $id = $this->rawEntry('2026-03-10', 1);
             $this->rawTransfer($id, 1, '1100', '1100');
-        }), 'same account on both sides');
+        }), 'same account on both sides', 'sides_check');
         $this->assertSame(0, $this->entryCount());
     }
 
@@ -56,7 +56,7 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::transaction(function () {
             $id = $this->rawEntry('2026-03-10', 2);
             $this->rawTransfer($id, 1, '1100', '4000');
-        }));
+        }), 'missing transfer', 'has 1 of its 2 transfers');
         $this->assertSame(0, $this->entryCount());
     }
 
@@ -74,7 +74,7 @@ class PostgresGuardsTest extends TestCase
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
 
-        $this->assertRefused(fn () => $this->rawTransfer($entry->getKey(), 2, '1100', '4000'));
+        $this->assertRefused(fn () => $this->rawTransfer($entry->getKey(), 2, '1100', '4000'), 'late transfer', 'already has its 1 transfers');
     }
 
     public function test_rows_stay_in_their_ledger_and_on_their_entry_date(): void
@@ -85,11 +85,11 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::transaction(function () use ($other) {
             $id = $this->rawEntry('2026-03-10', 1);
             $this->rawTransfer($id, 1, '1100', '4000', ['debit_account_id' => $other->account('1100')->getKey()]);
-        }), 'cross-ledger account');
+        }), 'cross-ledger account', 'accounting_transfers_debit_fk');
         $this->assertRefused(fn () => DB::transaction(function () {
             $id = $this->rawEntry('2026-03-10', 1);
             $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-03-11']);
-        }), 'transfer dated off its entry');
+        }), 'transfer dated off its entry', 'accounting_transfers_entry_fk');
     }
 
     public function test_account_rules_are_enforced_on_raw_transfers(): void
@@ -98,15 +98,15 @@ class PostgresGuardsTest extends TestCase
             ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
         ]);
         foreach ([
-            'party on a no-party account' => ['1100', '4000', ['debit_party_type' => 'x', 'debit_party_id' => '1']],
-            'control account without party' => ['1200', '4000', []],
-            'group account' => ['1000', '4000', []],
-            'wrong fixed currency' => ['1150', '4000', []],
-        ] as $what => [$debit, $credit, $extra]) {
+            'party on a no-party account' => ['1100', '4000', ['debit_party_type' => 'x', 'debit_party_id' => '1'], 'takes no party'],
+            'control account without party' => ['1200', '4000', [], 'needs a party'],
+            'group account' => ['1000', '4000', [], 'is a group account'],
+            'wrong fixed currency' => ['1150', '4000', [], 'only takes USDT'],
+        ] as $what => [$debit, $credit, $extra, $expect]) {
             $this->assertRefused(fn () => DB::transaction(function () use ($debit, $credit, $extra) {
                 $id = $this->rawEntry('2026-03-10', 1);
                 $this->rawTransfer($id, 1, $debit, $credit, $extra);
-            }), $what);
+            }), $what, $expect);
         }
     }
 
@@ -119,7 +119,7 @@ class PostgresGuardsTest extends TestCase
                 'reverses_entry_id' => $reversal->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false,
             ]);
             $this->rawTransfer($id, 1, '1100', '4000');
-        }));
+        }), 'reversal of a reversal', 'accounting_entries_reverses_fk');
     }
 
     public function test_nothing_is_written_behind_a_close(): void
@@ -136,15 +136,15 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::transaction(function () use ($feb) {
             $id = $this->rawEntry('2026-02-10', 1, $feb);
             $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-02-10']);
-        }), 'ordinary entry in a soft-closed period');
+        }), 'ordinary entry in a soft-closed period', 'inside a closed period');
     }
 
     public function test_a_closed_period_never_reopens(): void
     {
         $period = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
-        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->update(['status' => 'open']));
-        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete());
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->update(['status' => 'open']), 'reopen a closed period', 'closed and final');
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete(), 'delete a closed period', 'is permanent');
     }
 
     public function test_a_closed_period_certificate_cannot_be_forged(): void
@@ -157,18 +157,18 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::table('accounting_period_balances')->insert([
             'period_id' => $closed->getKey(), 'account_id' => $cash, 'currency' => 'USD', 'party_key' => 'x:1',
             'net_amount' => 1_000_000, 'base_debit' => 1_000_000, 'base_credit' => 0,
-        ]), 'certificate row added to a closed period');
+        ]), 'certificate row added to a closed period', 'certificate of a closed period is final');
 
         // Closing by hand without a matching certificate would drop the period's rows from balances.
         $this->accounting->post($this->ledger, $this->sale('S2', 300, '2026-02-10'));
         $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $feb)
             ->update(['status' => 'closed', 'checksum' => str_repeat('0', 64), 'entry_count' => 1, 'closed_at' => now()]),
-            'closed without a certificate');
+            'closed without a certificate', 'does not match its entries');
         $this->assertRefused(fn () => DB::table('accounting_periods')->insert([
             'id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(), 'key' => '2026-09', 'fiscal_year' => '2026',
             'starts_on' => '2026-09-01', 'ends_before' => '2026-10-01', 'status' => 'closed',
-        ]), 'period created closed');
+        ]), 'period created closed', 'created open');
 
         $this->assertSame(800, $this->bal('1100'));
         $this->accounting->hardClosePeriod($this->ledger, '2026-02');
@@ -218,20 +218,20 @@ class PostgresGuardsTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->assertRefused(fn () => DB::table('accounting_accounts')
-            ->where('id', $this->ledger->account('4000')->getKey())->update(['type' => 'expense']));
+            ->where('id', $this->ledger->account('4000')->getKey())->update(['type' => 'expense']), 'account type change', 'never change');
         $this->assertRefused(fn () => DB::table('accounting_accounts')
-            ->where('id', $this->ledger->account('1100')->getKey())->update(['parties' => 'required']));
-        $this->assertRefused(fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['timezone' => 'Asia/Tehran']));
-        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USDT')->update(['decimals' => 8]));
+            ->where('id', $this->ledger->account('1100')->getKey())->update(['parties' => 'required']), 'rules of a used account', 'posting rules are fixed');
+        $this->assertRefused(fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['timezone' => 'Asia/Tehran']), 'ledger timezone', 'keeps its base currency');
+        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USDT')->update(['decimals' => 8]), 'currency decimals', 'never change');
 
         $this->accounting->seedChart($this->ledger, [
             ['code' => '1900', 'name' => 'Sub group', 'type' => 'asset', 'parent' => '1000', 'postable' => false],
         ]);
         $assets = $this->ledger->account('1000')->getKey();
         $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $assets)
-            ->update(['parent_id' => $this->ledger->account('1900')->getKey()]), 'cycle');
+            ->update(['parent_id' => $this->ledger->account('1900')->getKey()]), 'cycle', 'may not form a cycle');
         $this->assertRefused(fn () => DB::table('accounting_accounts')
-            ->where('id', $this->ledger->account('2300')->getKey())->update(['parent_id' => $assets]), 'parent of another type');
+            ->where('id', $this->ledger->account('2300')->getKey())->update(['parent_id' => $assets]), 'parent of another type', 'same ledger and type');
     }
 
     public function test_purge_erases_a_whole_ledger_and_nothing_else(): void
@@ -246,12 +246,12 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::transaction(function () use ($other, $entry) {
             DB::select("select set_config('accounting.purge_ledger', ?, true)", [$other->getKey()]);
             DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete();
-        }));
+        }), 'purge flag of another ledger', 'append-only');
         $this->assertRefused(fn () => DB::transaction(function () use ($entry) {
             DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
             DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete();
             $this->rawTransfer($entry->getKey(), 1, '1100', '4000', ['amount' => 9, 'base_amount' => 9]);
-        }));
+        }), 'insert while purging', 'is being purged');
 
         $this->accounting->purgeLedger($this->ledger);
         $this->assertSame(0, DB::table('accounting_entries')->where('ledger_id', $this->ledger->getKey())->count());
@@ -315,7 +315,170 @@ class PostgresGuardsTest extends TestCase
     }
 
     /** @param  string  $expect  a fragment of the refusal, so another error cannot pass for the guard */
-    private function assertRefused(callable $write, string $what = '', string $expect = ''): void
+    public function test_an_open_posting_blocks_the_real_close(): void
+    {
+        DB::beginTransaction();
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+
+        $error = $this->onSecondConnection(fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-02'));
+
+        DB::rollBack();
+        $this->assertStringContainsString('55P03', (string) $error, 'the close must wait for the open posting');
+        $this->assertNull($this->onSecondConnection(fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-02')),
+            'once the posting is gone the close goes through');
+    }
+
+    public function test_a_running_close_blocks_a_real_posting(): void
+    {
+        DB::beginTransaction();
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+
+        $error = $this->onSecondConnection(fn () => $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10')));
+
+        DB::rollBack();
+        $this->assertStringContainsString('55P03', (string) $error, 'the posting must wait for the running close');
+        $this->assertNull($this->onSecondConnection(fn () => $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'))));
+    }
+
+    public function test_two_workers_posting_the_same_key_converge_on_one_entry(): void
+    {
+        $draft = $this->sale('S1', 100, '2026-03-10');
+        $period = app(PeriodManager::class)->ensure($this->ledger, '2026-03')->getKey();
+        $winner = (string) Str::ulid();
+
+        // Another worker inserts the same key and commits while this one is
+        // already waiting on the unique index: the race branch must answer
+        // with the winner instead of surfacing the unique violation.
+        $worker = $this->holdInAnotherProcess([
+            $this->rawEntrySql($winner, $period, 'test_sale', 'S1', 'issue', $draft->fingerprint('USD')),
+            $this->rawTransferSql($winner, '1100', '4000', 100),
+        ]);
+        $entry = $this->accounting->post($this->ledger, $draft);
+        $this->assertSame(0, $this->finish($worker));
+
+        $this->assertSame($winner, $entry->getKey());
+        $this->assertFalse($entry->wasRecentlyCreated);
+        $this->assertSame(1, $this->entryCount());
+    }
+
+    public function test_a_reversal_racing_another_reversal_is_refused_cleanly(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+        $theirs = (string) Str::ulid();
+
+        $worker = $this->holdInAnotherProcess([
+            $this->rawEntrySql($theirs, $original->period_id, 'raw', 'r1', 'raw', str_repeat('0', 64),
+                ['reverses_entry_id' => $original->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false]),
+            $this->rawTransferSql($theirs, '4000', '1100', 100),
+        ]);
+        try {
+            $this->accounting->reverse($original, 'typo');
+            $this->fail('a second reversal went through');
+        } catch (\Jd1378\Accounting\Exceptions\CannotReverse $e) {
+            $this->assertStringContainsString("already reversed by {$theirs}", $e->getMessage());
+        } finally {
+            $this->assertSame(0, $this->finish($worker));
+        }
+    }
+
+    /** Run $work with the package on a second database session (lock_timeout 300ms); returns the error message, or null. */
+    private function onSecondConnection(callable $work): ?string
+    {
+        config(['database.connections.pgsql_second' => config('database.connections.pgsql')]);
+        $previous = config('accounting.connection');
+        config(['accounting.connection' => 'pgsql_second']);
+        $db = DB::connection('pgsql_second');
+        $db->statement("set lock_timeout = '300ms'");
+        try {
+            $work();
+
+            return null;
+        } catch (\Throwable $e) {
+            return $e->getMessage();
+        } finally {
+            while ($db->transactionLevel() > 0) {
+                $db->rollBack();
+            }
+            config(['accounting.connection' => $previous]);
+            DB::purge('pgsql_second');
+        }
+    }
+
+    /**
+     * Start a separate PHP process that runs $statements in one transaction,
+     * signals, holds the transaction for a moment, then commits.
+     *
+     * @param  list<array{0: string, 1: list<mixed>}>  $statements
+     * @return array{0: resource, 1: array<int, resource>}
+     */
+    private function holdInAnotherProcess(array $statements, float $hold = 1.0): array
+    {
+        $cfg = config('database.connections.pgsql');
+        $code = <<<'PHP'
+$in = json_decode(stream_get_contents(STDIN), true);
+$pdo = new PDO($in['dsn'], $in['user'], $in['pass'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$pdo->beginTransaction();
+foreach ($in['statements'] as [$sql, $bindings]) { $pdo->prepare($sql)->execute($bindings); }
+fwrite(STDOUT, "ready\n"); fflush(STDOUT);
+usleep((int) ($in['hold'] * 1e6));
+$pdo->commit();
+PHP;
+        $proc = proc_open([PHP_BINARY, '-r', $code], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        fwrite($pipes[0], json_encode([
+            'dsn' => "pgsql:host={$cfg['host']};port={$cfg['port']};dbname={$cfg['database']}",
+            'user' => $cfg['username'], 'pass' => $cfg['password'], 'statements' => $statements, 'hold' => $hold,
+        ]));
+        fclose($pipes[0]);
+        if (fgets($pipes[1]) !== "ready\n") {
+            // Read stderr only on failure: reading it waits for the worker to exit.
+            $this->fail('worker failed: '.stream_get_contents($pipes[2]));
+        }
+
+        return [$proc, $pipes];
+    }
+
+    /** @param  array{0: resource, 1: array<int, resource>}  $worker */
+    private function finish(array $worker): int
+    {
+        [$proc, $pipes] = $worker;
+        $err = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+        $this->assertSame('', $err, 'worker stderr');
+
+        return $code;
+    }
+
+    /**
+     * @param  array<string, mixed>  $extra
+     * @return array{0: string, 1: list<mixed>}
+     */
+    private function rawEntrySql(string $id, string $periodId, string $sourceType, string $sourceId, string $purpose, string $fingerprint, array $extra = []): array
+    {
+        $row = $extra + [
+            'id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $periodId, 'entry_date' => '2026-03-10',
+            'description' => 'raw', 'source_type' => $sourceType, 'source_id' => $sourceId, 'purpose' => $purpose,
+            'fingerprint' => $fingerprint, 'transfer_count' => 1, 'created_at' => '2026-03-15 10:00:00',
+        ];
+        $row = array_map(fn ($v) => is_bool($v) ? ($v ? 'true' : 'false') : $v, $row);
+
+        return ['insert into accounting_entries ('.implode(', ', array_keys($row)).') values ('.implode(', ', array_fill(0, count($row), '?')).')', array_values($row)];
+    }
+
+    /** @return array{0: string, 1: list<mixed>} */
+    private function rawTransferSql(string $entryId, string $debitCode, string $creditCode, int $amount): array
+    {
+        return ['insert into accounting_transfers (entry_id, ledger_id, entry_date, seq, debit_account_id, credit_account_id, currency, base_currency, amount, base_amount, kind)
+                 values (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)', [
+            $entryId, $this->ledger->getKey(), '2026-03-10',
+            $this->ledger->account($debitCode)->getKey(), $this->ledger->account($creditCode)->getKey(),
+            'USD', 'USD', $amount, $amount, 'normal',
+        ]];
+    }
+
+    /** $expect: a fragment of the refusal, so a different guard (or a typo in the raw SQL) cannot pass for this one. */
+    private function assertRefused(callable $write, string $what, string $expect): void
     {
         try {
             $write();
@@ -446,7 +609,9 @@ class PostgresGuardsTest extends TestCase
         DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
 
         $this->assertRefused(fn () => DB::table('accounting_sequences')->update(['next_value' => -5]), 'negative counter', 'next_value_check');
-        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'EUR')->delete(), 'currency delete', 'permanent');
+        // An unused currency can be deleted (a typo); a used one cannot.
+        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USD')->delete(), 'delete a used currency', 'foreign key');
+        $this->assertSame(1, DB::table('accounting_currencies')->where('code', 'EUR')->delete());
         $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('1000')->getKey())
             ->update(['is_postable' => true]), 'group with children made postable', 'child accounts');
         $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('4000')->getKey())

@@ -266,6 +266,12 @@ final class Poster
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
         $guarded = $ordinary ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
+        if ($guarded !== []) {
+            // PostgreSQL turns a stale REPEATABLE READ snapshot into a
+            // serialization failure at the balance lock; MySQL would let the
+            // check below read the stale snapshot silently.
+            AccountingDb::assertReadCommitted('A posting that decreases a never_negative balance', ['mysql', 'mariadb']);
+        }
 
         $db = AccountingDb::connection();
         $entryId = (string) Str::ulid();

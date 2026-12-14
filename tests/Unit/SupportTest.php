@@ -32,4 +32,12 @@ class SupportTest extends TestCase
             }
         }
     }
+
+    public function test_isolation_levels_are_normalized_across_drivers(): void
+    {
+        $this->assertSame('read committed', \Jd1378\Accounting\Support\AccountingDb::normalizeIsolation('READ-COMMITTED'));
+        $this->assertSame('repeatable read', \Jd1378\Accounting\Support\AccountingDb::normalizeIsolation('REPEATABLE-READ'));
+        $this->assertSame('read committed', \Jd1378\Accounting\Support\AccountingDb::normalizeIsolation('read committed'));
+        $this->assertSame('serializable', \Jd1378\Accounting\Support\AccountingDb::normalizeIsolation(' SERIALIZABLE '));
+    }
 }

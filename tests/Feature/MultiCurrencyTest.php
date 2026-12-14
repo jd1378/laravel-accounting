@@ -180,6 +180,47 @@ class MultiCurrencyTest extends TestCase
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
     }
 
+    public function test_a_reversed_revaluation_can_be_redone_at_another_rate(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+        $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
+
+        $first = $this->accounting->revalue($this->ledger, '2026-03-14', $at(110));
+        $this->accounting->reverse($first, 'wrong rate');
+        $this->assertSame([10_000, 0], [$this->bal('1150'), $this->bal('7900')]);
+
+        $second = $this->accounting->revalue($this->ledger, '2026-03-14', $at(105));
+
+        $this->assertNotSame($first->getKey(), $second->getKey());
+        $this->assertSame('revaluation:2', $second->purpose);
+        $this->assertSame([10_500, 500], [$this->bal('1150'), $this->bal('7900')]);
+        $this->assertSame(100_000000, $this->accounting->balance($this->ledger->account('1150'))->amount);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_the_year_end_close_moves_value_and_leaves_foreign_units(): void
+    {
+        $this->freezeAt('2027-01-10 10:00:00');
+        $this->accounting->post($this->ledger, EntryDraft::forRef('inv', '1', 'issue', '2026-06-10', 'USDT invoice')
+            ->increase('1250', 100_000000, $this->customer, 'USDT', 10_000)
+            ->increase('4000', 100_000000, currency: 'USDT', baseAmount: 10_000));
+
+        $close = $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+
+        // P&L is measured in the base currency: its value moves to retained
+        // earnings, while the USDT units stay on the revenue account (the
+        // closing rows move base amount only).
+        $sales = $this->accounting->balance($this->ledger->account('4000'), currency: 'USDT');
+        $retained = $this->accounting->balance($this->ledger->account('3900'), currency: 'USDT');
+        $this->assertSame([100_000000, 0], [$sales->amount, $sales->baseAmount]);
+        $this->assertSame([0, 10_000], [$retained->amount, $retained->baseAmount]);
+        $this->assertSame([0, 10_000], [$this->bal('4000'), $this->bal('3900')]);
+        $this->assertSame(['closing'], $close->transfers->map(fn ($t) => $t->kind->value)->unique()->values()->all());
+        $this->assertSame(10_000, $this->accounting->incomeStatement($this->ledger, '2026-01-01', '2026-12-31')->netIncome());
+        $this->assertTrue($this->accounting->trialBalance($this->ledger)->isBalanced());
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
     public function test_mixed_currencies_need_an_exchange_account(): void
     {
         config(['accounting.exchange.account' => null]);
