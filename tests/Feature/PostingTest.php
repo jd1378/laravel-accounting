@@ -2,116 +2,158 @@
 
 namespace Jd1378\Accounting\Tests\Feature;
 
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Exceptions\PeriodClosed;
-use Jd1378\Accounting\Models\Line;
+use Jd1378\Accounting\Models\Entry;
+use Jd1378\Accounting\Models\Transfer;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
 
+enum InvoicePurpose: string
+{
+    case Issue = 'issue';
+}
+
 class PostingTest extends TestCase
 {
-    public function test_posts_a_compound_balanced_entry(): void
+    public function test_a_sale_with_tax_is_stored_as_balanced_transfers(): void
     {
-        $entry = $this->accounting->post($this->ledger,
-            EntryDraft::forRef('test_invoice', 'INV-1', 'issue', '2026-03-10', 'Invoice INV-1')
-                ->debit('1200', 11_000, $this->customer)
-                ->credit('4000', 10_000)
-                ->credit('2300', 1_000));
+        $draft = EntryDraft::forRef('test_invoice', 'INV-1', InvoicePurpose::Issue, '2026-03-10', 'Invoice INV-1')
+            ->increase('1200', 11_000, $this->customer)
+            ->increase('4000', 10_000)
+            ->increase('2300', 1_000);
+
+        $entry = $this->accounting->post($this->ledger, $draft);
 
         $this->assertSame('JE-2026-000001', $entry->number);
+        $this->assertSame('issue', $entry->purpose);
         $this->assertSame('2026-03', $entry->period->key);
-        $this->assertSame(3, $entry->line_count);
-        $this->assertSame([11_000, -10_000, -1_000], $entry->lines->pluck('amount')->all());
-        $this->assertSame(0, (int) Line::query()->sum('amount'));
+        $this->assertSame(2, $entry->transfer_count);
+        $rows = $entry->transfers->map(fn (Transfer $t) => [$t->debitAccount->code, $t->creditAccount->code, $t->amount])->all();
+        $this->assertEqualsCanonicalizing([['1200', '4000', 10_000], ['1200', '2300', 1_000]], $rows);
 
-        $this->assertSame(11_000, $this->accounting->balance($this->ledger->account('1200')));
-        $this->assertSame(11_000, $this->accounting->balance($this->ledger->account('1200'), null, $this->customer));
-        $this->assertSame(10_000, $this->accounting->balance($this->ledger->account('4000')));
+        $this->assertSame(11_000, $this->bal('1200'));
+        $this->assertSame(11_000, $this->bal('1200', null, $this->customer));
+        $this->assertSame(10_000, $this->bal('4000'));
         $this->assertTrue($this->accounting->trialBalance($this->ledger)->isBalanced());
+        $this->assertTrue($this->accounting->verify()->ok());
     }
 
-    public function test_refuses_an_unbalanced_entry(): void
+    public function test_preview_shows_debits_and_credits_without_writing(): void
+    {
+        $preview = $this->accounting->preview($this->ledger, $this->expense('E1', 300));
+
+        $this->assertSame(['Dr 5000 300 USD (base 300)', 'Cr 1100 300 USD (base 300)'], $preview->journal());
+        $this->assertCount(1, $preview->transfers);
+        $this->assertSame(0, $this->entryCount());
+    }
+
+    public function test_an_unbalanced_entry_is_refused_with_its_journal(): void
+    {
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
+                ->increase('1100', 100)->increase('4000', 99));
+            $this->fail('posted an unbalanced entry');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('Dr 1100 100 USD', $e->getMessage());
+        }
+    }
+
+    public function test_a_full_swap_is_caught_when_one_side_is_wrong(): void
+    {
+        // "A sale decreases cash" + "increases sales": does not balance.
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
+            ->decrease('1100', 100)->increase('4000', 100));
+    }
+
+    public function test_a_single_line_entry_is_refused(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')->increase('1100', 100));
+    }
+
+    public function test_unknown_and_group_accounts_are_refused(): void
+    {
+        foreach (['9999', '1000'] as $code) {
+            try {
+                $this->accounting->post($this->ledger, EntryDraft::forRef('x', $code, 'r', '2026-03-10', 'bad')
+                    ->increase($code, 100)->increase('4000', 100));
+                $this->fail("posted to {$code}");
+            } catch (InvalidEntry) {
+            }
+        }
+        $this->assertSame(0, $this->entryCount());
+    }
+
+    public function test_party_rules(): void
+    {
+        // Required: a receivable needs a party.
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
+                ->increase('1200', 100)->increase('4000', 100));
+            $this->fail('receivable without party');
+        } catch (InvalidEntry) {
+        }
+        // None: a stray party on sales is refused.
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '2', 'r', '2026-03-10', 'bad')
+            ->increase('1100', 100)->increase('4000', 100, $this->customer));
+    }
+
+    public function test_an_account_cannot_go_up_and_down_in_one_entry(): void
     {
         $this->expectException(InvalidEntry::class);
         $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-            ->debit('1100', 100)->credit('4000', 99));
+            ->increase('1100', 100)->decrease('1100', 40)->increase('4000', 60));
     }
 
-    public function test_refuses_a_single_line_entry(): void
-    {
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')->debit('1100', 100));
-    }
-
-    public function test_refuses_an_unknown_account(): void
-    {
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-            ->debit('9999', 100)->credit('4000', 100));
-    }
-
-    public function test_refuses_a_group_account(): void
-    {
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-            ->debit('1000', 100)->credit('4000', 100));
-    }
-
-    public function test_a_control_account_needs_a_party(): void
-    {
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-            ->debit('1200', 100)->credit('4000', 100));
-    }
-
-    public function test_refuses_an_archived_account(): void
+    public function test_an_archived_account_is_refused(): void
     {
         $this->ledger->account('5000')->update(['archived_at' => now()]);
 
         $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-            ->debit('5000', 100)->credit('1100', 100));
+        $this->accounting->post($this->ledger, $this->expense('E1', 100));
     }
 
-    public function test_refuses_an_amount_over_the_cap(): void
+    public function test_guards_on_amounts_and_dates(): void
     {
         config(['accounting.posting.max_line_amount' => 1_000]);
-
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, $this->sale('S1', 1_001));
-    }
-
-    public function test_refuses_a_date_too_far_ahead(): void
-    {
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-05-01'));
-    }
-
-    public function test_refuses_a_date_before_the_books_start(): void
-    {
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S1', 1_001));
+            $this->fail('over the cap');
+        } catch (InvalidEntry) {
+        }
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-05-01'));
+            $this->fail('too far ahead');
+        } catch (InvalidEntry) {
+        }
         $this->ledger->update(['starts_on' => '2026-03-01']);
-
         $this->expectException(PeriodClosed::class);
-        $this->accounting->post($this->ledger->fresh(), $this->sale('S1', 100, '2026-02-28'));
+        $this->accounting->post($this->ledger->fresh(), $this->sale('S3', 100, '2026-02-28'));
     }
 
-    public function test_debit_and_credit_take_positive_amounts(): void
+    public function test_amounts_are_positive(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
-        EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')->debit('1100', -5);
+        $this->expectException(InvalidArgumentException::class);
+        EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')->increase('1100', -5);
     }
 
     public function test_a_failed_post_leaves_nothing_behind(): void
     {
         try {
             $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-                ->debit('1100', 100)->credit('9999', 100));
+                ->increase('1100', 100)->increase('9999', 100));
         } catch (InvalidEntry) {
         }
 
         $this->assertSame(0, $this->entryCount());
         $this->accounting->post($this->ledger, $this->sale('S1'));
-        $this->assertSame('JE-2026-000001', \Jd1378\Accounting\Models\Entry::query()->value('number'));
+        $this->assertSame('JE-2026-000001', Entry::query()->value('number'));
     }
 
     public function test_ledgers_are_isolated(): void
@@ -125,59 +167,66 @@ class PostingTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1', 500));
         $this->accounting->post($other, $this->sale('S1', 700));
 
-        $this->assertSame(500, $this->accounting->balance($this->ledger->account('1100')));
-        $this->assertSame(700, $this->accounting->balance($other->account('1100')));
+        $this->assertSame(500, $this->bal('1100'));
+        $this->assertSame(700, $this->accounting->baseBalance($other->account('1100')));
         $this->assertSame(2, $this->entryCount());
-    }
-
-    public function test_line_count_is_capped_at_the_column_limit(): void
-    {
-        $draft = EntryDraft::forRef('x', 'big', 'r', '2026-03-10', 'big');
-        for ($i = 0; $i < 16_384; $i++) {
-            $draft->debit('1100', 1)->credit('4000', 1);
-        }
-
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, $draft);
-    }
-
-    public function test_a_control_account_needs_a_party_type_too(): void
-    {
-        $this->expectException(InvalidEntry::class);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
-            ->signedLine(new \Jd1378\Accounting\Posting\DraftLine('1200', 100, null, '1'))
-            ->credit('4000', 100));
     }
 
     public function test_a_ledger_with_entries_keeps_its_identity(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1'));
 
-        $this->expectException(\Jd1378\Accounting\Exceptions\ImmutableRecord::class);
+        $this->expectException(ImmutableRecord::class);
         $this->ledger->update(['timezone' => 'Asia/Tehran']);
     }
 
-    public function test_an_account_parent_must_be_a_group_of_the_same_type(): void
+    public function test_account_parent_rules(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
-        $this->accounting->seedChart($this->ledger, [
-            ['code' => '1300', 'name' => 'Bad child', 'type' => 'asset', 'parent' => '1100'],
-        ]);
+        foreach ([
+            ['code' => '1300', 'name' => 'x', 'type' => 'asset', 'parent' => '1100'],      // postable parent
+            ['code' => '2900', 'name' => 'x', 'type' => 'liability', 'parent' => '1000'],  // other type
+        ] as $row) {
+            try {
+                $this->accounting->seedChart($this->ledger, [$row]);
+                $this->fail('bad parent accepted');
+            } catch (InvalidArgumentException) {
+            }
+        }
+        $this->assertNull($this->ledger->accounts()->where('code', '1300')->first());
     }
 
-    public function test_an_account_parent_cannot_have_another_type(): void
+    public function test_a_contra_account_increases_on_the_opposite_side(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
         $this->accounting->seedChart($this->ledger, [
-            ['code' => '2900', 'name' => 'Bad child', 'type' => 'liability', 'parent' => '1000'],
+            ['code' => '4100', 'name' => 'Sales returns', 'type' => 'revenue', 'contra' => true],
         ]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000));
+        $this->accounting->post($this->ledger, EntryDraft::forRef('ret', '1', 'refund', '2026-03-11', 'Return')
+            ->increase('4100', 200)->decrease('1100', 200));
+
+        $this->assertSame(200, $this->bal('4100'));
+        $this->assertSame(800, $this->bal('1100'));
+        $this->assertSame(800, $this->accounting->incomeStatement($this->ledger, '2026-03-01', '2026-03-31')->netIncome());
     }
 
-    public function test_open_periods_creates_rows_ahead(): void
+    public function test_prepare_periods_creates_rows_ahead(): void
     {
         $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2026-03-01'), new \DateTimeImmutable('2026-06-30'));
 
         $this->assertSame(['2026-03', '2026-04', '2026-05', '2026-06'],
             $this->ledger->periods()->orderBy('starts_on')->pluck('key')->all());
+    }
+
+    public function test_balance_dates_must_be_strict(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->accounting->balance($this->ledger->account('1100'), '2026-3-5');
+    }
+
+    public function test_entry_rows_are_written_once(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->assertSame(1, DB::table('accounting_transfers')->count());
     }
 }

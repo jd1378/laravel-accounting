@@ -8,7 +8,7 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 
 /**
  * @property string $code
- * @property int $scale
+ * @property int $decimals
  * @property string|null $name
  */
 class Currency extends Model
@@ -29,14 +29,14 @@ class Currency extends Model
 
     protected function casts(): array
     {
-        return ['scale' => 'integer'];
+        return ['decimals' => 'integer'];
     }
 
     protected static function booted(): void
     {
         static::updating(function (Currency $c) {
-            if ($c->isDirty(['code', 'scale'])) {
-                throw new ImmutableRecord("Currency {$c->getOriginal('code')}: code and scale never change.");
+            if ($c->isDirty(['code', 'decimals'])) {
+                throw new ImmutableRecord("Currency {$c->getOriginal('code')}: code and decimals never change.");
             }
         });
     }

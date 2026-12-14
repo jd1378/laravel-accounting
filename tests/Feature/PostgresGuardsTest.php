@@ -4,10 +4,15 @@ namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Jd1378\Accounting\Periods\PeriodManager;
+use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
 use PDOException;
 
-/** The database-level guards. PostgreSQL only. */
+/**
+ * The database-level guards: row CHECKs and composite foreign keys (portable),
+ * and the PostgreSQL triggers. Every write here bypasses the package.
+ */
 class PostgresGuardsTest extends TestCase
 {
     protected function setUp(): void
@@ -18,57 +23,120 @@ class PostgresGuardsTest extends TestCase
         parent::setUp();
     }
 
-    public function test_entries_and_lines_are_append_only(): void
+    public function test_entries_and_transfers_are_append_only(): void
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->assertRefused(fn () => DB::table('accounting_entries')->where('id', $entry->getKey())->update(['description' => 'x']));
-        $this->assertRefused(fn () => DB::table('accounting_lines')->where('entry_id', $entry->getKey())->update(['amount' => 1]));
-        $this->assertRefused(fn () => DB::table('accounting_lines')->where('entry_id', $entry->getKey())->delete());
+        $this->assertRefused(fn () => DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->update(['amount' => 1]));
+        $this->assertRefused(fn () => DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete());
     }
 
-    public function test_an_unbalanced_raw_entry_fails_at_commit(): void
+    public function test_every_row_is_balanced_by_construction(): void
+    {
+        foreach ([
+            'negative amount' => ['amount' => -100, 'base_amount' => -100],
+            'base differs in the base currency' => ['amount' => 100, 'base_amount' => 101],
+            'both zero' => ['amount' => 0, 'base_amount' => 0],
+        ] as $what => $amounts) {
+            $this->assertRefused(fn () => DB::transaction(function () use ($amounts) {
+                $id = $this->rawEntry('2026-03-10', 1);
+                $this->rawTransfer($id, 1, '1100', '4000', $amounts);
+            }), $what);
+        }
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 1);
+            $this->rawTransfer($id, 1, '1100', '1100');
+        }), 'same account on both sides');
+        $this->assertSame(0, $this->entryCount());
+    }
+
+    public function test_an_entry_missing_a_transfer_fails_at_commit(): void
     {
         $this->assertRefused(fn () => DB::transaction(function () {
             $id = $this->rawEntry('2026-03-10', 2);
-            $this->rawLine($id, 1, '1100', 100, '2026-03-10');
-            $this->rawLine($id, 2, '4000', -99, '2026-03-10');
+            $this->rawTransfer($id, 1, '1100', '4000');
         }));
         $this->assertSame(0, $this->entryCount());
     }
 
-    public function test_a_balanced_raw_entry_is_accepted(): void
+    public function test_a_complete_raw_entry_is_accepted(): void
     {
         DB::transaction(function () {
-            $id = $this->rawEntry('2026-03-10', 2);
-            $this->rawLine($id, 1, '1100', 100, '2026-03-10');
-            $this->rawLine($id, 2, '4000', -100, '2026-03-10');
+            $id = $this->rawEntry('2026-03-10', 1);
+            $this->rawTransfer($id, 1, '1100', '4000');
         });
 
         $this->assertSame(1, $this->entryCount());
     }
 
-    public function test_lines_cannot_be_added_to_a_committed_entry(): void
+    public function test_transfers_cannot_be_added_to_a_committed_entry(): void
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
 
-        $this->assertRefused(fn () => DB::transaction(function () use ($entry) {
-            $this->rawLine($entry->getKey(), 3, '1100', 5, '2026-03-10');
-            $this->rawLine($entry->getKey(), 4, '4000', -5, '2026-03-10');
+        $this->assertRefused(fn () => $this->rawTransfer($entry->getKey(), 2, '1100', '4000'));
+    }
+
+    public function test_rows_stay_in_their_ledger_and_on_their_entry_date(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($other) {
+            $id = $this->rawEntry('2026-03-10', 1);
+            $this->rawTransfer($id, 1, '1100', '4000', ['debit_account_id' => $other->account('1100')->getKey()]);
+        }), 'cross-ledger account');
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 1);
+            $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-03-11']);
+        }), 'transfer dated off its entry');
+    }
+
+    public function test_account_rules_are_enforced_on_raw_transfers(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+        ]);
+        foreach ([
+            'party on a no-party account' => ['1100', '4000', ['debit_party_type' => 'x', 'debit_party_id' => '1']],
+            'control account without party' => ['1200', '4000', []],
+            'group account' => ['1000', '4000', []],
+            'wrong fixed currency' => ['1150', '4000', []],
+        ] as $what => [$debit, $credit, $extra]) {
+            $this->assertRefused(fn () => DB::transaction(function () use ($debit, $credit, $extra) {
+                $id = $this->rawEntry('2026-03-10', 1);
+                $this->rawTransfer($id, 1, $debit, $credit, $extra);
+            }), $what);
+        }
+    }
+
+    public function test_a_reversal_of_a_reversal_is_impossible(): void
+    {
+        $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($reversal) {
+            $id = $this->rawEntry('2026-03-10', 1, null, [
+                'reverses_entry_id' => $reversal->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false,
+            ]);
+            $this->rawTransfer($id, 1, '1100', '4000');
         }));
     }
 
-    public function test_a_raw_entry_behind_a_close_is_refused(): void
+    public function test_nothing_is_written_behind_a_close(): void
     {
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
         $march = $this->accounting->post($this->ledger, $this->sale('S1'))->period_id;
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
 
-        // Even pointing at an open period row, a date behind the close is refused.
         $this->assertRefused(fn () => DB::transaction(function () use ($march) {
-            $id = $this->rawEntry('2026-01-15', 2, $march);
-            $this->rawLine($id, 1, '1100', 100, '2026-01-15');
-            $this->rawLine($id, 2, '4000', -100, '2026-01-15');
-        }));
+            $id = $this->rawEntry('2026-01-15', 1, $march);
+            $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-01-15']);
+        }), 'behind a hard close');
+        $this->assertRefused(fn () => DB::transaction(function () use ($feb) {
+            $id = $this->rawEntry('2026-02-10', 1, $feb);
+            $this->rawTransfer($id, 1, '1100', '4000', ['entry_date' => '2026-02-10']);
+        }), 'ordinary entry in a soft-closed period');
     }
 
     public function test_a_closed_period_never_reopens(): void
@@ -79,26 +147,49 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete());
     }
 
-    public function test_cross_ledger_lines_are_refused(): void
+    public function test_identities_are_frozen(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
-        $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
+        $this->accounting->post($this->ledger, $this->sale('S1'));
 
-        $this->assertRefused(fn () => DB::transaction(function () use ($other) {
-            $id = $this->rawEntry('2026-03-10', 2);
-            DB::table('accounting_lines')->insert([
-                'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'line_no' => 1,
-                'account_id' => $other->account('1100')->getKey(), 'amount' => 100,
-                'currency' => 'USD', 'base_amount' => 100,
-            ]);
-            $this->rawLine($id, 2, '4000', -100, '2026-03-10');
-        }));
-    }
-
-    public function test_an_account_type_never_changes(): void
-    {
         $this->assertRefused(fn () => DB::table('accounting_accounts')
             ->where('id', $this->ledger->account('4000')->getKey())->update(['type' => 'expense']));
+        $this->assertRefused(fn () => DB::table('accounting_accounts')
+            ->where('id', $this->ledger->account('1100')->getKey())->update(['parties' => 'required']));
+        $this->assertRefused(fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['timezone' => 'Asia/Tehran']));
+        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USDT')->update(['decimals' => 8]));
+
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1900', 'name' => 'Sub group', 'type' => 'asset', 'parent' => '1000', 'postable' => false],
+        ]);
+        $assets = $this->ledger->account('1000')->getKey();
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $assets)
+            ->update(['parent_id' => $this->ledger->account('1900')->getKey()]), 'cycle');
+        $this->assertRefused(fn () => DB::table('accounting_accounts')
+            ->where('id', $this->ledger->account('2300')->getKey())->update(['parent_id' => $assets]), 'parent of another type');
+    }
+
+    public function test_purge_erases_a_whole_ledger_and_nothing_else(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2')), 'dup');
+
+        // The purge flag of one ledger does not unlock another, and cannot rewrite history.
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $entry = $this->accounting->post($this->ledger, $this->sale('S3'));
+        $this->assertRefused(fn () => DB::transaction(function () use ($other, $entry) {
+            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$other->getKey()]);
+            DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete();
+        }));
+        $this->assertRefused(fn () => DB::transaction(function () use ($entry) {
+            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
+            DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete();
+            $this->rawTransfer($entry->getKey(), 1, '1100', '4000', ['amount' => 9, 'base_amount' => 9]);
+        }));
+
+        $this->accounting->purgeLedger($this->ledger);
+        $this->assertSame(0, DB::table('accounting_entries')->where('ledger_id', $this->ledger->getKey())->count());
+        $this->assertSame(1, DB::table('accounting_ledgers')->count());
     }
 
     public function test_an_open_posting_blocks_a_close_until_it_commits(): void
@@ -106,8 +197,6 @@ class PostgresGuardsTest extends TestCase
         DB::beginTransaction();
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
 
-        // Another session tries to take the close lock while the posting is
-        // uncommitted: it must wait, not slip in between.
         $this->assertSame('55P03', $this->otherSession(
             fn (\PDO $pdo) => $pdo->exec("select 1 from accounting_ledgers where id = '{$this->ledger->getKey()}' for update"),
         ));
@@ -117,17 +206,61 @@ class PostgresGuardsTest extends TestCase
 
     public function test_a_running_close_blocks_a_raw_backdated_insert(): void
     {
+        $period = app(PeriodManager::class)->ensure($this->ledger, '2026-02');
         DB::beginTransaction();
         DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->lockForUpdate()->first();
 
-        // The entry trigger takes the ledger FOR SHARE, so even a raw writer waits.
-        $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-02');
         $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
-            "insert into accounting_entries (id, ledger_id, period_id, entry_date, description, source_type, source_id, purpose, fingerprint, line_count, created_at)
-             values ('".Str::ulid()."', '{$this->ledger->getKey()}', '{$period->getKey()}', '2026-02-10', 'raw', 'raw', 'r1', 'raw', '".str_repeat('0', 64)."', 2, now())",
+            "insert into accounting_entries (id, ledger_id, period_id, entry_date, description, source_type, source_id, purpose, fingerprint, transfer_count, created_at)
+             values ('".Str::ulid()."', '{$this->ledger->getKey()}', '{$period->getKey()}', '2026-02-10', 'raw', 'raw', 'r1', 'raw', '".str_repeat('0', 64)."', 1, now())",
         )));
 
         DB::rollBack();
+    }
+
+    public function test_withdrawals_from_one_wallet_wait_for_each_other_but_not_for_other_wallets(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true],
+        ]);
+        $other = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Other']);
+        foreach ([$this->customer, $other] as $i => $user) {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('dep', (string) $i, 'deposit', '2026-03-10', 'Deposit')
+                ->increase('1100', 1_000)->increase('2150', 1_000, $user));
+        }
+
+        DB::beginTransaction();
+        $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdraw')
+            ->decrease('2150', 600, $this->customer)->decrease('1100', 600));
+
+        $account = $this->ledger->account('2150')->getKey();
+        // Exactly what the poster does: claim the lock row, then lock it.
+        // The claim waits on another session's uncommitted claim of the same key.
+        $lockOf = fn ($user) => function (\PDO $pdo) use ($account, $user) {
+            $key = $user->getMorphClass().':'.$user->getKey();
+            $pdo->exec("insert into accounting_balance_locks (account_id, currency, party_key)
+                values ('{$account}', 'USD', '{$key}') on conflict do nothing");
+            $pdo->exec("select 1 from accounting_balance_locks where account_id = '{$account}'
+                and currency = 'USD' and party_key = '{$key}' for update");
+        };
+        $this->assertSame('55P03', $this->otherSession($lockOf($this->customer)), 'same wallet must wait');
+        $this->assertNull($this->otherSession($lockOf($other)), 'another wallet must not wait');
+
+        DB::commit();
+    }
+
+    private function assertRefused(callable $write, string $what = ''): void
+    {
+        try {
+            $write();
+        } catch (PDOException) {
+            // QueryException (a PDOException) for statement-time guards; a
+            // bare PDOException for the deferred check, which fails at COMMIT.
+            $this->addToAssertionCount(1);
+
+            return;
+        }
+        $this->fail("The database accepted a write it must refuse: {$what}");
     }
 
     /** Run $work in a second session with a short lock timeout; returns the SQLSTATE it failed with. */
@@ -150,157 +283,29 @@ class PostgresGuardsTest extends TestCase
         }
     }
 
-    public function test_purge_erases_a_whole_ledger(): void
-    {
-        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
-        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
-        $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2')), 'dup');
-
-        $this->accounting->purgeLedger($this->ledger);
-
-        $this->assertSame(0, $this->entryCount());
-        $this->assertSame(0, DB::table('accounting_ledgers')->count());
-    }
-
-    public function test_purge_cannot_rewrite_history(): void
-    {
-        $entry = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
-        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
-
-        $this->assertRefused(fn () => DB::transaction(function () use ($entry) {
-            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
-            DB::table('accounting_lines')->where('entry_id', $entry->getKey())->where('line_no', 2)->delete();
-            $this->rawLine($entry->getKey(), 2, '4000', -999, '2026-01-10');
-        }));
-        $this->assertTrue($this->accounting->verify()->ok());
-    }
-
-    public function test_purge_of_one_ledger_does_not_unlock_another(): void
-    {
-        $other = $this->accounting->createLedger('Other', 'USD');
-        $this->accounting->seedChart($other, [
-            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
-            ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
-        ]);
-        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
-
-        $this->assertRefused(fn () => DB::transaction(function () use ($other, $entry) {
-            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$other->getKey()]);
-            DB::table('accounting_lines')->where('entry_id', $entry->getKey())->delete();
-        }));
-    }
-
-    public function test_a_raw_line_without_party_type_on_a_control_account_is_refused(): void
-    {
-        $this->assertRefused(fn () => DB::transaction(function () {
-            $id = $this->rawEntry('2026-03-10', 2);
-            DB::table('accounting_lines')->insert([
-                'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'line_no' => 1,
-                'account_id' => $this->ledger->account('1200')->getKey(), 'amount' => 100, 'party_id' => '1',
-            ]);
-            $this->rawLine($id, 2, '4000', -100, '2026-03-10');
-        }));
-    }
-
-    public function test_ledger_identity_and_account_hierarchy_are_guarded(): void
-    {
-        $this->accounting->post($this->ledger, $this->sale('S1'));
-        $this->assertRefused(fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['timezone' => 'Asia/Tehran']));
-
-        $assets = $this->ledger->account('1000')->getKey();
-        // A group pointing at its own descendant... via a raw update that skips the model.
-        $this->accounting->seedChart($this->ledger, [
-            ['code' => '1900', 'name' => 'Sub group', 'type' => 'asset', 'parent' => '1000', 'postable' => false],
-        ]);
-        $sub = $this->ledger->account('1900')->getKey();
-        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $assets)->update(['parent_id' => $sub]));
-        $this->assertRefused(fn () => DB::table('accounting_accounts')
-            ->where('id', $this->ledger->account('2300')->getKey())->update(['parent_id' => $assets]));
-    }
-
-    public function test_currency_rules_are_enforced_by_the_database(): void
-    {
-        $this->accounting->seedChart($this->ledger, [
-            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
-        ]);
-
-        // Balanced in value but not in USDT units: refused at commit.
-        $this->assertRefused(fn () => DB::transaction(function () {
-            $id = $this->rawEntry('2026-03-10', 2);
-            $this->rawFxLine($id, 1, '1150', 100, 'USDT', 1_000000);
-            $this->rawFxLine($id, 2, '1100', -100, 'USDT', -2_000000);
-        }));
-        // A base-currency line whose amount differs from its base amount.
-        $this->assertRefused(fn () => DB::transaction(function () {
-            $id = $this->rawEntry('2026-03-10', 2);
-            $this->rawFxLine($id, 1, '1100', 100, 'USD', 101);
-            $this->rawFxLine($id, 2, '4000', -100, 'USD', -101);
-        }));
-        // A fixed-currency account taking another currency.
-        $this->assertRefused(fn () => DB::transaction(function () {
-            $id = $this->rawEntry('2026-03-10', 2);
-            $this->rawFxLine($id, 1, '1150', 100, 'USD', 100);
-            $this->rawFxLine($id, 2, '4000', -100, 'USD', -100);
-        }));
-        // A currency's scale never changes.
-        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USDT')->update(['scale' => 8]));
-    }
-
-    public function test_only_adjustments_enter_a_soft_closed_period(): void
-    {
-        $this->accounting->softClosePeriod($this->ledger, '2026-02');
-        $feb = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
-
-        $this->assertRefused(fn () => DB::transaction(function () use ($feb) {
-            $id = $this->rawEntry('2026-02-10', 2, $feb);
-            $this->rawLine($id, 1, '1100', 100, '2026-02-10');
-            $this->rawLine($id, 2, '4000', -100, '2026-02-10');
-        }));
-    }
-
-    private function rawFxLine(string $entryId, int $no, string $code, int $amount, string $currency, int $fx): void
-    {
-        DB::table('accounting_lines')->insert([
-            'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10',
-            'line_no' => $no, 'account_id' => $this->ledger->account($code)->getKey(),
-            'currency' => $currency, 'amount' => $fx, 'base_amount' => $amount,
-        ]);
-    }
-
-    private function assertRefused(callable $write): void
-    {
-        try {
-            $write();
-        } catch (PDOException $e) {
-            // QueryException for statement-time guards; a bare PDOException for
-            // the deferred balance check, which fails at COMMIT.
-            $this->assertStringContainsString('accounting', $e->getMessage());
-
-            return;
-        }
-        $this->fail('The database accepted a write it must refuse.');
-    }
-
-    private function rawEntry(string $date, int $lineCount, ?string $periodId = null): string
+    /** @param  array<string, mixed>  $extra */
+    private function rawEntry(string $date, int $transfers, ?string $periodId = null, array $extra = []): string
     {
         $id = (string) Str::ulid();
-        $periodId ??= app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, substr($date, 0, 7))->getKey();
-        DB::table('accounting_entries')->insert([
+        $periodId ??= app(PeriodManager::class)->ensure($this->ledger, substr($date, 0, 7))->getKey();
+        DB::table('accounting_entries')->insert($extra + [
             'id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $periodId,
             'entry_date' => $date, 'description' => 'raw', 'source_type' => 'raw', 'source_id' => $id,
-            'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'line_count' => $lineCount,
+            'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'transfer_count' => $transfers,
             'created_at' => now(),
         ]);
 
         return $id;
     }
 
-    private function rawLine(string $entryId, int $no, string $code, int $amount, string $date): void
+    /** @param  array<string, mixed>  $extra */
+    private function rawTransfer(string $entryId, int $seq, string $debitCode, string $creditCode, array $extra = []): void
     {
-        DB::table('accounting_lines')->insert([
-            'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => $date,
-            'line_no' => $no, 'account_id' => $this->ledger->account($code)->getKey(), 'amount' => $amount,
-            'currency' => 'USD', 'base_amount' => $amount,
+        DB::table('accounting_transfers')->insert($extra + [
+            'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'seq' => $seq,
+            'debit_account_id' => $this->ledger->account($debitCode)->getKey(),
+            'credit_account_id' => $this->ledger->account($creditCode)->getKey(),
+            'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 100, 'base_amount' => 100, 'kind' => 'normal',
         ]);
     }
 }

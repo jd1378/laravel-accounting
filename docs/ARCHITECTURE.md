@@ -5,73 +5,100 @@ How the package implements [BEST_PRACTICES.md](BEST_PRACTICES.md), the decisions
 ## Layout
 
 ```
-config/accounting.php              connection, calendar, fx trading account, caps, close policy, numbering, invariants
+config/accounting.php              connection, calendar, exchange account, caps, close policy, numbering, invariants
 database/migrations/
-  ..._create_accounting_tables     currencies, ledgers, accounts, periods, entries, lines, period_balances, sequences
-  ..._add_accounting_database_guards   PostgreSQL CHECKs + triggers (no-op on other drivers)
+  ..._create_accounting_tables     tables, row CHECKs, composite FKs, the accounting_transfer_sides view
+  ..._add_accounting_database_guards   PostgreSQL triggers (no-op on other drivers)
 src/
   Accounting.php                   public API (also the Accounting facade)
-  Posting/EntryDraft, DraftLine    immutable-ish builder of an entry; fingerprint
-  Posting/Poster                   the single writer: validate, idempotency, write, reverse
+  Posting/EntryDraft               the only public way to write: increase() / decrease() lines
+  Posting/Poster                   the single writer: resolve sides, check, pair, lock, write, reverse, preview
+  Posting/Pairer                   deterministic lines -> balanced transfers
+  Posting/SystemEntry              internal entries (reversal, revaluation, year-end close)
+  Holds                            place / settle / release on top of post()
+  Allocation                       largest-remainder split
   Periods/PeriodManager            lock protocol, period creation, soft close / reopen / hard close + certificate
   Closing/PeriodEnd                revaluation, fiscal year-end close
-  Currencies/CurrencyBook          currency registry (code + scale)
+  Currencies/CurrencyBook          currency registry (code + decimals)
   Periods/*Calendar                PeriodCalendar implementations
   Sequences/SequenceAllocator      gapless counters
-  Reports/Balances                 balance (base or a currency), trial balance, income statement, statement
+  Reports/Balances                 Balance, base balance, trial balance, income statement, statement
   Invariants/                      Invariant interface, checker, built-in checks
   Models/                          Eloquent models (read side; writes go through Poster)
   Console/VerifyCommand            accounting:verify
 ```
 
-Dependency direction: `Accounting` → `Poster`, `PeriodManager`, `PeriodEnd`, `Balances`, `SequenceAllocator`, `CurrencyBook`, `InvariantChecker` → models and the query builder. Nothing depends on HTTP, queues or client sync. Posting rules for your domain (which accounts an invoice hits), currency conversion and sync all belong in **your** application; the application hands the ledger an `EntryDraft` of integers.
+Dependency direction: `Accounting` -> `Poster`, `PeriodManager`, `PeriodEnd`, `Balances`, `SequenceAllocator`, `CurrencyBook`, `InvariantChecker` -> models and the query builder. Nothing depends on HTTP, queues or client sync. Posting rules for your domain (which accounts an invoice hits), currency conversion and sync all belong in **your** application; the application hands the ledger an `EntryDraft` of integers.
+
+## Writing: lines in, transfers out
+
+```
+EntryDraft (increase/decrease lines)
+  -> resolve      each line's side from its account's type (and contra flag); account and currency rules
+  -> check        balance per currency and in base amounts; typo rules; exchange-account lines added
+  -> pair         Pairer: sort by (account, currency, party); match debits to credits
+  -> write        entry header + transfers, in one transaction, under the lock protocol
+```
+
+The `Pairer` runs two passes per currency. Pass A matches units: each transfer takes `min(debit units left, credit units left)` and the matching share of base amount. Pass B matches base amounts left over (rounding, revaluation, exchange results) with `amount = 0`. A property test checks, over random balanced inputs, that the transfers rebuild every line exactly and that no transfer is negative, empty or self-referencing.
+
+The fingerprint is taken over the lines as written (direction, account, currency, amount, base amount for foreign lines, party, exchange results), not over the transfers, so it does not depend on the pairing algorithm.
 
 ## Tables
 
 | Table | Mutability | Notes |
 |---|---|---|
-| `accounting_currencies` | name mutable | code and scale (0..8) never change; scale is metadata, never used in arithmetic |
+| `accounting_currencies` | name mutable | code and decimals (0..8) never change; decimals are metadata, never used in arithmetic |
 | `accounting_ledgers` | name and owner mutable | `base_currency` (IAS 21 functional currency), timezone and start date frozen once entries exist |
-| `accounting_accounts` | name, parent, archived_at, `revaluable` mutable | code, type and ledger immutable; `is_postable`, `requires_party`, `fixed_currency` frozen once used; parent is a group of the same ledger and type, no cycles |
-| `accounting_periods` | open ⇄ soft_closed → closed | `[starts_on, ends_before)` and identity immutable; records who soft-closed, reopened and hard-closed; closed is final |
-| `accounting_entries` | append-only | idempotency key `(source_type, source_id, purpose)`, `line_count`, `fingerprint`, `reverses_entry_id`, `is_adjustment` |
-| `accounting_lines` | append-only | `currency` + signed `amount` (how much of it) + signed `base_amount` (effect in the base currency), denormalized `ledger_id` + `entry_date`, party |
-| `accounting_period_balances` | append-only | per account and currency: `net_amount`, `base_debit`, `base_credit`, written at hard close |
-
-**One vocabulary everywhere.** `amount` always means "how much of this line's `currency`"; `base_amount` always means "this line's effect on the books in the ledger's base currency": usually what `amount` was worth when posted, or, with `amount` 0, a revaluation, exchange-result or rounding adjustment. The draft API uses the same pair (`debit($code, $amount, currency:, baseAmount:)`), and `balance(..., currency:)` reads either.
+| `accounting_accounts` | name, parent, archived_at, `revaluable` mutable | code, type and ledger immutable; `is_postable`, `parties`, `fixed_currency`, `contra`, `never_negative` frozen once used; parent is a group of the same ledger and type, no cycles |
+| `accounting_periods` | open <-> soft_closed -> closed | `[starts_on, ends_before)` and identity immutable; records who soft-closed, reopened and hard-closed; closed is final |
+| `accounting_entries` | append-only | idempotency key `(source_type, source_id, purpose)`, `transfer_count`, `fingerprint`, `reverses_entry_id`, `is_reversal`, `is_adjustment` |
+| `accounting_transfers` | append-only | debit side (account, party, memo), credit side (same), `currency`, unsigned `amount` and `base_amount`, `kind`, denormalized `ledger_id`, `entry_date`, `base_currency` |
+| `accounting_transfer_sides` | view | each transfer as two signed rows: debit `+`, credit `-`, with account, party, memo and counter-account. Every read goes through it |
+| `accounting_period_balances` | append-only | per account, currency and party: `net_amount`, `base_debit`, `base_credit`, written at hard close |
+| `accounting_balance_locks` | insert-only | one row per (account, currency, party) of a `never_negative` account; only ever locked, never read for a value |
 | `accounting_sequences` | counter | `(ledger, series, scope)` |
 
-Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.
+**One vocabulary everywhere.** `amount` always means "how much of this row's `currency`"; `base_amount` always means "its effect on the books in the ledger's base currency". The draft API uses the same pair (`increase($code, $amount, currency:, baseAmount:)`), and `Balance` returns both.
 
-## Rule → implementation
+Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.
 
-| Rule (BEST_PRACTICES §) | Application | Database (pgsql) | Invariant |
+## Rule -> implementation
+
+| Rule (BEST_PRACTICES section) | Application | Database | Invariant |
 |---|---|---|---|
-| Balanced entries, in base amounts and per currency (2, 4.5, 10.2) | `Poster::resolve` | deferred `accounting_entries_balanced` | `EntriesBalance`, `LedgerBalances` |
-| Currency rules: `amount` = `base_amount` on base-currency lines, fixed-currency accounts (4.5) | `Poster::resolve`, `Poster::accounts` | line guard; `accounting_currencies_guard` | `LinesMatchTheirEntry` |
-| Exchanges net through the trading account (4.5) | `Poster::resolve` adds the lines | per-currency balance at commit | `EntriesBalance` |
-| Soft close: adjustments only (8.1) | `periodForPosting(…, adjustment)` | entry guard | n/a |
-| No lines added later (10.2) | lines written once in `Poster::write` | `accounting_lines_insert_guard` count check | `EntriesBalance` |
-| Append-only (6.1) | `AppendOnly` model trait | `accounting_refuse_change` | `ClosedPeriodsUnchanged` |
-| Group / control / archived accounts (3.3) | `Poster::accounts` | line guard (group, party) | `LinesMatchTheirEntry` |
-| Account identity immutable, valid hierarchy (3.2, 3.3) | `Account::booted` | `accounting_accounts_guard` | n/a |
+| Every row balanced (2.1) | `Pairer` | CHECKs `accounting_transfers_amounts_check`, `_base_check`, `_sides_check` (pgsql, mysql) | `EntriesBalance` |
+| Entry complete, nothing added later (10.2) | transfers written once in `Poster::write` | deferred `accounting_entries_complete`; `accounting_transfers_insert_guard` count (pgsql) | `EntriesBalance` |
+| Balanced per currency and in base amounts (4.5) | `Poster::resolve` | follows from the row rules | `LedgerBalances` |
+| Same ledger, same date, right base currency (11) | queries scoped by ledger | composite FKs to entries, accounts and ledgers (all drivers) | `TransfersMatchTheirAccounts` |
+| Account rules per side: postable, fixed currency, party rule (3.3) | `Poster::assertUsable` | `accounting_transfer_side_ok` in the insert guard (pgsql) | `TransfersMatchTheirAccounts` |
+| Exchanges through the exchange account (4.5) | `Poster::resolve` adds and merges the lines; refuses direct use | n/a | `LedgerBalances` |
+| Soft close: adjustments only (8.1) | `periodForPosting(..., adjustment)` | entry guard | n/a |
+| Append-only (6.1) | `AppendOnly` model trait | `accounting_refuse_change` triggers | `ClosedPeriodsUnchanged` |
+| Account identity and posting rules immutable, valid hierarchy (3.2, 3.3) | `Account::booted` | `accounting_accounts_guard` | n/a |
 | Ledger identity frozen once posted to (4.1, 5.2) | `Ledger::booted` | `accounting_ledgers_guard` | n/a |
-| Same ledger everywhere (11) | queries scoped by ledger | entry + line guards | `LinesMatchTheirEntry`, `EntriesWithinTheirPeriod` |
-| Idempotency (7.1-7.3) | `Poster::post` find / catch unique / fingerprint | unique `accounting_entries_source_unique` | n/a |
-| Reversal once, never chained, mirrored (6.2) | `Poster::reverse`; any draft with `reversing()` is checked to be an exact same-ledger mirror | unique `reverses_entry_id`; entry guard | `ReversalsMirrorOriginals` |
+| Idempotency (7.1-7.3) | `Poster::idempotently` find / catch unique / fingerprint | unique `(ledger_id, source_type, source_id, purpose)` | n/a |
+| Reversal once, never chained, mirrored (6.2) | `Poster::reverse` (only internal code builds reversals) | unique `reverses_entry_id`; FK `(reverses_entry_id, reversed_is_reversal) -> (id, is_reversal)` with `reversed_is_reversal = false` | `ReversalsMirrorOriginals` |
+| Never-negative balances (12) | `Poster::lockNeverNegative` + check after write | `accounting_balance_locks` rows | `NeverNegativeBalances` |
 | Close lock protocol (8.2) | ledger `FOR SHARE` in `lockForPosting`, `FOR UPDATE` in `close` | entry guard takes ledger `FOR SHARE` | n/a |
-| Nothing behind the last close (8.3) | `periodForPosting` | entry and line guards | `ClosedPeriodsUnchanged` |
+| Nothing behind the last close (8.3) | `periodForPosting` | entry and transfer guards | `ClosedPeriodsUnchanged` |
 | Close readiness (8.5) | ended + sequential (config) | closed period frozen | n/a |
 | Certificate (8.4) | `PeriodManager::certify` (one function) | `period_balances` append-only | `ClosedPeriodsUnchanged` |
 | Gapless numbering (9) | `SequenceAllocator` row lock, in-transaction only | unique `(ledger_id, number)` | `NumbersAreGapless` |
-| Dates are dates (5.2) | `Y-m-d` strings; entries written via query builder | `date` columns; line date = entry date | `EntriesWithinTheirPeriod` |
+| Dates are dates (5.2) | `Y-m-d` strings; entries written via query builder | `date` columns; transfer date = entry date by FK | `TransfersMatchTheirAccounts` |
 | Books start, future cap (5.4) | `periodForPosting`, `Poster::validate` | entry guard (start) | n/a |
-| Derived balances, roll-forward (13) | `Balances::netByAccount` | n/a | `ClosedPeriodsUnchanged` |
+| Derived balances, roll-forward (13) | `Balances::net` | n/a | `ClosedPeriodsUnchanged` |
 | Purge escape hatch (6.5) | `Accounting::purgeLedger` | `accounting.purge_ledger = <id>`: DELETE of that ledger only, inserts into it refused | n/a |
 
 ## Decisions
 
-**Header + lines, signed amounts.** Compound entries are atomic. Balance is `SUM(amount) = 0`, enforced at commit by a deferred constraint trigger. See BEST_PRACTICES 2.2 for the trade-off against balanced-pair rows.
+**Lines to write, transfers to store.** See BEST_PRACTICES 2.1 and 2.2. The public API has exactly one way to write a line (`increase` / `decrease`); there is no `debit()` / `credit()`, no way to write a transfer or to choose a pairing. The pairing carries no meaning: statements read counter-accounts from the whole entry.
+
+**An account cannot go both up and down in one entry** (per currency and party). Otherwise the pairing could produce a transfer from an account to itself, and "up 100, down 40" is almost always a mistake for "up 60". Net it, or post two entries.
+
+**Never-negative, without a stored balance.** A posting that decreases a `never_negative` balance claims and locks one `accounting_balance_locks` row per (account, currency, party), in sorted order, after the ledger, counter and period locks. It writes, then derives the balance (which now includes itself and every committed entry) and throws `InsufficientBalance` if it is below zero; the transaction rolls back. Different users never wait for each other. Reversals and internal entries skip the limit on purpose (BEST_PRACTICES 12); `NeverNegativeBalances` reports the result.
+
+**Holds are entries.** `Holds` is a thin helper: place = liability to liability (user balance to pending), settle = pending and the paying asset both down, release = back. Settle and release share the purpose `hold_end`, so the unique idempotency key makes them mutually exclusive; the loser gets `InvalidEntry`. Only liability accounts take holds (money owed to someone).
 
 **Row locks, not advisory locks.** Posting share-locks the ledger row; closing locks it for update. This is portable across drivers (MySQL `LOCK IN SHARE MODE`; SQLite serializes writers anyway), visible in `pg_locks`, and free of hash collisions. The cost: a close waits for in-flight postings of that ledger, and a ledger row cannot be updated (renamed) while postings run. Both are acceptable.
 
@@ -81,17 +108,17 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 **Reversal dating.** By default a reversal is dated on the original's date while that period is open (the period then shows the truth), otherwise today in the ledger's timezone. Pass `$date` to override, for example to book a material prior-period correction your own way (BEST_PRACTICES 6.2).
 
-**Lock order: ledger, counter, period.** Posting share-locks the ledger, then takes the number counter, then reads or creates the period row. Pre-create period rows with `Accounting::preparePeriods()` from a scheduled job. Then postings only read period rows, and two transactions that each post into several new periods cannot deadlock on each other's uncommitted period rows. Two transactions that post into two fiscal years in opposite orders can still deadlock on the counters; Laravel raises `DeadlockException`, and the caller retries.
+**Lock order: ledger, counter, period, balance locks.** Posting share-locks the ledger, then takes the number counter, then reads or creates the period row, then the balance locks. Pre-create period rows with `Accounting::preparePeriods()` from a scheduled job. Then postings only read period rows, and two transactions that each post into several new periods cannot deadlock on each other's uncommitted period rows. Two transactions that post into two fiscal years in opposite orders can still deadlock on the counters; Laravel raises `DeadlockException`, and the caller retries.
 
 **READ COMMITTED is required** for the idempotency race path. After a unique violation the poster re-reads the winning entry. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction) the winner is invisible to the snapshot, so the original `UniqueConstraintViolationException` is rethrown and the caller must retry the transaction.
 
 **Soft close, then hard close.** `softClosePeriod()` stops ordinary postings while drafts marked `->asAdjustingEntry()` (accruals, audit adjustments, revaluation, the year-end close) still post. `reopenPeriod()` undoes a soft close; it also reopens later soft-closed periods, so a soft close never sits after an open period. `hardClosePeriod()` is final and certifies. `postYearEndClose()` only posts the closing entry; it locks no period. The usual cadence: soft-close each month a few days after it ends, revalue, then hard-close once the year's audit is done. Who may post adjustments is your application's authorization decision.
 
-**The application converts currencies; the ledger stores integers.** A line in another currency carries its `amount` (minor units of that currency) and its `base_amount`. The ledger never sees a rate. This keeps decimal arithmetic, rate sources and rounding policy in one place: yours. The ledger still enforces balance in base amounts and per currency, adds the trading lines for exchanges, and absorbs at most 1 per line of conversion rounding where no exchange took place; anything more is refused.
+**The application converts currencies; the ledger stores integers.** A line in another currency carries its `amount` (minor units of that currency) and its `base_amount`. The ledger never sees a rate. This keeps decimal arithmetic, rate sources and rounding policy in one place: yours. The ledger still enforces balance in base amounts and per currency, adds the exchange-account lines, and absorbs at most 1 per line of conversion rounding where no exchange took place; anything more is refused.
 
-**One trading account, two jobs.** `accounting.exchange.trading_account` nets every exchange and is the counter-account of every revaluation. Its balance per currency is the open position; its base balance is the exchange result (realized and unrealized together). Separate realized from unrealized only if you need it: that requires open-item matching.
+**One exchange account, every job.** `accounting.exchange.account` nets every exchange, absorbs conversion rounding, takes realized exchange results and is the counter-account of every revaluation. It is never written directly: a line on it is refused. Its balance per currency is the open position; its base balance is the exchange result (realized and unrealized together). Each row on it carries a `kind` (`exchange`, `rounding`, `exchange_result`, `revaluation`), so the result can be split by cause with a query. Separating realized from unrealized per holding needs open-item matching.
 
-**Typos never become exchange results.** Before any trading line is added, the caller's lines must balance in base amounts (within 1 per foreign line), and unbalanced amounts must span at least two currencies (an exchange). A realized difference at settlement goes on an explicit `->exchangeGain()` / `->exchangeLoss()` line. The trading account must be postable, take every currency and need no party; that is checked when it is first used.
+**Typos never become exchange results.** Before any exchange line is added, the caller's lines must balance in base amounts (within 1 per foreign line), and unbalanced amounts must span at least two currencies (an exchange). A realized difference at settlement goes on an explicit `->exchangeGain()` / `->exchangeLoss()`. The exchange account must be postable, take every currency, need no party and allow negative balances; that is checked when it is first used.
 
 **Revaluation and year-end close are re-runnable and locked.** Each run reads balances and posts under the ledger's exclusive lock, so nothing lands in between. It posts only what is still left (a supplementary entry with purpose `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left. A retry or a late adjustment is therefore handled without conflicts. Further rules:
 - years close in order;
@@ -104,18 +131,20 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 **Gapless numbering serializes per ledger-year.** Every posting in a ledger and fiscal year takes the same counter row lock until commit. Disable `numbering.enabled` for very high-throughput ledgers and number documents instead.
 
-**Balances roll forward only over a contiguous closed history.** If any entry dated before the last close sits in a still-open period (possible after out-of-order closes with `sequential_close` off), balances fall back to a full line scan, which is always correct.
+**Balances roll forward only over a contiguous closed history.** If any entry dated before the last close sits in a still-open period (possible after out-of-order closes with `sequential_close` off), balances fall back to a full scan, which is always correct.
 
 ## Driver support
 
 | | PostgreSQL | MySQL / MariaDB | SQLite |
 |---|---|---|---|
 | Application guards, invariants, reports | yes | yes | yes |
-| CHECK constraints, append-only + balance triggers | yes | no | no |
+| Row CHECKs (every transfer balanced) | yes | yes (MySQL 8.0.16+, MariaDB) | no |
+| Composite FKs (same ledger, same date, reversal of an original) | yes | yes | yes |
+| Triggers: completeness at commit, append-only, account rules, frozen identities | yes | no | no |
 | Lock protocol | row locks | row locks | database-level write lock |
 | Tested in this repo | yes (incl. two-session lock races) | no | yes |
 
-On MySQL, add your own triggers if you need database-level guarantees. MySQL has no deferred constraints, so the balance check must stay in the application plus the invariant job.
+On MySQL every stored row still balances (CHECKs), but completeness of an entry and append-only rely on the application and the invariant job: MySQL has no deferred constraints. Add your own triggers if you need more.
 
 ## Database roles
 
@@ -129,15 +158,17 @@ The triggers stop mistakes and bypasses by **writers that use the application's 
 
 - **Domain posting rules:** pure functions `(document) → EntryDraft`, unit-tested without a database. Call `Accounting::post` in the document's transaction.
 - **Async posting:** keep your own outbox or claims table (BEST_PRACTICES 7.5). The package's idempotency key makes the final write safe to retry.
-- **Dimensions:** add columns to `accounting_lines` in your own migration and pass them through `meta` or a subclassed draft. Keep them off the fingerprint unless they change meaning.
+- **Dimensions:** add columns to `accounting_entries` (per event) or `accounting_transfers` (per side) in your own migration, and extend the view. Keep them off the fingerprint unless they change meaning.
 - **Domain invariants:** implement `Invariant`, register it in config.
 - **Calendars:** implement `PeriodCalendar`, bind it in config, and add a tiling property test like `CalendarTest::test_periods_tile_time`.
 
 ## What is deliberately in the core, and what is not
 
-The core holds everything that shapes **immutable** data, because changing it after go-live means rewriting rows the triggers protect: the line's currency columns, period states, the adjustment flag, the per-currency certificate. Features that only **add** tables on top of `post()` (schedules, allocations, approvals, reconciliations) stay out until needed; adding them later breaks nothing.
+The core holds everything that shapes **immutable** data, because changing it after go-live means rewriting rows the triggers protect: the transfer's currency columns and per-side parties, period states, the adjustment flag, the per-currency and per-party certificate. Features that only **add** tables on top of `post()` (schedules, allocations, approvals, reconciliations) stay out until needed; adding them later breaks nothing.
 
 ## Known limits (v0.1)
+
+- Holds are per document and per hold (no partial settlement); place several holds for partial payouts.
 
 - No reopening of a hard-closed period (by design; BEST_PRACTICES 8.5).
 - The exchange result is not split into realized and unrealized (needs open-item matching).

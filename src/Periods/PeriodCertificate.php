@@ -6,7 +6,7 @@ namespace Jd1378\Accounting\Periods;
 final class PeriodCertificate
 {
     /**
-     * @param  array<string, array{0: int, 1: int, 2: int}>  $totals  "account id|currency" => [net amount, base debit, base credit]
+     * @param  array<string, array{0: int, 1: int, 2: int}>  $totals  "account id|currency|party key" => [net amount, base debit, base credit]
      */
     private function __construct(
         public readonly array $totals,

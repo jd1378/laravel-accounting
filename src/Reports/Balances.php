@@ -16,38 +16,56 @@ use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
 
 /**
- * Balances are derived from lines, never stored mutably. For speed they roll
- * forward from the certified totals of closed periods (immutable, so never
- * stale) and only scan lines dated after the last close.
+ * Balances are derived, never stored: closed-period totals (immutable, so
+ * never stale) plus the transfers dated after the last hard close. Every
+ * read goes through the accounting_transfer_sides view: each transfer seen
+ * from its debit side (+) and its credit side (-).
  */
 final class Balances
 {
-    /**
-     * Natural-sign balance of an account at the end of $asOf (default: all
-     * time), optionally for one party of a control account.
-     *
-     * $currency null: the base-currency balance (what everything is worth in
-     * the books). A currency code: the amount held in that currency, e.g. the
-     * USDT in a wallet.
-     */
-    public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): int
-    {
-        $asOfDay = $asOf === null ? null : self::day($asOf);
-        $net = $this->netByAccount($account->ledger_id, $asOfDay, [$account->getKey()], $party, $currency)[$account->getKey()] ?? 0;
+    public const YEAR_END_PURPOSE = 'year_end_close';
 
-        return $account->type->naturalBalance($net);
+    /**
+     * An account's balance in one currency, at the end of $asOf (default: all
+     * time), optionally for one party. $currency defaults to the account's
+     * fixed currency, else the ledger's base currency.
+     */
+    public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
+    {
+        $currency ??= $account->fixed_currency ?? $account->ledger->base_currency;
+        $day = $asOf === null ? null : self::day($asOf);
+        [$type, $id] = self::party($party);
+
+        $units = $this->net($account->ledger_id, $day, [$account->getKey()], $type, $id, $currency, true)[$account->getKey()] ?? 0;
+        $base = $this->net($account->ledger_id, $day, [$account->getKey()], $type, $id, $currency, false)[$account->getKey()] ?? 0;
+
+        return new Balance($currency, $account->natural($units), $account->natural($base));
+    }
+
+    /** The account's value in the base currency, across every currency it holds. */
+    public function base(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
+    {
+        [$type, $id] = self::party($party);
+        $net = $this->net($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], $type, $id, null, false);
+
+        return $account->natural($net[$account->getKey()] ?? 0);
+    }
+
+    /** All-time units of one (account, currency, party): the never_negative check. @internal */
+    public function units(Account $account, string $currency, ?string $partyType, ?string $partyId): int
+    {
+        return $account->natural($this->net($account->ledger_id, null, [$account->getKey()], $partyType, $partyId ?? '', $currency, true)[$account->getKey()] ?? 0);
     }
 
     public function trialBalance(Ledger $ledger, DateTimeInterface|string|null $asOf = null): TrialBalance
     {
-        $asOfDay = $asOf === null ? null : self::day($asOf);
-        $net = $this->netByAccount($ledger->getKey(), $asOfDay);
+        $net = $this->net($ledger->getKey(), $asOf === null ? null : self::day($asOf), null, null, null, null, false);
 
         $rows = [];
         foreach (Account::query()->where('ledger_id', $ledger->getKey())->orderBy('code')->get() as $a) {
             $n = $net[$a->getKey()] ?? 0;
             if ($n !== 0) {
-                $rows[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n);
+                $rows[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra);
             }
         }
 
@@ -61,114 +79,170 @@ final class Balances
      */
     public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): IncomeStatement
     {
-        $rows = AccountingDb::connection()->table('accounting_lines as l')
-            ->join('accounting_entries as e', 'e.id', '=', 'l.entry_id')
-            ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
-            ->where('l.ledger_id', $ledger->getKey())
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('s.ledger_id', $ledger->getKey())
             ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-            ->where('l.entry_date', '>=', self::day($from))
-            ->where('l.entry_date', '<=', self::day($to))
+            ->where('s.entry_date', '>=', self::day($from))
+            ->where('s.entry_date', '<=', self::day($to))
             ->where('e.source_type', '<>', Poster::FISCAL_YEAR_SOURCE)
-            ->groupBy('l.account_id')
-            ->selectRaw('l.account_id as account_id, sum(l.base_amount) as net')
+            ->groupBy('s.account_id')
+            ->selectRaw('s.account_id as account_id, sum(s.base_amount) as net')
             ->pluck('net', 'account_id');
 
         $out = [];
         foreach (Account::query()->whereKey($rows->keys()->all())->orderBy('code')->get() as $a) {
             $n = Ints::fromDb($rows[$a->getKey()]);
             if ($n !== 0) {
-                $out[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n);
+                $out[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra);
             }
         }
 
         return new IncomeStatement($out);
     }
 
-    public const YEAR_END_PURPOSE = 'year_end_close';
-
     /**
-     * Lines of an account between two dates (inclusive) with a running
-     * balance, oldest first. Streams: safe on any history size.
+     * An account's movements between two dates (inclusive) with a running
+     * balance, oldest first. One line per entry by default, so an invoice
+     * with 20 revenue lines shows once, with the accounts on the other side
+     * of the entry as counter-accounts; $detailed shows every row with its
+     * memo. $currency null: base amounts across currencies; a code: that
+     * currency's amounts. Streams: safe on any history size.
      *
      * @return LazyCollection<int, StatementLine>
      */
-    public function statement(Account $account, DateTimeInterface|string $from, DateTimeInterface|string $to, ?Model $party = null, ?string $currency = null): LazyCollection
-    {
+    public function statement(
+        Account $account,
+        DateTimeInterface|string $from,
+        DateTimeInterface|string $to,
+        ?Model $party = null,
+        ?string $currency = null,
+        bool $detailed = false,
+    ): LazyCollection {
         $fromDay = self::day($from);
         $toDay = self::day($to);
         $before = CarbonImmutable::parse($fromDay, 'UTC')->subDay()->toDateString();
-        $opening = $this->of($account, $before, $party, $currency);
-        $type = $account->type;
+        $opening = $currency === null ? $this->base($account, $before, $party) : $this->of($account, $before, $party, $currency)->amount;
+        $column = $currency === null ? 's.base_amount' : 's.amount';
+        [$partyType, $partyId] = self::party($party);
 
-        $query = AccountingDb::connection()->table('accounting_lines as l')
-            ->join('accounting_entries as e', 'e.id', '=', 'l.entry_id')
-            ->where('l.account_id', $account->getKey())
-            ->where('l.entry_date', '>=', $fromDay)
-            ->where('l.entry_date', '<=', $toDay)
-            ->orderBy('l.entry_date')->orderBy('l.entry_id')->orderBy('l.line_no')
-            ->select(['l.entry_date', 'l.entry_id', 'e.number', 'e.description', 'l.memo', $currency === null ? 'l.base_amount as amount' : 'l.amount']);
-        $this->whereParty($query, $party);
+        $query = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
+            ->where('s.account_id', $account->getKey())
+            ->where('s.entry_date', '>=', $fromDay)
+            ->where('s.entry_date', '<=', $toDay);
         if ($currency !== null) {
-            $query->where('l.currency', $currency);
+            $query->where('s.currency', $currency);
+        }
+        if ($partyId !== null) {
+            $query->where('s.party_type', $partyType)->where('s.party_id', $partyId);
         }
 
-        return LazyCollection::make(function () use ($query, $opening, $type) {
+        if ($detailed) {
+            $query->leftJoin('accounting_accounts as c', 'c.id', '=', 's.counter_account_id')
+                ->orderBy('s.entry_date')->orderBy('s.entry_id')->orderBy('s.seq')->orderBy('s.side')
+                ->select(['s.entry_date', 's.entry_id', 'e.number', 'e.description', 's.memo', 'c.code as counter', "{$column} as net"]);
+        } else {
+            $query->groupBy('s.entry_id', 's.entry_date', 'e.number', 'e.description')
+                ->orderBy('s.entry_date')->orderBy('s.entry_id')
+                ->select(['s.entry_date', 's.entry_id', 'e.number', 'e.description'])
+                ->selectRaw("sum({$column}) as net");
+        }
+
+        $accountId = $account->getKey();
+
+        return LazyCollection::make(function () use ($query, $opening, $account, $detailed, $accountId) {
             $running = $opening;
-            foreach ($query->lazy(1000) as $r) {
-                $amount = (int) $r->amount;
-                $running += $type->naturalBalance($amount);
-                yield new StatementLine(
-                    CarbonImmutable::parse(substr((string) $r->entry_date, 0, 10), 'UTC'),
-                    (string) $r->entry_id,
-                    $r->number,
-                    (string) $r->description,
-                    $r->memo,
-                    max($amount, 0),
-                    max(-$amount, 0),
-                    $running,
-                );
+            foreach ($query->lazy(500)->chunk(500) as $chunk) {
+                $counters = $detailed ? [] : $this->counterAccounts($accountId, $chunk->pluck('entry_id')->all());
+                foreach ($chunk as $r) {
+                    $net = Ints::fromDb($r->net);
+                    if ($net === 0 && ! $detailed) {
+                        continue;
+                    }
+                    $running += $account->natural($net);
+                    $side = $net >= 0 ? 'credit' : 'debit';
+                    yield new StatementLine(
+                        CarbonImmutable::parse(substr((string) $r->entry_date, 0, 10), 'UTC'),
+                        (string) $r->entry_id,
+                        $r->number,
+                        (string) $r->description,
+                        $detailed ? array_filter([$r->counter]) : ($counters[$r->entry_id][$side] ?? []),
+                        $detailed ? $r->memo : null,
+                        max($net, 0),
+                        max(-$net, 0),
+                        $running,
+                    );
+                }
             }
         });
     }
 
     /**
+     * Per entry, the accounts on each side other than $accountId, from the
+     * whole entry (never from how lines were paired).
+     *
+     * @param  list<string>  $entryIds
+     * @return array<string, array{debit?: list<string>, credit?: list<string>}>
+     */
+    private function counterAccounts(string $accountId, array $entryIds): array
+    {
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->whereIn('s.entry_id', $entryIds)
+            ->where('s.account_id', '<>', $accountId)
+            ->distinct()
+            ->orderBy('a.code')
+            ->get(['s.entry_id', 's.side', 'a.code']);
+
+        $out = [];
+        foreach ($rows as $r) {
+            $list = $out[$r->entry_id][$r->side] ?? [];
+            if (! in_array($r->code, $list, true)) {
+                $out[$r->entry_id][$r->side][] = $r->code;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
      * Signed (debit-positive) sums per account id: base amounts, or the
-     * amounts in $currency when given.
+     * units of $currency ($units). $partyId null = every party; '' = rows
+     * without a party is not distinguished from "every" here, so pass a real
+     * party to filter.
      *
      * @param  list<string>|null  $accountIds
      * @return array<string, int>
      */
-    public function netByAccount(string $ledgerId, ?string $asOfDay = null, ?array $accountIds = null, ?Model $party = null, ?string $currency = null): array
+    public function net(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?string $partyType, ?string $partyId, ?string $currency, bool $units): array
     {
-        $column = $currency === null ? 'base_amount' : 'amount';
+        if ($units && $currency === null) {
+            throw new InvalidArgumentException('Units are only meaningful in one currency.');
+        }
         $db = AccountingDb::connection();
+        $partyId = $partyId === '' ? null : $partyId;
         $net = [];
 
-        // Closed-period totals carry no party dimension, so a party balance
-        // always scans.
-        $cutoff = null;
-        if ($party === null) {
-            $q = $db->table('accounting_periods')
-                ->where('ledger_id', $ledgerId)
-                ->where('status', PeriodStatus::Closed->value);
-            if ($asOfDay !== null) {
-                // A period is fully covered when it ends before the day after $asOf.
-                $q->where('ends_before', '<=', CarbonImmutable::parse($asOfDay, 'UTC')->addDay()->toDateString());
-            }
-            $end = $q->max('ends_before');
-            $cutoff = $end === null ? null : substr((string) $end, 0, 10);
+        $q = $db->table('accounting_periods')->where('ledger_id', $ledgerId)->where('status', PeriodStatus::Closed->value);
+        if ($asOfDay !== null) {
+            // A period is fully covered when it ends before the day after $asOf.
+            $q->where('ends_before', '<=', CarbonImmutable::parse($asOfDay, 'UTC')->addDay()->toDateString());
+        }
+        $end = $q->max('ends_before');
+        $cutoff = $end === null ? null : substr((string) $end, 0, 10);
 
-            // Roll forward only over a contiguous closed history: if any
-            // entry before the cutoff sits in a still-open period (possible
-            // when periods were closed out of order), scan everything.
-            if ($cutoff !== null && $db->table('accounting_entries as e')
-                ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
-                ->where('e.ledger_id', $ledgerId)
-                ->where('p.status', '<>', PeriodStatus::Closed->value)
-                ->where('e.entry_date', '<', $cutoff)
-                ->exists()) {
-                $cutoff = null;
-            }
+        // Roll forward only over a contiguous closed history: if an entry
+        // before the cutoff sits in a period that is not hard-closed
+        // (possible after out-of-order closes), scan everything.
+        if ($cutoff !== null && $db->table('accounting_entries as e')
+            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
+            ->where('e.ledger_id', $ledgerId)
+            ->where('p.status', '<>', PeriodStatus::Closed->value)
+            ->where('e.entry_date', '<', $cutoff)
+            ->exists()) {
+            $cutoff = null;
         }
 
         if ($cutoff !== null) {
@@ -178,11 +252,14 @@ final class Balances
                 ->where('p.status', PeriodStatus::Closed->value)
                 ->where('p.ends_before', '<=', $cutoff)
                 ->groupBy('b.account_id')
-                ->selectRaw($currency === null
-                    ? 'b.account_id as account_id, sum(b.base_debit) - sum(b.base_credit) as net'
-                    : 'b.account_id as account_id, sum(b.net_amount) as net');
+                ->selectRaw($units
+                    ? 'b.account_id as account_id, sum(b.net_amount) as net'
+                    : 'b.account_id as account_id, sum(b.base_debit) - sum(b.base_credit) as net');
             if ($currency !== null) {
                 $closed->where('b.currency', $currency);
+            }
+            if ($partyId !== null) {
+                $closed->where('b.party_key', "{$partyType}:{$partyId}");
             }
             if ($accountIds !== null) {
                 $closed->whereIn('b.account_id', $accountIds);
@@ -192,23 +269,26 @@ final class Balances
             }
         }
 
-        $open = $db->table('accounting_lines as l')
-            ->where('l.ledger_id', $ledgerId)
-            ->groupBy('l.account_id')
-            ->selectRaw("l.account_id as account_id, sum(l.{$column}) as net");
-        if ($currency !== null) {
-            $open->where('l.currency', $currency);
-        }
+        $column = $units ? 'amount' : 'base_amount';
+        $open = $db->table('accounting_transfer_sides as s')
+            ->where('s.ledger_id', $ledgerId)
+            ->groupBy('s.account_id')
+            ->selectRaw("s.account_id as account_id, sum(s.{$column}) as net");
         if ($cutoff !== null) {
-            $open->where('l.entry_date', '>=', $cutoff);
+            $open->where('s.entry_date', '>=', $cutoff);
         }
         if ($asOfDay !== null) {
-            $open->where('l.entry_date', '<=', $asOfDay);
+            $open->where('s.entry_date', '<=', $asOfDay);
         }
         if ($accountIds !== null) {
-            $open->whereIn('l.account_id', $accountIds);
+            $open->whereIn('s.account_id', $accountIds);
         }
-        $this->whereParty($open, $party);
+        if ($currency !== null) {
+            $open->where('s.currency', $currency);
+        }
+        if ($partyId !== null) {
+            $open->where('s.party_type', $partyType)->where('s.party_id', $partyId);
+        }
         foreach ($open->get() as $r) {
             $id = (string) $r->account_id;
             $net[$id] = ($net[$id] ?? 0) + Ints::fromDb($r->net);
@@ -217,12 +297,10 @@ final class Balances
         return $net;
     }
 
-    private function whereParty($query, ?Model $party): void
+    /** @return array{0: ?string, 1: ?string} */
+    private static function party(?Model $party): array
     {
-        if ($party !== null) {
-            $query->where('l.party_type', $party->getMorphClass())
-                ->where('l.party_id', (string) $party->getKey());
-        }
+        return $party === null ? [null, null] : [$party->getMorphClass(), (string) $party->getKey()];
     }
 
     private static function day(DateTimeInterface|string $d): string

@@ -1,0 +1,117 @@
+<?php
+
+namespace Jd1378\Accounting\Tests\Feature;
+
+use Jd1378\Accounting\Exceptions\InsufficientBalance;
+use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Posting\EntryDraft;
+use Jd1378\Accounting\Tests\Fixtures\Customer;
+use Jd1378\Accounting\Tests\Fixtures\Invoice;
+use Jd1378\Accounting\Tests\TestCase;
+
+/** never_negative balances and withdrawal holds, on USDT user wallets. */
+class WalletTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT hot wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+            ['code' => '2150', 'name' => 'User USDT balances', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true],
+            ['code' => '2160', 'name' => 'Withdrawals pending', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true],
+        ]);
+    }
+
+    private function deposit(string $ref, int $usdt, ?Customer $user = null): \Jd1378\Accounting\Models\Entry
+    {
+        return $this->accounting->post($this->ledger, EntryDraft::forRef('dep', $ref, 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1150', $usdt, currency: 'USDT', baseAmount: intdiv($usdt, 10_000))
+            ->increase('2150', $usdt, $user ?? $this->customer, 'USDT', intdiv($usdt, 10_000)));
+    }
+
+    private function withdraw(string $ref, int $usdt): EntryDraft
+    {
+        return EntryDraft::forRef('wd', $ref, 'withdraw', '2026-03-11', 'Withdrawal')
+            ->decrease('2150', $usdt, $this->customer, 'USDT', intdiv($usdt, 10_000))
+            ->decrease('1150', $usdt, currency: 'USDT', baseAmount: intdiv($usdt, 10_000));
+    }
+
+    private function usdt(string $code, ?Customer $user = null): int
+    {
+        return $this->accounting->balance($this->ledger->account($code), party: $user ?? $this->customer)->amount;
+    }
+
+    public function test_a_user_cannot_withdraw_more_than_they_have(): void
+    {
+        $this->deposit('1', 100_000000);
+        $other = Customer::query()->create(['name' => 'Other']);
+        $this->deposit('2', 500_000000, $other);
+
+        try {
+            $this->accounting->post($this->ledger, $this->withdraw('1', 150_000000));
+            $this->fail('overdrew the wallet');
+        } catch (InsufficientBalance) {
+        }
+        $this->accounting->post($this->ledger, $this->withdraw('2', 60_000000));
+
+        $this->assertSame(40_000000, $this->usdt('2150'));
+        $this->assertSame(500_000000, $this->usdt('2150', $other));
+    }
+
+    public function test_a_reversal_may_go_negative_and_is_reported(): void
+    {
+        $deposit = $this->deposit('1', 100_000000);
+        $this->accounting->post($this->ledger, $this->withdraw('1', 60_000000));
+
+        // The deposit turns out to be a mistake after the user spent part of it.
+        $this->accounting->reverse($deposit, 'chargeback');
+
+        $this->assertSame(-60_000000, $this->usdt('2150'));
+        $breaches = $this->accounting->verify()->breaches;
+        $this->assertSame(['never_negative_balances'], array_values(array_unique(array_map(fn ($b) => $b->invariant, $breaches))));
+        $this->assertSame(-60_000000, $breaches[0]->context['balance']);
+    }
+
+    public function test_a_hold_is_placed_then_settled(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+
+        $holds->place($withdrawal, from: '2150', heldIn: '2160', amount: 70_000000, party: $this->customer, currency: 'USDT', baseAmount: 7_000);
+        $this->assertSame([30_000000, 70_000000], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame('held', $holds->status($withdrawal));
+
+        // A second hold cannot take more than what is left.
+        try {
+            $holds->place(Invoice::query()->create(['number' => 'WD-2']), from: '2150', heldIn: '2160', amount: 50_000000,
+                party: $this->customer, currency: 'USDT', baseAmount: 5_000);
+            $this->fail('held more than available');
+        } catch (InsufficientBalance) {
+        }
+
+        $holds->settle($withdrawal, paidFrom: '1150');
+        $this->assertSame([30_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame(30_000000, $this->accounting->balance($this->ledger->account('1150'))->amount);
+        $this->assertSame('ended', $holds->status($withdrawal));
+
+        // Settling again is a no-op; releasing a settled hold is refused.
+        $holds->settle($withdrawal, paidFrom: '1150');
+        $this->expectException(InvalidEntry::class);
+        $holds->release($withdrawal);
+    }
+
+    public function test_a_released_hold_gives_the_money_back(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+
+        $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+        $holds->release($withdrawal);
+
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->expectException(InvalidEntry::class);
+        $holds->settle($withdrawal, paidFrom: '1150');
+    }
+}

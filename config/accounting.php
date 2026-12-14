@@ -27,14 +27,15 @@ return [
     'fiscal_year_start_month' => 1,
 
     'exchange' => [
-        // Code of the currency trading account. Every entry that exchanges
-        // currencies, and every revaluation, nets each currency through it.
-        // Its balance per currency is your open position in that currency;
-        // its base-currency balance is your exchange result (realized and
-        // unrealized). A revenue-type "Exchange gains and losses" account
-        // puts that result in P&L. Must accept every currency and need no
-        // party. null = entries cannot mix currencies.
-        'trading_account' => null,
+        // Code of the exchange account. Every entry that exchanges
+        // currencies, every rounding difference, realized exchange gain or
+        // loss and revaluation goes through it; you never write to it
+        // directly. Its balance per currency is your open position in that
+        // currency; its base balance is your exchange result. A revenue-type
+        // "Exchange gains and losses" account puts that result in P&L. Must
+        // take every currency, need no party and allow negative balances.
+        // null = entries cannot mix currencies.
+        'account' => null,
     ],
 
     'posting' => [
@@ -71,10 +72,11 @@ return [
     'invariants' => [
         Checks\EntriesBalance::class,
         Checks\LedgerBalances::class,
-        Checks\LinesMatchTheirEntry::class,
+        Checks\TransfersMatchTheirAccounts::class,
         Checks\EntriesWithinTheirPeriod::class,
         Checks\ReversalsMirrorOriginals::class,
         Checks\ClosedPeriodsUnchanged::class,
         Checks\NumbersAreGapless::class,
+        Checks\NeverNegativeBalances::class,
     ],
 ];

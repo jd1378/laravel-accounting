@@ -86,7 +86,7 @@ abstract class TestCase extends Orchestra
         $this->accounting->seedChart($this->ledger, [
             ['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false],
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset', 'parent' => '1000'],
-            ['code' => '1200', 'name' => 'Receivables', 'type' => 'asset', 'parent' => '1000', 'requires_party' => true],
+            ['code' => '1200', 'name' => 'Receivables', 'type' => 'asset', 'parent' => '1000', 'parties' => 'required'],
             ['code' => '2300', 'name' => 'VAT payable', 'type' => 'liability'],
             ['code' => '3000', 'name' => 'Owner equity', 'type' => 'equity'],
             ['code' => '3900', 'name' => 'Retained earnings', 'type' => 'equity'],
@@ -118,12 +118,26 @@ abstract class TestCase extends Orchestra
     protected function sale(string $ref, int $amount = 10_000, string $date = '2026-03-10'): EntryDraft
     {
         return EntryDraft::forRef('test_sale', $ref, 'issue', $date, "Sale {$ref}")
-            ->debit('1100', $amount)
-            ->credit('4000', $amount);
+            ->increase('1100', $amount)
+            ->increase('4000', $amount);
+    }
+
+    /** An expense paid in cash. */
+    protected function expense(string $ref, int $amount, string $date = '2026-03-10'): EntryDraft
+    {
+        return EntryDraft::forRef('test_expense', $ref, 'pay', $date, "Expense {$ref}")
+            ->increase('5000', $amount)
+            ->decrease('1100', $amount);
     }
 
     protected function entryCount(): int
     {
         return DB::table('accounting_entries')->count();
+    }
+
+    /** Natural balance of an account in the base currency, as an int. */
+    protected function bal(string $code, ?string $asOf = null, ?\Illuminate\Database\Eloquent\Model $party = null): int
+    {
+        return $this->accounting->baseBalance($this->ledger->account($code), $asOf, $party);
     }
 }

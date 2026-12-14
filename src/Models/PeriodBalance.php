@@ -11,6 +11,7 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string $period_id
  * @property string $account_id
  * @property string $currency
+ * @property string $party_key '' or "type:id"
  * @property int $net_amount net in `currency`
  * @property int $base_debit base-currency debit turnover
  * @property int $base_credit base-currency credit turnover

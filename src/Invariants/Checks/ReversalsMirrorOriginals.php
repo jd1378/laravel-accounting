@@ -32,7 +32,7 @@ final class ReversalsMirrorOriginals implements Invariant
         }
 
         $unmatched = $db->table('accounting_entries as r')
-            ->join('accounting_lines as l', function ($j) {
+            ->join('accounting_transfer_sides as l', function ($j) {
                 $j->on('l.entry_id', '=', 'r.id')->orOn('l.entry_id', '=', 'r.reverses_entry_id');
             })
             ->where('r.ledger_id', $ledger->getKey())

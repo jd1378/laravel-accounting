@@ -13,32 +13,32 @@ use Jd1378\Accounting\Models\Currency;
 final class CurrencyBook
 {
     /** @var array<string, int> */
-    private array $scales = [];
+    private array $decimals = [];
 
     /**
-     * Define a currency (idempotent). The scale is the number of decimals the
-     * books keep for it, at most 8, and never changes once defined.
+     * Define a currency (idempotent): the decimals of its minor unit, the unit
+     * amounts are stored in. At most 8; never changes once defined.
      */
-    public function define(string $code, int $scale, ?string $name = null): Currency
+    public function define(string $code, int $decimals, ?string $name = null): Currency
     {
         if (! preg_match('/^[A-Z0-9]{2,10}$/', $code)) {
             throw new InvalidArgumentException("Currency code must be 2-10 upper-case letters or digits (got {$code}).");
         }
-        if ($scale < 0 || $scale > 8) {
-            throw new InvalidArgumentException('Currency scale must be 0..8: 64-bit amounts must still hold billions of units.');
+        if ($decimals < 0 || $decimals > 8) {
+            throw new InvalidArgumentException('Currency decimals must be 0..8: 64-bit amounts must still hold billions of units.');
         }
 
-        $currency = Currency::query()->firstOrCreate(['code' => $code], ['scale' => $scale, 'name' => $name]);
-        if ($currency->scale !== $scale) {
-            throw new InvalidArgumentException("Currency {$code} is already defined with scale {$currency->scale}.");
+        $currency = Currency::query()->firstOrCreate(['code' => $code], ['decimals' => $decimals, 'name' => $name]);
+        if ($currency->decimals !== $decimals) {
+            throw new InvalidArgumentException("Currency {$code} is already defined with {$currency->decimals} decimals.");
         }
 
         return $currency;
     }
 
-    public function scale(string $code): int
+    public function decimals(string $code): int
     {
-        return $this->scales[$code] ??= Currency::query()->whereKey($code)->value('scale')
+        return $this->decimals[$code] ??= Currency::query()->whereKey($code)->value('decimals')
             ?? throw new InvalidEntry("Unknown currency {$code}; define it first.");
     }
 }

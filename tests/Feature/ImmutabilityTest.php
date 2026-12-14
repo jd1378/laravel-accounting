@@ -7,20 +7,17 @@ use Jd1378\Accounting\Tests\TestCase;
 
 class ImmutabilityTest extends TestCase
 {
-    public function test_an_entry_cannot_be_updated(): void
+    public function test_entries_and_transfers_cannot_change(): void
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
 
+        try {
+            $entry->update(['description' => 'edited']);
+            $this->fail('entry updated');
+        } catch (ImmutableRecord) {
+        }
         $this->expectException(ImmutableRecord::class);
-        $entry->update(['description' => 'edited']);
-    }
-
-    public function test_a_line_cannot_be_deleted(): void
-    {
-        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
-
-        $this->expectException(ImmutableRecord::class);
-        $entry->lines->first()->delete();
+        $entry->transfers->first()->delete();
     }
 
     public function test_an_account_type_never_changes(): void
@@ -34,7 +31,7 @@ class ImmutabilityTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->expectException(ImmutableRecord::class);
-        $this->ledger->account('1100')->update(['requires_party' => true]);
+        $this->ledger->account('1100')->update(['parties' => 'required']);
     }
 
     public function test_an_account_can_be_renamed(): void

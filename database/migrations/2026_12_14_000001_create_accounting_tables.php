@@ -2,8 +2,16 @@
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
+/*
+ * Storage follows the transfer model (TigerBeetle-style): every stored row is
+ * one balanced transfer from a credit account to a debit account, in one
+ * currency. The row CHECKs below make each row, and so every entry, balanced
+ * in its currency and in the base currency without any trigger. Composite
+ * foreign keys keep rows inside their ledger and on their entry's date.
+ */
 return new class extends Migration
 {
     public function getConnection(): ?string
@@ -15,30 +23,26 @@ return new class extends Migration
     {
         $schema = Schema::connection($this->getConnection());
 
-        // Currencies a ledger may use. Amounts are integers in each
-        // currency's smallest booked unit; scale only records how many
-        // decimals that unit is (USD 2, IRR 0, USDT 6) for display and
-        // exports. The ledger never does decimal arithmetic. At most 8, so a
-        // 64-bit integer still holds 92 billion units: book crypto in a unit
-        // like 1e-8, not wei, and round dust off where it enters.
+        // Currencies a ledger may use. Amounts are integers in each currency's
+        // minor unit; `decimals` only records how many decimals that unit is
+        // (USD 2, IRR 0, USDT 6) for display and exports. The ledger never
+        // does decimal arithmetic. At most 8, so a 64-bit integer still holds
+        // 92 billion units: book crypto in a unit like 1e-8, not wei.
         $schema->create('accounting_currencies', function (Blueprint $t) {
             $t->string('code', 10)->primary();
-            $t->unsignedTinyInteger('scale');
+            $t->unsignedTinyInteger('decimals');
             $t->string('name')->nullable();
         });
 
         // A ledger is one set of books: a tenant, a company, a branch.
-        // Every other table is scoped by ledger_id, and every unique key
-        // includes it, so two ledgers can never see or collide with each other.
         $schema->create('accounting_ledgers', function (Blueprint $t) {
             $t->ulid('id')->primary();
-            // String ids: works for int, UUID and ULID keys alike.
             $t->string('owner_type', 100)->nullable();
             $t->string('owner_id', 64)->nullable();
             $t->index(['owner_type', 'owner_id']);
             $t->string('name');
-            // The base currency (IAS 21 "functional currency"): every line's
-            // base_amount is in it, and the books balance in it.
+            // The one currency the books balance and report in (IAS 21
+            // "functional currency"). Every row's base_amount is in it.
             $t->string('base_currency', 10);
             $t->string('timezone', 64);
             // Nothing may be posted before this date (books start).
@@ -46,6 +50,7 @@ return new class extends Migration
             $t->timestamps();
 
             $t->foreign('base_currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
+            $t->unique(['id', 'base_currency']); // target of transfers' base-currency FK
         });
 
         $schema->create('accounting_accounts', function (Blueprint $t) {
@@ -56,24 +61,31 @@ return new class extends Migration
             $t->string('name');
             // asset | liability | equity | revenue | expense. Immutable.
             $t->string('type', 16);
+            // Contra account (accumulated depreciation, sales returns): keeps
+            // its parent type but normally carries the opposite balance, so
+            // "increase" posts to the other side. Frozen once used.
+            $t->boolean('contra')->default(false);
             $t->ulid('parent_id')->nullable();
-            // false = a grouping (header) account: reports roll up into it,
+            // false = a group (header) account: reports roll up into it,
             // nothing posts to it.
             $t->boolean('is_postable')->default(true);
-            // true = a control account: every line must name a party, so the
-            // subledger (per customer / supplier) is the lines themselves.
-            $t->boolean('requires_party')->default(false);
-            // Set = only lines in this currency (a USDT wallet, a USD bank).
+            // Parties (the customer, user or supplier a row belongs to):
+            // none = refused, optional, required (control accounts such as
+            // receivables or user balances). Frozen once used.
+            $t->string('parties', 8)->default('none');
+            // Set = only rows in this currency (a USDT wallet, a USD bank).
             $t->string('fixed_currency', 10)->nullable();
-            // Foreign balances re-measured at period end (cash, wallets,
-            // receivables, payables; crypto if your policy says fair value):
-            // revalue() brings its base value to what you say it is worth.
+            // Re-measured by revalue() at period end.
             $t->boolean('revaluable')->default(false);
+            // The balance (per currency and party) may not go below zero
+            // through ordinary postings; reversals may, and are reported.
+            $t->boolean('never_negative')->default(false);
             $t->timestamp('archived_at')->nullable();
             $t->json('meta')->nullable();
             $t->timestamps();
 
             $t->unique(['ledger_id', 'code']);
+            $t->unique(['ledger_id', 'id']); // target of transfers' account FKs
             $t->index(['ledger_id', 'type']);
             $t->foreign('fixed_currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
@@ -83,7 +95,6 @@ return new class extends Migration
         });
 
         // One row per period that has ever been posted to or closed.
-        // Absent = never used (and open).
         $schema->create('accounting_periods', function (Blueprint $t) {
             $t->ulid('id')->primary();
             $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
@@ -91,19 +102,18 @@ return new class extends Migration
             $t->string('fiscal_year', 16);    // e.g. "2026" or "1405"
             $t->date('starts_on');            // inclusive
             $t->date('ends_before');          // exclusive: the next period's start
-            // open -> soft_closed (adjustments only) -> closed (final).
+            // open -> soft_closed (adjusting entries only) -> closed (final).
             $t->string('status', 12)->default('open');
             $t->timestamp('soft_closed_at')->nullable();
             $t->string('soft_closed_by_type', 100)->nullable();
             $t->string('soft_closed_by_id', 64)->nullable();
-            // The last reopen of a soft close, for the audit trail.
             $t->timestamp('reopened_at')->nullable();
             $t->string('reopened_by_type', 100)->nullable();
             $t->string('reopened_by_id', 64)->nullable();
             $t->timestamp('closed_at')->nullable();
             $t->string('closed_by_type', 100)->nullable();
             $t->string('closed_by_id', 64)->nullable();
-            // The certificate written at close: what the period contained.
+            // The certificate written at hard close: what the period contained.
             $t->unsignedInteger('entry_count')->nullable();
             $t->char('checksum', 64)->nullable();
             $t->timestamp('created_at')->nullable();
@@ -113,27 +123,31 @@ return new class extends Migration
             $t->index(['ledger_id', 'status', 'ends_before']);
         });
 
-        // A journal entry: the header of one balanced, atomic accounting event.
+        // An entry: one business event, posted atomically and idempotently.
         $schema->create('accounting_entries', function (Blueprint $t) {
             $t->ulid('id')->primary();
             $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
             $t->foreignUlid('period_id')->constrained('accounting_periods')->restrictOnDelete();
             $t->string('number', 32)->nullable();
-            // The accounting (effective) date, in the ledger's timezone.
+            // The accounting date, in the ledger's timezone.
             $t->date('entry_date');
             $t->string('description', 500);
-            // Idempotency key: one entry per (source document, purpose), e.g.
-            // (invoice 42, 'issue') and (invoice 42, 'payment').
+            // Idempotency key: one entry per (source document, purpose).
             $t->string('source_type', 100);
             $t->string('source_id', 64);
             $t->string('purpose', 64);
-            // sha256 of the canonical lines, to tell a replay from a conflict.
+            // sha256 of the resolved lines, to tell a replay from a conflict.
             $t->char('fingerprint', 64);
-            $t->unsignedSmallInteger('line_count');
-            // Allowed into a soft-closed period (accruals, audit adjustments,
-            // revaluation, year-end close).
+            // How many transfer rows the entry has: none may be added or lost.
+            $t->unsignedInteger('transfer_count');
+            // Allowed into a soft-closed period.
             $t->boolean('is_adjustment')->default(false);
             $t->ulid('reverses_entry_id')->nullable();
+            // is_reversal mirrors reverses_entry_id; reversed_is_reversal is
+            // the reversed entry's is_reversal, forced to false by a composite
+            // FK + CHECK: a reversal can never itself be reversed.
+            $t->boolean('is_reversal')->default(false);
+            $t->boolean('reversed_is_reversal')->nullable();
             $t->string('actor_type', 100)->nullable();
             $t->string('actor_id', 64)->nullable();
             $t->json('meta')->nullable();
@@ -142,69 +156,136 @@ return new class extends Migration
 
             $t->unique(['ledger_id', 'source_type', 'source_id', 'purpose'], 'accounting_entries_source_unique');
             $t->unique(['ledger_id', 'number']);
-            // An entry is reversed at most once.
-            $t->unique('reverses_entry_id');
+            $t->unique('reverses_entry_id'); // reversed at most once
+            $t->unique(['id', 'ledger_id', 'entry_date']); // target of transfers' entry FK
+            $t->unique(['id', 'is_reversal']);             // target of the reversal FK
             $t->index(['ledger_id', 'entry_date', 'id']);
         });
         $schema->table('accounting_entries', function (Blueprint $t) {
-            $t->foreign('reverses_entry_id')->references('id')->on('accounting_entries')->restrictOnDelete();
+            $t->foreign(['reverses_entry_id', 'reversed_is_reversal'], 'accounting_entries_reverses_fk')
+                ->references(['id', 'is_reversal'])->on('accounting_entries')->restrictOnDelete();
         });
 
-        // A journal line. amount is signed, in minor units:
-        // positive = debit, negative = credit. An entry's lines sum to zero.
-        $schema->create('accounting_lines', function (Blueprint $t) {
+        // One balanced transfer: `amount` of `currency` (and `base_amount` of
+        // the base currency) moves onto the debit side of one account and the
+        // credit side of another. Both numbers are >= 0; the sides give the
+        // direction. base_amount is the row's effect on the books in the base
+        // currency: usually what `amount` was worth when posted, or, with
+        // amount 0, a revaluation, exchange-result or rounding adjustment.
+        $schema->create('accounting_transfers', function (Blueprint $t) {
             $t->id();
-            $t->foreignUlid('entry_id')->constrained('accounting_entries')->restrictOnDelete();
-            // Denormalized from the entry (verified by trigger on pgsql) so that
-            // balances and statements are single-table index range scans.
-            $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
+            $t->ulid('entry_id');
+            $t->ulid('ledger_id');
             $t->date('entry_date');
-            $t->unsignedSmallInteger('line_no');
-            $t->foreignUlid('account_id')->constrained('accounting_accounts')->restrictOnDelete();
-            // Two numbers per line, both signed (debit > 0, credit < 0), both
-            // integers in minor units:
-            //   amount       how much of `currency` (100 USDT = 100000000);
-            //                each entry balances on it per currency.
-            //   base_amount  this line's effect on the books in the ledger's
-            //                base currency: what `amount` was worth when
-            //                posted, or, on a line with amount 0, a
-            //                revaluation, exchange-result or rounding
-            //                adjustment. Each entry balances on it in total.
-            //                An account's base balance (the sum) is its
-            //                carrying value; no single line is "what it is
-            //                worth now".
-            // For a base-currency line the two are equal.
+            $t->unsignedInteger('seq');
+            $t->ulid('debit_account_id');
+            $t->string('debit_party_type', 100)->nullable();
+            $t->string('debit_party_id', 64)->nullable();
+            $t->ulid('credit_account_id');
+            $t->string('credit_party_type', 100)->nullable();
+            $t->string('credit_party_id', 64)->nullable();
             $t->string('currency', 10);
-            $t->bigInteger('amount');
-            $t->bigInteger('base_amount');
-            $t->string('party_type', 100)->nullable();
-            $t->string('party_id', 64)->nullable();
-            $t->string('memo', 500)->nullable();
+            $t->string('base_currency', 10);
+            $t->unsignedBigInteger('amount');
+            $t->unsignedBigInteger('base_amount');
+            // normal | exchange | rounding | exchange_result | revaluation | closing
+            $t->string('kind', 16);
+            $t->string('debit_memo', 500)->nullable();
+            $t->string('credit_memo', 500)->nullable();
 
-            $t->unique(['entry_id', 'line_no']);
-            $t->index(['account_id', 'entry_date']);
-            $t->index(['account_id', 'currency', 'entry_date']);
+            $t->unique(['entry_id', 'seq']);
+            $t->foreign(['entry_id', 'ledger_id', 'entry_date'], 'accounting_transfers_entry_fk')
+                ->references(['id', 'ledger_id', 'entry_date'])->on('accounting_entries')->restrictOnDelete();
+            $t->foreign(['ledger_id', 'debit_account_id'], 'accounting_transfers_debit_fk')
+                ->references(['ledger_id', 'id'])->on('accounting_accounts')->restrictOnDelete();
+            $t->foreign(['ledger_id', 'credit_account_id'], 'accounting_transfers_credit_fk')
+                ->references(['ledger_id', 'id'])->on('accounting_accounts')->restrictOnDelete();
+            $t->foreign(['ledger_id', 'base_currency'], 'accounting_transfers_base_currency_fk')
+                ->references(['id', 'base_currency'])->on('accounting_ledgers')->restrictOnDelete();
             $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
-            $t->index(['account_id', 'party_type', 'party_id', 'entry_date'], 'accounting_lines_subledger_idx');
+
+            $t->index(['debit_account_id', 'currency', 'entry_date']);
+            $t->index(['credit_account_id', 'currency', 'entry_date']);
+            $t->index(['debit_account_id', 'debit_party_type', 'debit_party_id', 'entry_date'], 'accounting_transfers_debit_party_idx');
+            $t->index(['credit_account_id', 'credit_party_type', 'credit_party_id', 'entry_date'], 'accounting_transfers_credit_party_idx');
+            $t->index(['ledger_id', 'debit_party_type', 'debit_party_id', 'entry_date'], 'accounting_transfers_ledger_debit_party_idx');
+            $t->index(['ledger_id', 'credit_party_type', 'credit_party_id', 'entry_date'], 'accounting_transfers_ledger_credit_party_idx');
             $t->index(['ledger_id', 'entry_date']);
-            // A party's statement across all accounts.
-            $t->index(['ledger_id', 'party_type', 'party_id', 'entry_date'], 'accounting_lines_party_idx');
         });
 
-        // Per-account totals of a closed period, written once at close.
-        // Closed periods are immutable, so this is a cache that can never go
-        // stale; balances roll forward from it instead of rescanning history.
+        $db = DB::connection($this->getConnection());
+        if (in_array($db->getDriverName(), ['pgsql', 'mysql', 'mariadb'], true)) {
+            // Plain CHECKs: portable to PostgreSQL and MySQL 8.0.16+. (SQLite
+            // cannot add constraints to an existing table; there the same
+            // rules are enforced by the application and the invariants.)
+            $db->statement('ALTER TABLE accounting_transfers
+                ADD CONSTRAINT accounting_transfers_amounts_check
+                    CHECK (amount >= 0 AND base_amount >= 0 AND (amount > 0 OR base_amount > 0)),
+                ADD CONSTRAINT accounting_transfers_base_check
+                    CHECK (currency <> base_currency OR amount = base_amount),
+                ADD CONSTRAINT accounting_transfers_parties_check
+                    CHECK ((debit_party_type IS NULL) = (debit_party_id IS NULL)
+                       AND (credit_party_type IS NULL) = (credit_party_id IS NULL)),
+                ADD CONSTRAINT accounting_transfers_sides_check
+                    CHECK (NOT (debit_account_id = credit_account_id
+                       AND COALESCE(debit_party_type, \'\') = COALESCE(credit_party_type, \'\')
+                       AND COALESCE(debit_party_id, \'\') = COALESCE(credit_party_id, \'\'))),
+                ADD CONSTRAINT accounting_transfers_kind_check
+                    CHECK (kind IN (\'normal\', \'exchange\', \'rounding\', \'exchange_result\', \'revaluation\', \'closing\'))');
+            $db->statement('ALTER TABLE accounting_entries
+                ADD CONSTRAINT accounting_entries_reversal_check CHECK (
+                    (reverses_entry_id IS NULL AND NOT is_reversal AND reversed_is_reversal IS NULL)
+                    OR (reverses_entry_id IS NOT NULL AND is_reversal AND reversed_is_reversal = false)),
+                ADD CONSTRAINT accounting_entries_transfer_count_check CHECK (transfer_count >= 1)');
+            $db->statement("ALTER TABLE accounting_accounts
+                ADD CONSTRAINT accounting_accounts_parties_check CHECK (parties IN ('none', 'optional', 'required'))");
+        }
+
+        // Each transfer seen from each side: the signed, debit-positive view
+        // every reader uses (balances, statements, certificates, invariants).
+        $db->statement(<<<'SQL'
+CREATE VIEW accounting_transfer_sides AS
+SELECT t.id AS transfer_id, t.entry_id, t.ledger_id, t.entry_date, t.seq, 'debit' AS side,
+       t.debit_account_id AS account_id, t.debit_party_type AS party_type, t.debit_party_id AS party_id,
+       t.credit_account_id AS counter_account_id,
+       t.currency, t.amount AS amount, t.base_amount AS base_amount, t.debit_memo AS memo, t.kind
+FROM accounting_transfers t
+UNION ALL
+SELECT t.id, t.entry_id, t.ledger_id, t.entry_date, t.seq, 'credit',
+       t.credit_account_id, t.credit_party_type, t.credit_party_id,
+       t.debit_account_id,
+       t.currency, -t.amount, -t.base_amount, t.credit_memo, t.kind
+FROM accounting_transfers t
+SQL);
+
+        // Totals of a hard-closed period, written once at close, per account,
+        // currency and party. Closed periods are immutable, so this is a
+        // cache that can never go stale; balances roll forward from it.
         $schema->create('accounting_period_balances', function (Blueprint $t) {
             $t->foreignUlid('period_id')->constrained('accounting_periods')->restrictOnDelete();
             $t->foreignUlid('account_id')->constrained('accounting_accounts')->restrictOnDelete();
             $t->string('currency', 10);
-            // Net amount in `currency`, and base-currency debit and credit turnover.
+            // '' for no party, else "type:id".
+            $t->string('party_key', 170)->default('');
             $t->bigInteger('net_amount');
             $t->unsignedBigInteger('base_debit');
             $t->unsignedBigInteger('base_credit');
 
-            $t->primary(['period_id', 'account_id', 'currency']);
+            $t->primary(['period_id', 'account_id', 'currency', 'party_key']);
             $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
+        });
+
+        // Lock rows for never_negative balances: one per (account, currency,
+        // party). They hold no balance; posting locks them so two withdrawals
+        // from one wallet run one after the other, while other wallets
+        // proceed in parallel. The balance itself is always derived.
+        $schema->create('accounting_balance_locks', function (Blueprint $t) {
+            $t->ulid('account_id');
+            $t->string('currency', 10);
+            $t->string('party_key', 170)->default('');
+
+            $t->primary(['account_id', 'currency', 'party_key']);
+            $t->foreign('account_id')->references('id')->on('accounting_accounts')->restrictOnDelete();
         });
 
         // Gapless counters (entry numbers, invoice numbers, ...).
@@ -221,16 +302,13 @@ return new class extends Migration
     public function down(): void
     {
         $schema = Schema::connection($this->getConnection());
+        DB::connection($this->getConnection())->statement('DROP VIEW IF EXISTS accounting_transfer_sides');
         // Self-references (account parents, reversals) block a plain drop.
         $schema->disableForeignKeyConstraints();
-        $schema->dropIfExists('accounting_sequences');
-        $schema->dropIfExists('accounting_period_balances');
-        $schema->dropIfExists('accounting_lines');
-        $schema->dropIfExists('accounting_entries');
-        $schema->dropIfExists('accounting_periods');
-        $schema->dropIfExists('accounting_accounts');
-        $schema->dropIfExists('accounting_ledgers');
-        $schema->dropIfExists('accounting_currencies');
+        foreach (['accounting_sequences', 'accounting_balance_locks', 'accounting_period_balances', 'accounting_transfers',
+            'accounting_entries', 'accounting_periods', 'accounting_accounts', 'accounting_ledgers', 'accounting_currencies'] as $table) {
+            $schema->dropIfExists($table);
+        }
         $schema->enableForeignKeyConstraints();
     }
 };

@@ -6,8 +6,9 @@ use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Ints;
 
-/** All lines of the ledger sum to zero in the base currency (the trial balance balances). */
+/** The ledger's sides sum to zero in base amounts and in every currency (the trial balance balances). */
 final class LedgerBalances implements Invariant
 {
     public function name(): string
@@ -17,12 +18,20 @@ final class LedgerBalances implements Invariant
 
     public function check(Ledger $ledger): iterable
     {
-        $sum = (int) AccountingDb::connection()->table('accounting_lines')
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides')
             ->where('ledger_id', $ledger->getKey())
-            ->sum('base_amount');
-
-        if ($sum !== 0) {
-            yield new Breach($this->name(), $ledger->getKey(), 'ledger lines do not sum to zero', ['sum' => $sum]);
+            ->groupBy('currency')
+            ->selectRaw('currency, sum(amount) as amount, sum(base_amount) as base')
+            ->get();
+        $base = 0;
+        foreach ($rows as $r) {
+            $base += Ints::fromDb($r->base);
+            if (Ints::fromDb($r->amount) !== 0) {
+                yield new Breach($this->name(), $ledger->getKey(), "ledger does not balance in {$r->currency}", ['currency' => $r->currency]);
+            }
+        }
+        if ($base !== 0) {
+            yield new Breach($this->name(), $ledger->getKey(), 'ledger does not balance in the base currency', ['sum' => $base]);
         }
     }
 }

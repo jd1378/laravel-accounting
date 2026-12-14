@@ -1,6 +1,6 @@
 # Transfer storage: public API and schema design
 
-Status: proposal for the owner. Package: `jd1378/laravel-accounting` (v0.1, header + signed lines today).
+Status: **implemented**, with the owner's decisions: one way to write (`increase` / `decrease` only); no stored balances (derived from hard closes plus open rows; `never_negative` uses lock rows); reversals may take a `never_negative` balance below zero and the invariant job reports it; withdrawal holds added as a helper; allocation helper added; transfer counts are `int`; no MySQL testing. Where this document and README / ARCHITECTURE differ, those win. Package: `jd1378/laravel-accounting` (v0.1, header + signed lines when this was written).
 
 Sources: the package's README, ARCHITECTURE, BEST_PRACTICES (2, 4.5, 6, 7, 8, 13), `Accounting`, `EntryDraft`, `Poster`, `PeriodEnd`, `Balances`, the migrations and every feature test. TigerBeetle's transfer reference (docs.tigerbeetle.com/reference/transfer) was fetched and read. For Formance, only the Numscript introduction page could be fetched (the sources/overdraft reference URLs returned 404), so the Formance points below on overdraft, `@world` and reverts come from prior knowledge of its docs, not from a fresh read.
 

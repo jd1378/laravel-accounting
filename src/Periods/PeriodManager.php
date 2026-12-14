@@ -252,11 +252,12 @@ final class PeriodManager
             $certificate = $this->certify($period);
 
             foreach ($certificate->totals as $key2 => [$net, $baseDebit, $baseCredit]) {
-                [$accountId, $currency] = explode('|', $key2, 2);
+                [$accountId, $currency, $partyKey] = explode('|', $key2, 3);
                 PeriodBalance::query()->insert([
                     'period_id' => $period->getKey(),
                     'account_id' => $accountId,
                     'currency' => $currency,
+                    'party_key' => $partyKey,
                     'net_amount' => $net,
                     'base_debit' => $baseDebit,
                     'base_credit' => $baseCredit,
@@ -282,19 +283,20 @@ final class PeriodManager
      */
     public function certify(Period $period): PeriodCertificate
     {
-        $rows = AccountingDb::connection()->table('accounting_lines as l')
-            ->join('accounting_entries as e', 'e.id', '=', 'l.entry_id')
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
             ->where('e.period_id', $period->getKey())
-            ->groupBy('l.account_id', 'l.currency')
-            ->selectRaw('l.account_id as account_id, l.currency as currency')
-            ->selectRaw('coalesce(sum(l.amount), 0) as net_amount')
-            ->selectRaw('coalesce(sum(case when l.base_amount > 0 then l.base_amount else 0 end), 0) as base_debit')
-            ->selectRaw('coalesce(sum(case when l.base_amount < 0 then -l.base_amount else 0 end), 0) as base_credit')
+            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
+            ->selectRaw('s.account_id as account_id, s.currency as currency, s.party_type as party_type, s.party_id as party_id')
+            ->selectRaw('coalesce(sum(s.amount), 0) as net_amount')
+            ->selectRaw('coalesce(sum(case when s.base_amount > 0 then s.base_amount else 0 end), 0) as base_debit')
+            ->selectRaw('coalesce(sum(case when s.base_amount < 0 then -s.base_amount else 0 end), 0) as base_credit')
             ->get();
 
         $totals = [];
         foreach ($rows as $r) {
-            $totals["{$r->account_id}|{$r->currency}"] = [Ints::fromDb($r->net_amount), Ints::fromDb($r->base_debit), Ints::fromDb($r->base_credit)];
+            $party = $r->party_id === null ? '' : "{$r->party_type}:{$r->party_id}";
+            $totals["{$r->account_id}|{$r->currency}|{$party}"] = [Ints::fromDb($r->net_amount), Ints::fromDb($r->base_debit), Ints::fromDb($r->base_credit)];
         }
 
         $entryCount = AccountingDb::connection()->table('accounting_entries')

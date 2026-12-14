@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Jd1378\Accounting\Enums\AccountType;
+use Jd1378\Accounting\Enums\PartyRule;
 use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
@@ -19,9 +20,11 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property AccountType $type
  * @property string|null $parent_id
  * @property bool $is_postable
- * @property bool $requires_party
- * @property string|null $fixed_currency only lines in this currency
+ * @property bool $contra increases on the opposite side of its type
+ * @property PartyRule $parties
+ * @property string|null $fixed_currency only rows in this currency
  * @property bool $revaluable re-measured by revalue()
+ * @property bool $never_negative ordinary postings may not take it below zero
  * @property \Carbon\CarbonImmutable|null $archived_at
  */
 class Account extends Model
@@ -35,8 +38,10 @@ class Account extends Model
 
     protected $attributes = [
         'is_postable' => true,
-        'requires_party' => false,
+        'contra' => false,
+        'parties' => 'none',
         'revaluable' => false,
+        'never_negative' => false,
     ];
 
     protected function casts(): array
@@ -44,8 +49,10 @@ class Account extends Model
         return [
             'type' => AccountType::class,
             'is_postable' => 'boolean',
-            'requires_party' => 'boolean',
+            'contra' => 'boolean',
+            'parties' => PartyRule::class,
             'revaluable' => 'boolean',
+            'never_negative' => 'boolean',
             'archived_at' => 'immutable_datetime',
             'meta' => 'array',
         ];
@@ -63,8 +70,8 @@ class Account extends Model
             if ($account->isDirty(['ledger_id', 'code', 'type'])) {
                 throw new ImmutableRecord("Account {$account->getOriginal('code')}: ledger, code and type never change; open a new account.");
             }
-            if ($account->isDirty(['is_postable', 'requires_party', 'fixed_currency']) && $account->lines()->exists()) {
-                throw new ImmutableRecord("Account {$account->code} has lines; its posting rules are fixed.");
+            if ($account->isDirty(['is_postable', 'parties', 'fixed_currency', 'contra', 'never_negative']) && $account->isUsed()) {
+                throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed.");
             }
         });
     }
@@ -84,9 +91,24 @@ class Account extends Model
         return $this->hasMany(self::class, 'parent_id');
     }
 
-    public function lines(): HasMany
+    /** Whether any transfer touches this account. */
+    public function isUsed(): bool
     {
-        return $this->hasMany(Line::class);
+        return Transfer::query()
+            ->where(fn ($q) => $q->where('debit_account_id', $this->getKey())->orWhere('credit_account_id', $this->getKey()))
+            ->exists();
+    }
+
+    /** True when "increase" posts a debit to this account. */
+    public function increasesOnDebit(): bool
+    {
+        return $this->type->increasesOnDebit($this->contra);
+    }
+
+    /** A debit-positive signed sum as this account's natural balance. */
+    public function natural(int $signedSum): int
+    {
+        return $this->increasesOnDebit() ? $signedSum : -$signedSum;
     }
 
     /** The parent is a group account of the same ledger and type, and not a descendant. */

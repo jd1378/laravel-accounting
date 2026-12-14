@@ -2,45 +2,45 @@
 
 namespace Jd1378\Accounting\Posting;
 
+use BackedEnum;
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
+use Jd1378\Accounting\Models\Account;
 
 /**
- * An entry before it is posted. Build it from the business event, then hand
- * it to Accounting::post(). Amounts are positive integers in minor units;
- * debit()/credit() give them their sign.
+ * An entry before it is posted: one business event, written as lines. Each
+ * line says an account's balance goes up (increase) or down (decrease); the
+ * ledger knows each account's type and turns that into debits and credits.
  *
  *   EntryDraft::for($invoice, 'issue', $invoice->issued_on, "Invoice {$invoice->number}")
- *       ->debit('1200', 11_000, party: $invoice->customer)
- *       ->credit('4000', 10_000)
- *       ->credit('2300', 1_000);
+ *       ->increase('1200', 11_000, party: $invoice->customer)   // receivable up
+ *       ->increase('4000', 10_000)                              // sales up
+ *       ->increase('2300', 1_000);                              // tax payable up
  *
- * Another currency: give the line's currency, its amount in that currency's
- * minor units, and what it is worth in the ledger's base currency. You
- * convert, with the rate source you trust; the ledger does no decimal math.
+ * Amounts are positive integers in minor units. A line in another currency
+ * gives the currency and what the amount is worth in the ledger's base
+ * currency; you convert, the ledger does no decimal math:
  *
- *   EntryDraft::forRef('swap', $id, 'convert', $date, 'Buy 100 USDT')
- *       ->debit('1150', 100_000000, currency: 'USDT', baseAmount: 60_000_000_0)
- *       ->credit('1100', 60_000_000_0);                    // IRR, the base currency
+ *   ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 60_000_000_0)
  *
- * An entry that exchanges currencies gets its trading lines added for you
- * (accounting.exchange.trading_account).
+ * An entry that exchanges currencies gets its exchange rows added for you.
  */
 final class EntryDraft
 {
     /** @var list<DraftLine> */
     private array $lines = [];
 
+    /** @var list<array{0: string, 1: int}> currency => signed base amount on the exchange account (debit > 0) */
+    private array $exchangeResults = [];
+
     private ?Model $actor = null;
 
     /** @var array<string, mixed>|null */
     private ?array $meta = null;
 
-    private ?string $reversesEntryId = null;
-
-    private bool $adjustment = false;
+    private bool $adjusting = false;
 
     private function __construct(
         public readonly string $sourceType,
@@ -55,48 +55,56 @@ final class EntryDraft
     }
 
     /**
-     * @param  Model  $source  the document that causes the entry (invoice, payment...)
-     * @param  string  $purpose  which posting of that document this is ('issue', 'payment', 'cogs'...);
-     *                           together with the source it is the idempotency key
+     * @param  Model  $source  the saved document that causes this entry (the Payment, not the Invoice it pays)
+     * @param  string|BackedEnum  $purpose  which posting of that document this is ('issue', 'payment',
+     *                                      'cogs'...); (ledger, source, purpose) is the idempotency key
      */
-    public static function for(Model $source, string $purpose, DateTimeInterface|string $date, string $description): self
+    public static function for(Model $source, string|BackedEnum $purpose, DateTimeInterface|string $date, string $description): self
     {
         if (! $source->exists) {
             throw new InvalidArgumentException('Post from a saved source document: its key is the idempotency key.');
         }
 
-        return new self($source->getMorphClass(), (string) $source->getKey(), $purpose, self::date($date), $description);
+        return new self($source->getMorphClass(), (string) $source->getKey(), self::purpose($purpose), self::date($date), $description);
     }
 
-    /** For sources that are not Eloquent models (an external event id, a batch run...). */
-    public static function forRef(string $sourceType, string $sourceId, string $purpose, DateTimeInterface|string $date, string $description): self
+    /** For sources that are not Eloquent models (a webhook event id, a chain tx hash, a batch run). */
+    public static function forRef(string $sourceType, string $sourceId, string|BackedEnum $purpose, DateTimeInterface|string $date, string $description): self
     {
-        return new self($sourceType, $sourceId, $purpose, self::date($date), $description);
+        return new self($sourceType, $sourceId, self::purpose($purpose), self::date($date), $description);
     }
 
     /**
-     * @param  int  $amount  positive, in minor units of $currency (default: the base currency)
-     * @param  int|null  $baseAmount  required for another currency: what $amount is worth
-     *                                in the base currency, positive, in minor units
+     * The account's balance goes up by $amount.
+     *
+     * @param  string|Account  $account  code or model
+     * @param  int  $amount  positive, minor units of $currency
+     * @param  Model|null  $party  the customer, user or supplier this line belongs to; required on
+     *                             accounts with parties "required", refused on "none"
+     * @param  string|null  $currency  null = the ledger's base currency
+     * @param  int|null  $baseAmount  required for another currency: what $amount is worth in the base
+     *                                currency, >= 0, minor units
+     * @param  string|null  $memo  per-line text (no personal data)
      */
-    public function debit(string $accountCode, int $amount, ?Model $party = null, ?string $memo = null, ?string $currency = null, ?int $baseAmount = null): self
+    public function increase(string|Account $account, int $amount, ?Model $party = null, ?string $currency = null, ?int $baseAmount = null, ?string $memo = null): self
     {
-        return $this->add($accountCode, $this->positive($amount), $party, $memo, $currency, $baseAmount === null ? null : $this->nonNegative($baseAmount));
+        return $this->add(true, $account, $amount, $party, $currency, $baseAmount, $memo);
     }
 
-    public function credit(string $accountCode, int $amount, ?Model $party = null, ?string $memo = null, ?string $currency = null, ?int $baseAmount = null): self
+    /** The account's balance goes down by $amount. Same parameters as increase(). */
+    public function decrease(string|Account $account, int $amount, ?Model $party = null, ?string $currency = null, ?int $baseAmount = null, ?string $memo = null): self
     {
-        return $this->add($accountCode, -$this->positive($amount), $party, $memo, $currency, $baseAmount === null ? null : -$this->nonNegative($baseAmount));
+        return $this->add(false, $account, $amount, $party, $currency, $baseAmount, $memo);
     }
 
     /**
-     * A realized exchange gain in $currency: a value-only line on the trading
-     * account. E.g. a USDT receivable booked at $100 and settled when the 100
-     * USDT were worth $110: ->exchangeGain('USDT', 1_000). Units do not move.
+     * A realized exchange gain in $currency: base amount only, nothing of
+     * $currency moves. E.g. a 100 USDT receivable booked at $100 and paid
+     * when worth $110: ->exchangeGain('USDT', 1_000).
      */
     public function exchangeGain(string $currency, int $baseAmount): self
     {
-        $this->lines[] = new DraftLine(self::TRADING, 0, null, null, 'Exchange gain', $currency, -$this->positive($baseAmount));
+        $this->exchangeResults[] = [$currency, -$this->positive($baseAmount, 'baseAmount')];
 
         return $this;
     }
@@ -104,36 +112,19 @@ final class EntryDraft
     /** A realized exchange loss in $currency (see exchangeGain()). */
     public function exchangeLoss(string $currency, int $baseAmount): self
     {
-        $this->lines[] = new DraftLine(self::TRADING, 0, null, null, 'Exchange loss', $currency, $this->positive($baseAmount));
+        $this->exchangeResults[] = [$currency, $this->positive($baseAmount, 'baseAmount')];
 
         return $this;
     }
 
-    /** Placeholder for the configured trading account. */
-    public const TRADING = '@trading';
-
     /**
-     * Mark as an adjusting entry: allowed into a soft-closed period
-     * (accruals, audit adjustments). This is a privilege, not a workaround
-     * for PeriodClosed: authorize who may do it in your application.
+     * An adjusting entry: allowed into a soft-closed period (accruals, audit
+     * adjustments). A privilege, not a workaround for PeriodClosed: authorize
+     * who may do it in your application.
      */
     public function asAdjustingEntry(): self
     {
-        $this->adjustment = true;
-
-        return $this;
-    }
-
-    public function isAdjustment(): bool
-    {
-        return $this->adjustment;
-    }
-
-
-    /** A line with a raw signed amount and party reference (used by reversal). */
-    public function signedLine(DraftLine $line): self
-    {
-        $this->lines[] = $line;
+        $this->adjusting = true;
 
         return $this;
     }
@@ -145,7 +136,7 @@ final class EntryDraft
         return $this;
     }
 
-    /** @param  array<string, mixed>  $meta */
+    /** @param  array<string, mixed>  $meta  not part of the fingerprint; no personal data */
     public function meta(array $meta): self
     {
         $this->meta = $meta;
@@ -153,18 +144,21 @@ final class EntryDraft
         return $this;
     }
 
-    /** @internal set by Poster::reverse() */
-    public function reversing(string $entryId): self
-    {
-        $this->reversesEntryId = $entryId;
-
-        return $this;
-    }
-
-    /** @return list<DraftLine> */
+    /** @return list<DraftLine> @internal */
     public function lines(): array
     {
         return $this->lines;
+    }
+
+    /** @return list<array{0: string, 1: int}> @internal */
+    public function exchangeResults(): array
+    {
+        return $this->exchangeResults;
+    }
+
+    public function isAdjustingEntry(): bool
+    {
+        return $this->adjusting;
     }
 
     public function actor(): ?Model
@@ -178,65 +172,65 @@ final class EntryDraft
         return $this->meta;
     }
 
-    public function reversesEntryId(): ?string
-    {
-        return $this->reversesEntryId;
-    }
-
     /**
-     * What makes two postings "the same": accounts, currencies, amounts,
-     * base amounts, parties and the reversal link, order-insensitive.
-     * Description, memo, meta and date are left out so a retry with
-     * reworded text or after midnight is still a retry.
+     * What makes two postings "the same": direction, account, currency,
+     * amount, base amount (foreign lines only), party, and the exchange
+     * results; order-insensitive. Date, description, memo and meta are left
+     * out, so a retry after midnight or with reworded text is still a retry.
+     *
+     * @internal
      */
     public function fingerprint(string $baseCurrency): string
     {
-        $parts = array_map(
-            fn (DraftLine $l) => implode("\x1f", [
-                $l->accountCode, $l->currency ?? $baseCurrency, (string) $l->amount,
-                // A base-currency line's base amount is its amount: omit it, so
-                // debit(x, 500) and debit(x, 500, currency: B, baseAmount: 500) match.
-                $l->baseAmount === null || ($l->currency ?? $baseCurrency) === $baseCurrency ? '' : (string) $l->baseAmount,
-                $l->partyType ?? '', $l->partyId ?? '',
-            ]),
-            $this->lines,
-        );
+        $parts = array_map(fn (DraftLine $l) => implode("\x1f", [
+            $l->increase ? '+' : '-', $l->accountCode, $l->currency ?? $baseCurrency, (string) $l->amount,
+            ($l->currency ?? $baseCurrency) === $baseCurrency ? '' : (string) $l->baseAmount,
+            $l->partyType ?? '', $l->partyId ?? '',
+        ]), $this->lines);
+        foreach ($this->exchangeResults as [$currency, $base]) {
+            $parts[] = "x\x1f{$currency}\x1f{$base}";
+        }
         sort($parts, SORT_STRING);
 
-        return hash('sha256', ($this->reversesEntryId ?? '')."\x1e".implode("\x1e", $parts));
+        return hash('sha256', 'v2'."\x1e".implode("\x1e", $parts));
     }
 
-    private function add(string $accountCode, int $amount, ?Model $party, ?string $memo, ?string $currency, ?int $baseAmount): self
+    private function add(bool $increase, string|Account $account, int $amount, ?Model $party, ?string $currency, ?int $baseAmount, ?string $memo): self
     {
+        $this->positive($amount, 'amount');
+        if ($baseAmount !== null && $baseAmount < 0) {
+            throw new InvalidArgumentException("baseAmount is given unsigned; increase()/decrease() give it its direction (got {$baseAmount}).");
+        }
+        if ($party !== null && ! $party->exists) {
+            throw new InvalidArgumentException('A party must be a saved model.');
+        }
+
         $this->lines[] = new DraftLine(
-            $accountCode,
+            $account instanceof Account ? $account->code : $account,
+            $increase,
             $amount,
             $party?->getMorphClass(),
             $party === null ? null : (string) $party->getKey(),
-            $memo,
             $currency,
             $baseAmount,
+            $memo,
         );
 
         return $this;
     }
 
-    private function positive(int $amount): int
+    private function positive(int $amount, string $name): int
     {
         if ($amount <= 0) {
-            throw new InvalidArgumentException("debit()/credit() take a positive amount in minor units (got {$amount}).");
+            throw new InvalidArgumentException("{$name} must be a positive integer in minor units (got {$amount}); increase() and decrease() set the direction.");
         }
 
         return $amount;
     }
 
-    private function nonNegative(int $amount): int
+    private static function purpose(string|BackedEnum $purpose): string
     {
-        if ($amount < 0) {
-            throw new InvalidArgumentException("A base amount is given unsigned; debit()/credit() set its sign (got {$amount}).");
-        }
-
-        return $amount;
+        return $purpose instanceof BackedEnum ? (string) $purpose->value : $purpose;
     }
 
     private static function date(DateTimeInterface|string $date): CarbonImmutable
@@ -244,10 +238,11 @@ final class EntryDraft
         // The accounting date is a calendar date, not an instant: keep the
         // Y-m-d as written and drop the time.
         $ymd = $date instanceof DateTimeInterface ? $date->format('Y-m-d') : $date;
-        if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd)) {
+        $parsed = preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) ? CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC') : false;
+        if ($parsed === false || $parsed->format('Y-m-d') !== $ymd) {
             throw new InvalidArgumentException("Entry date must be Y-m-d (got {$ymd}).");
         }
 
-        return CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC');
+        return $parsed;
     }
 }

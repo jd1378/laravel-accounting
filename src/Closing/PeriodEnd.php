@@ -6,14 +6,16 @@ use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Jd1378\Accounting\Enums\AccountType;
+use Jd1378\Accounting\Enums\PartyRule;
+use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Periods\PeriodCalendar;
-use Jd1378\Accounting\Posting\DraftLine;
-use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\Poster;
+use Jd1378\Accounting\Posting\ResolvedLine;
+use Jd1378\Accounting\Posting\SystemEntry;
 use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
@@ -61,19 +63,20 @@ final class PeriodEnd
             throw new InvalidEntry("A revaluation dated {$later} exists; revalue on or after it.");
         }
 
-        $rows = AccountingDb::connection()->table('accounting_lines as l')
-            ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
-            ->where('l.ledger_id', $ledger->getKey())
+        $exchange = $this->exchangeAccountCode();
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('s.ledger_id', $ledger->getKey())
             ->where('a.revaluable', true)
-            ->where('l.currency', '<>', $ledger->base_currency)
-            ->where('l.entry_date', '<=', $day)
-            ->groupBy('l.account_id', 'a.code', 'l.currency', 'l.party_type', 'l.party_id')
-            ->selectRaw('l.account_id, a.code, l.currency, l.party_type, l.party_id, sum(l.amount) as amount, sum(l.base_amount) as base_amount')
+            ->where('s.currency', '<>', $ledger->base_currency)
+            ->where('s.entry_date', '<=', $day)
+            ->groupBy('s.account_id', 'a.code', 's.currency', 's.party_type', 's.party_id')
+            ->selectRaw('s.account_id as account_id, a.code as code, s.currency as currency, s.party_type as party_type, s.party_id as party_id, sum(s.amount) as amount, sum(s.base_amount) as base_amount')
             ->get();
 
         $accounts = Account::query()->whereKey($rows->pluck('account_id')->unique()->all())->get()->keyBy('id');
-        $trading = EntryDraft::TRADING;
         $lines = [];
+        $toExchange = [];
         foreach ($rows as $r) {
             $target = $toBaseAmount($accounts[$r->account_id], (string) $r->currency, Ints::fromDb($r->amount));
             if (! is_int($target)) {
@@ -84,8 +87,14 @@ final class PeriodEnd
                 throw new InvalidEntry('Revaluation difference overflows a 64-bit integer.');
             }
             if ($diff !== 0) {
-                $lines[] = new DraftLine($r->code, 0, $r->party_type, $r->party_id, 'Revaluation', $r->currency, $diff);
-                $lines[] = new DraftLine($trading, 0, null, null, 'Revaluation', $r->currency, -$diff);
+                $lines[] = new ResolvedLine($r->code, (string) $r->currency, 0, $diff, $r->party_type, $r->party_id, 'Revaluation', TransferKind::Revaluation);
+                $toExchange[$r->currency] = ($toExchange[$r->currency] ?? 0) - $diff;
+            }
+        }
+        // One exchange line per currency: the account never meets itself.
+        foreach ($toExchange as $currency => $base) {
+            if ($base !== 0) {
+                $lines[] = new ResolvedLine($exchange, (string) $currency, 0, $base, null, null, 'Revaluation', TransferKind::Revaluation);
             }
         }
 
@@ -108,18 +117,18 @@ final class PeriodEnd
     private function closeYearLocked(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor): ?Entry
     {
         $retained = $ledger->account($retainedEarningsCode);
-        if ($retained->type !== AccountType::Equity || $retained->fixed_currency !== null || $retained->requires_party) {
+        if ($retained->type !== AccountType::Equity || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required) {
             throw new InvalidEntry('Retained earnings must be an equity account open to every currency, without parties.');
         }
 
         [$start, $end] = $this->calendar->fiscalYearBounds($fiscalYear);
         $endDay = $end->toDateString();
 
-        $earlier = AccountingDb::connection()->table('accounting_lines as l')
-            ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
-            ->where('l.ledger_id', $ledger->getKey())
+        $earlier = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('s.ledger_id', $ledger->getKey())
             ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-            ->where('l.entry_date', '<', $start->toDateString())
+            ->where('s.entry_date', '<', $start->toDateString())
             ->exists();
         $previous = (string) ((int) $fiscalYear - 1);
         if ($earlier && ! Entry::query()->where('ledger_id', $ledger->getKey())
@@ -129,13 +138,13 @@ final class PeriodEnd
         }
         $lastDay = $end->subDay()->toDateString();
 
-        $rows = AccountingDb::connection()->table('accounting_lines as l')
-            ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
-            ->where('l.ledger_id', $ledger->getKey())
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('s.ledger_id', $ledger->getKey())
             ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-            ->where('l.entry_date', '<', $endDay)
-            ->groupBy('a.code', 'l.currency', 'l.party_type', 'l.party_id')
-            ->selectRaw('a.code, l.currency, l.party_type, l.party_id, sum(l.base_amount) as base_amount')
+            ->where('s.entry_date', '<', $endDay)
+            ->groupBy('a.code', 's.currency', 's.party_type', 's.party_id')
+            ->selectRaw('a.code as code, s.currency as currency, s.party_type as party_type, s.party_id as party_id, sum(s.base_amount) as base_amount')
             ->get();
 
         $lines = [];
@@ -178,19 +187,27 @@ final class PeriodEnd
         });
     }
 
-    /** A line that moves only base amount (amounts in other currencies stay where they are). */
-    private function valueLine(Ledger $ledger, string $code, string $currency, int $value, ?string $partyType, ?string $partyId): DraftLine
+    /**
+     * A closing line: moves base amount only; amounts in other currencies
+     * stay where they are (a base-currency line moves both, as they are equal).
+     */
+    private function valueLine(Ledger $ledger, string $code, string $currency, int $value, ?string $partyType, ?string $partyId): ResolvedLine
     {
-        return $currency === $ledger->base_currency
-            ? new DraftLine($code, $value, $partyType, $partyId, null, $currency, $value)
-            : new DraftLine($code, 0, $partyType, $partyId, null, $currency, $value);
+        return new ResolvedLine($code, $currency, $currency === $ledger->base_currency ? $value : 0, $value,
+            $partyType, $partyId, null, TransferKind::Closing);
+    }
+
+    private function exchangeAccountCode(): string
+    {
+        return (string) (config('accounting.exchange.account')
+            ?: throw new InvalidEntry('Revaluation needs accounting.exchange.account configured.'));
     }
 
     /**
      * First run: purpose "$purpose". Later runs, when something is left:
      * "$purpose:2", "$purpose:3"... An unchanged re-run (or a retry) posts nothing.
      *
-     * @param  list<DraftLine>  $lines
+     * @param  list<ResolvedLine>  $lines
      */
     private function post(Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $day, string $description, array $lines, ?Model $actor): ?Entry
     {
@@ -206,14 +223,17 @@ final class PeriodEnd
         }
 
         $n = $previous->count();
-        $draft = EntryDraft::forRef($sourceType, $sourceId, $n === 0 ? $purpose : "{$purpose}:".($n + 1), $day, $description)
-            ->asAdjustingEntry()
-            ->by($actor);
-        foreach ($lines as $line) {
-            $draft->signedLine($line);
-        }
 
-        return $this->poster->post($ledger, $draft);
+        return $this->poster->postSystem($ledger, new SystemEntry(
+            $sourceType,
+            $sourceId,
+            $n === 0 ? $purpose : "{$purpose}:".($n + 1),
+            CarbonImmutable::createFromFormat('!Y-m-d', $day, 'UTC'),
+            $description,
+            lines: $lines,
+            adjusting: true,
+            actor: $actor,
+        ));
     }
 
     private static function day(DateTimeInterface|string $d): string

@@ -24,7 +24,8 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string $source_id
  * @property string $purpose with the source, the idempotency key ('issue', 'payment'...)
  * @property string $fingerprint
- * @property int $line_count
+ * @property int $transfer_count
+ * @property bool $is_reversal
  * @property string|null $reverses_entry_id
  */
 class Entry extends Model
@@ -43,7 +44,9 @@ class Entry extends Model
     {
         return [
             'entry_date' => 'immutable_date',
-            'line_count' => 'integer',
+            'transfer_count' => 'integer',
+            'is_reversal' => 'boolean',
+            'reversed_is_reversal' => 'boolean',
             'is_adjustment' => 'boolean',
             'meta' => 'array',
         ];
@@ -59,9 +62,9 @@ class Entry extends Model
         return $this->belongsTo(Period::class);
     }
 
-    public function lines(): HasMany
+    public function transfers(): HasMany
     {
-        return $this->hasMany(Line::class)->orderBy('line_no');
+        return $this->hasMany(Transfer::class)->orderBy('seq');
     }
 
     /** The entry this one reverses (null for an original). */

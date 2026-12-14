@@ -13,6 +13,7 @@ final class TrialBalanceRow
         public readonly AccountType $type,
         /** Signed base-currency sum, debit positive. */
         public readonly int $net,
+        public readonly bool $contra = false,
     ) {
     }
 
@@ -29,6 +30,6 @@ final class TrialBalanceRow
     /** Positive when the account holds what its type normally holds. */
     public function balance(): int
     {
-        return $this->type->naturalBalance($this->net);
+        return $this->type->increasesOnDebit($this->contra) ? $this->net : -$this->net;
     }
 }

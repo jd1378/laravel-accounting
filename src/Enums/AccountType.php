@@ -35,6 +35,16 @@ enum AccountType: string
     }
 
     /**
+     * Whether "increase" posts to the debit side for this type, taking a
+     * contra flag into account (a contra account increases on the opposite
+     * side of its type).
+     */
+    public function increasesOnDebit(bool $contra = false): bool
+    {
+        return $this->isDebitNormal() !== $contra;
+    }
+
+    /**
      * A signed ledger sum (debit positive) as the balance a reader expects:
      * positive when the account holds what its type normally holds.
      */

@@ -8,24 +8,29 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Str;
 use Jd1378\Accounting\Currencies\CurrencyBook;
+use Jd1378\Accounting\Enums\PartyRule;
+use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
+use Jd1378\Accounting\Exceptions\InsufficientBalance;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Periods\PeriodManager;
+use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * The single writer of the journal. Every rule is checked here for a clear
- * error, and again by the database (pgsql) for writers that bypass this class.
+ * The single writer of the journal. Lines are checked here for a clear error
+ * (and by the database for writers that bypass this class), then paired into
+ * balanced transfers and stored.
  */
 final class Poster
 {
-    /** pgsql smallint (line_no, line_count). */
-    private const MAX_LINES = 32767;
+    /** A sanity cap on transfers per entry. */
+    public const MAX_TRANSFERS = 1_000_000;
 
     /** Source type of a reversal: a fixed string, so apps that enforce a morph map need no entry for Entry. */
     public const REVERSAL_SOURCE = 'accounting_entry';
@@ -38,13 +43,14 @@ final class Poster
         private readonly PeriodManager $periods,
         private readonly SequenceAllocator $sequences,
         private readonly CurrencyBook $currencies,
+        private readonly Balances $balances,
     ) {
     }
 
     /**
      * Post a draft. Idempotent on (ledger, source, purpose): posting the same
-     * draft again returns the entry already written; posting different lines
-     * under the same key throws IdempotencyConflict.
+     * lines again returns the entry already written ($entry->wasRecentlyCreated
+     * is false); different lines under the same key throw IdempotencyConflict.
      *
      * Call it inside the transaction that saves the source document, so the
      * document and its entry commit or roll back together.
@@ -52,24 +58,126 @@ final class Poster
     public function post(Ledger $ledger, EntryDraft $draft): Entry
     {
         $this->validate($ledger, $draft);
-        $fingerprint = $draft->fingerprint($ledger->base_currency);
 
-        if ($existing = $this->find($ledger, $draft)) {
+        return $this->idempotently(
+            $ledger,
+            $draft->sourceType, $draft->sourceId, $draft->purpose,
+            $draft->fingerprint($ledger->base_currency),
+            null,
+            fn (Ledger $locked) => [Pairer::pair($this->resolve($locked, $draft)), true],
+            $draft->date, $draft->description, $draft->isAdjustingEntry(), $draft->actor(), $draft->metaData(),
+        );
+    }
+
+    /** What post() would store, without writing. */
+    public function preview(Ledger $ledger, EntryDraft $draft): EntryPreview
+    {
+        $this->validate($ledger, $draft);
+        $lines = $this->resolve($ledger, $draft);
+
+        return new EntryPreview($lines, Pairer::pair($lines));
+    }
+
+    /** @internal for reversal, revaluation and the year-end close */
+    public function postSystem(Ledger $ledger, SystemEntry $entry): Entry
+    {
+        return $this->idempotently(
+            $ledger,
+            $entry->sourceType, $entry->sourceId, $entry->purpose,
+            $entry->fingerprint(),
+            $entry->reversesEntryId,
+            function (Ledger $locked) use ($entry) {
+                if ($entry->transfers !== null) {
+                    return [$entry->transfers, false];
+                }
+                $this->assertBalanced($entry->lines);
+
+                return [Pairer::pair($entry->lines), false];
+            },
+            $entry->date, $entry->description, $entry->adjusting, $entry->actor, null,
+        );
+    }
+
+    /**
+     * Correct an entry by posting its exact mirror: every transfer with its
+     * sides swapped. Dated on the original's date while that period is open,
+     * else today in the ledger's timezone; an explicit $date overrides.
+     * Idempotent: reversing twice returns the same reversal. A reversal may
+     * take a never_negative balance below zero: the books must be able to
+     * say what really happened, and the invariant check reports it.
+     */
+    public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
+    {
+        if ($original->is_reversal) {
+            throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
+        }
+        if ($original->source_type === self::FISCAL_YEAR_SOURCE) {
+            throw new CannotReverse('A year-end close is not reversed: post the adjustment and run postYearEndClose() again.');
+        }
+        if (trim($reason) === '') {
+            throw new CannotReverse('A reversal needs a reason.');
+        }
+
+        $original->loadMissing(['ledger', 'transfers']);
+        $ledger = $original->ledger;
+        $label = $original->number ?? $original->getKey();
+
+        if ($date === null) {
+            $originalDay = $original->entry_date->toDateString();
+            $date = $this->periods->isOpenOn($ledger, $originalDay) ? $originalDay : $ledger->today();
+        }
+        $day = $date instanceof DateTimeInterface ? $date->format('Y-m-d') : $date;
+
+        $codes = Account::query()->whereKey(
+            $original->transfers->flatMap(fn ($t) => [$t->debit_account_id, $t->credit_account_id])->unique()->all()
+        )->pluck('code', 'id');
+
+        $mirror = [];
+        foreach ($original->transfers as $t) {
+            $kind = $t->kind;
+            $debit = new ResolvedLine($codes[$t->credit_account_id], $t->currency, $t->amount, $t->base_amount, $t->credit_party_type, $t->credit_party_id, $t->credit_memo, $kind);
+            $credit = new ResolvedLine($codes[$t->debit_account_id], $t->currency, -$t->amount, -$t->base_amount, $t->debit_party_type, $t->debit_party_id, $t->debit_memo, $kind);
+            $mirror[] = new PairedTransfer($debit, $credit, $t->currency, $t->amount, $t->base_amount, $kind);
+        }
+
+        return $this->postSystem($ledger, new SystemEntry(
+            self::REVERSAL_SOURCE,
+            (string) $original->getKey(),
+            'reversal',
+            CarbonImmutable::createFromFormat('!Y-m-d', $day, 'UTC'),
+            "Reversal of {$label}: ".trim($reason),
+            transfers: $mirror,
+            adjusting: $original->is_adjustment,
+            actor: $actor,
+            reversesEntryId: (string) $original->getKey(),
+        ));
+    }
+
+    /**
+     * @param  callable(Ledger): array{0: list<PairedTransfer>, 1: bool}  $build  transfers, and whether never_negative applies
+     * @param  array<string, mixed>|null  $meta
+     */
+    private function idempotently(
+        Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $fingerprint, ?string $reverses,
+        callable $build, CarbonImmutable $date, string $description, bool $adjusting, ?Model $actor, ?array $meta,
+    ): Entry {
+        if ($existing = $this->find($ledger, $sourceType, $sourceId, $purpose)) {
             return $this->replay($existing, $fingerprint);
         }
 
         try {
-            return AccountingDb::connection()->transaction(
-                fn () => $this->write($ledger, $draft, $fingerprint),
-            );
+            return AccountingDb::connection()->transaction(fn () => $this->write(
+                $ledger, $sourceType, $sourceId, $purpose, $fingerprint, $reverses, $build,
+                $date, $description, $adjusting, $actor, $meta,
+            ));
         } catch (UniqueConstraintViolationException $e) {
             // A concurrent post of the same key won the race. Its savepoint
             // (or transaction) is rolled back; answer with the winner.
-            $existing = $this->find($ledger, $draft);
-            if ($existing === null && $draft->reversesEntryId() !== null) {
-                $by = Entry::query()->where('reverses_entry_id', $draft->reversesEntryId())->value('id');
+            $existing = $this->find($ledger, $sourceType, $sourceId, $purpose);
+            if ($existing === null && $reverses !== null) {
+                $by = Entry::query()->where('reverses_entry_id', $reverses)->value('id');
                 if ($by !== null) {
-                    throw new CannotReverse("Entry {$draft->reversesEntryId()} was already reversed by {$by}.", 0, $e);
+                    throw new CannotReverse("Entry {$reverses} was already reversed by {$by}.", 0, $e);
                 }
             }
             if ($existing === null) {
@@ -82,198 +190,367 @@ final class Poster
         }
     }
 
-    /**
-     * Correct an entry by posting its mirror image. Dated on the original's
-     * date while that period is open (the period then shows the truth), else
-     * today in the ledger's timezone; an explicit $date overrides. Idempotent:
-     * reversing twice returns the same reversal.
-     */
-    public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
-    {
-        if ($original->isReversal()) {
-            throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
-        }
-        if ($original->source_type === self::FISCAL_YEAR_SOURCE) {
-            throw new CannotReverse('A year-end close is not reversed: post the adjustment and run postYearEndClose() again.');
-        }
-        if (trim($reason) === '') {
-            throw new CannotReverse('A reversal needs a reason.');
-        }
-
-        $original->loadMissing(['ledger', 'lines.account']);
-        $ledger = $original->ledger;
-        $label = $original->number ?? $original->getKey();
-
-        if ($date === null) {
-            $originalDay = $original->entry_date->toDateString();
-            $date = $this->periods->isOpenOn($ledger, $originalDay) ? $originalDay : $ledger->today();
-        }
-
-        $draft = EntryDraft::forRef(
-            self::REVERSAL_SOURCE,
-            (string) $original->getKey(),
-            'reversal',
-            $date,
-            "Reversal of {$label}: ".trim($reason),
-        )->reversing((string) $original->getKey())->by($actor);
-        if ($original->is_adjustment) {
-            // An adjustment in a soft-closed period is undone the same way.
-            $draft->asAdjustingEntry();
-        }
-
-        foreach (self::mirror($original) as $line) {
-            $draft->signedLine($line);
-        }
-
-        return $this->post($ledger, $draft);
-    }
-
-    /** @return list<DraftLine> */
-    private static function mirror(Entry $original): array
-    {
-        $original->loadMissing('lines.account');
-
-        // Both amounts are fixed, so a mirror never depends on today's rate.
-        return $original->lines->map(fn ($line) => new DraftLine(
-            $line->account->code,
-            -$line->amount,
-            $line->party_type,
-            $line->party_id,
-            $line->memo,
-            $line->currency,
-            -$line->base_amount,
-        ))->all();
-    }
-
-    /**
-     * Any draft that claims to reverse an entry must be its exact mirror, in
-     * the same ledger, and the target must not itself be a reversal. Checked
-     * here, not only in reverse(), because EntryDraft::reversing() is public.
-     */
-    private function assertTrueReversal(Ledger $ledger, EntryDraft $draft): void
-    {
-        $target = Entry::query()->whereKey($draft->reversesEntryId())->first();
-        if ($target === null || $target->ledger_id !== $ledger->getKey()) {
-            throw new CannotReverse('The entry to reverse does not exist in this ledger.');
-        }
-        if ($target->isReversal()) {
-            throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
-        }
-
-        $expected = EntryDraft::forRef('x', 'x', 'x', '2000-01-01', 'x')->reversing((string) $target->getKey());
-        foreach (self::mirror($target) as $line) {
-            $expected->signedLine($line);
-        }
-        if (! hash_equals($expected->fingerprint($ledger->base_currency), $draft->fingerprint($ledger->base_currency))) {
-            throw new CannotReverse('A reversal must mirror every line of the entry it reverses.');
-        }
-    }
-
-    private function write(Ledger $ledger, EntryDraft $draft, string $fingerprint): Entry
-    {
-        // Lock order: ledger (shared), then the number counter, then the period.
+    /** @param  array<string, mixed>|null  $meta */
+    private function write(
+        Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $fingerprint, ?string $reverses,
+        callable $build, CarbonImmutable $date, string $description, bool $adjusting, ?Model $actor, ?array $meta,
+    ): Entry {
+        // Lock order: ledger (shared), then the number counter, then the
+        // period, then balance locks.
         $ledger = $this->periods->lockForPosting($ledger);
-        if ($draft->reversesEntryId() !== null) {
-            $this->assertTrueReversal($ledger, $draft);
+        [$transfers, $guardBalances] = $build($ledger);
+        if ($transfers === []) {
+            throw new InvalidEntry('An entry needs at least one transfer.');
         }
-        $lines = $this->resolve($ledger, $draft);
-        $accounts = $this->accounts($ledger, $draft, $lines);
+        if (count($transfers) > self::MAX_TRANSFERS) {
+            throw new InvalidEntry('An entry has at most '.self::MAX_TRANSFERS.' transfers; split it.');
+        }
+        $max = config('accounting.posting.max_line_amount');
+        foreach ($transfers as $t) {
+            if ($max !== null && $t->baseAmount > (int) $max) {
+                throw new InvalidEntry("Base amount {$t->baseAmount} exceeds the configured maximum ({$max}).");
+            }
+        }
+
+        $codes = [];
+        foreach ($transfers as $t) {
+            $codes[$t->debit->accountCode] = true;
+            $codes[$t->credit->accountCode] = true;
+        }
+        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', array_keys($codes))->get()->keyBy('code');
+
+        $reversed = null;
+        if ($reverses !== null) {
+            $reversed = Entry::query()->whereKey($reverses)->first();
+            if ($reversed === null || $reversed->ledger_id !== $ledger->getKey()) {
+                throw new CannotReverse('The entry to reverse does not exist in this ledger.');
+            }
+        }
 
         $number = null;
         if (config('accounting.numbering.enabled', true)) {
             $calendar = $this->periods->calendar();
-            $fiscalYear = $calendar->fiscalYear($calendar->key($draft->date));
+            $fiscalYear = $calendar->fiscalYear($calendar->key($date));
             $series = (string) config('accounting.numbering.series', 'JE');
             $number = SequenceAllocator::format($series, $fiscalYear, $this->sequences->next($ledger, $series, $fiscalYear));
         }
 
-        $period = $this->periods->periodForPosting($ledger, $draft->date, $draft->isAdjustment());
+        $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
-        // Written through the query builder so entry_date is stored exactly as
-        // Y-m-d: Eloquent's date cast would store "Y-m-d 00:00:00", which a
-        // text- or datetime-typed column then compares unequal to its lines.
-        $actor = $draft->actor();
-        $entryId = (string) Str::ulid();
+        $guarded = $guardBalances ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
+
         $db = AccountingDb::connection();
+        $entryId = (string) Str::ulid();
+        // Written through the query builder so entry_date is stored exactly as
+        // Y-m-d (Eloquent's date cast would add a time).
         $db->table('accounting_entries')->insert([
             'id' => $entryId,
             'ledger_id' => $ledger->getKey(),
             'period_id' => $period->getKey(),
             'number' => $number,
-            'entry_date' => $draft->date->toDateString(),
-            'description' => trim($draft->description),
-            'source_type' => $draft->sourceType,
-            'source_id' => $draft->sourceId,
-            'purpose' => $draft->purpose,
+            'entry_date' => $date->toDateString(),
+            'description' => trim($description),
+            'source_type' => $sourceType,
+            'source_id' => $sourceId,
+            'purpose' => $purpose,
             'fingerprint' => $fingerprint,
-            'line_count' => count($lines),
-            'is_adjustment' => $draft->isAdjustment(),
-            'reverses_entry_id' => $draft->reversesEntryId(),
+            'transfer_count' => count($transfers),
+            'is_adjustment' => $adjusting,
+            'reverses_entry_id' => $reverses,
+            'is_reversal' => $reverses !== null,
+            'reversed_is_reversal' => $reverses === null ? null : false,
             'actor_type' => $actor?->getMorphClass(),
             'actor_id' => $actor === null ? null : (string) $actor->getKey(),
-            'meta' => $draft->metaData() === null ? null : json_encode($draft->metaData(), JSON_THROW_ON_ERROR),
+            'meta' => $meta === null ? null : json_encode($meta, JSON_THROW_ON_ERROR),
             'created_at' => CarbonImmutable::now(),
         ]);
 
         $rows = [];
-        foreach ($lines as $i => $line) {
+        foreach ($transfers as $i => $t) {
+            $debit = $accounts[$t->debit->accountCode] ?? throw new InvalidEntry("Unknown account {$t->debit->accountCode}.");
+            $credit = $accounts[$t->credit->accountCode] ?? throw new InvalidEntry("Unknown account {$t->credit->accountCode}.");
             $rows[] = [
                 'entry_id' => $entryId,
                 'ledger_id' => $ledger->getKey(),
-                'entry_date' => $draft->date->toDateString(),
-                'line_no' => $i + 1,
-                'account_id' => $accounts[$line['code']]->getKey(),
-                'currency' => $line['currency'],
-                'amount' => $line['amount'],
-                'base_amount' => $line['base'],
-                'party_type' => $line['partyType'],
-                'party_id' => $line['partyId'],
-                'memo' => $line['memo'],
+                'entry_date' => $date->toDateString(),
+                'seq' => $i + 1,
+                'debit_account_id' => $debit->getKey(),
+                'debit_party_type' => $t->debit->partyType,
+                'debit_party_id' => $t->debit->partyId,
+                'credit_account_id' => $credit->getKey(),
+                'credit_party_type' => $t->credit->partyType,
+                'credit_party_id' => $t->credit->partyId,
+                'currency' => $t->currency,
+                'base_currency' => $ledger->base_currency,
+                'amount' => $t->amount,
+                'base_amount' => $t->baseAmount,
+                'kind' => $t->kind->value,
+                'debit_memo' => $t->debit->memo,
+                'credit_memo' => $t->credit->memo,
             ];
         }
         foreach (array_chunk($rows, 500) as $chunk) {
-            $db->table('accounting_lines')->insert($chunk);
+            $db->table('accounting_transfers')->insert($chunk);
+        }
+
+        // Checked after writing, under the balance locks taken above: the
+        // derived balance now includes this entry and every committed one.
+        foreach ($guarded as [$account, $currency, $partyType, $partyId]) {
+            $balance = $this->balances->units($account, $currency, $partyType, $partyId);
+            if ($balance < 0) {
+                $who = $partyId === null ? '' : " for {$partyType}:{$partyId}";
+                throw new InsufficientBalance("Account {$account->code}{$who} would go to {$balance} {$currency}; it may not go below zero.");
+            }
         }
 
         return Entry::query()->findOrFail($entryId);
     }
 
     /**
-     * @param  list<array<string, mixed>>  $lines  resolved lines
-     * @return array<string, Account>
+     * Lock the (account, currency, party) of every never_negative balance
+     * this entry decreases, in a fixed order (no deadlock between two posts).
+     *
+     * @param  array<string, Account>  $accounts
+     * @param  list<PairedTransfer>  $transfers
+     * @return list<array{0: Account, 1: string, 2: ?string, 3: ?string}>
      */
-    private function accounts(Ledger $ledger, EntryDraft $draft, array $lines): array
+    private function lockNeverNegative(array $accounts, array $transfers): array
     {
-        $codes = array_values(array_unique(array_map(fn (array $l) => $l['code'], $lines)));
-        $accounts = Account::query()
-            ->where('ledger_id', $ledger->getKey())
-            ->whereIn('code', $codes)
-            ->get()
-            ->keyBy('code')
-            ->all();
-
-        foreach ($lines as $line) {
-            $account = $accounts[$line['code']] ?? null;
-            if ($account === null) {
-                throw new InvalidEntry("Unknown account {$line['code']}.");
+        $keys = [];
+        foreach ($transfers as $t) {
+            if ($t->amount === 0) {
+                continue;
             }
-            if ($account->fixed_currency !== null && $account->fixed_currency !== $line['currency']) {
-                throw new InvalidEntry("Account {$account->code} only takes {$account->fixed_currency} lines (got {$line['currency']}).");
-            }
-            if (! $account->is_postable) {
-                throw new InvalidEntry("Account {$account->code} is a group account; post to one of its children.");
-            }
-            // A reversal must be able to undo whatever was posted, even to an
-            // account archived since.
-            if ($account->isArchived() && $draft->reversesEntryId() === null) {
-                throw new InvalidEntry("Account {$account->code} is archived.");
-            }
-            if ($account->requires_party && ($line['partyId'] === null || $line['partyType'] === null)) {
-                throw new InvalidEntry("Account {$account->code} is a control account; the line needs a party.");
+            foreach ([[$t->debit, true], [$t->credit, false]] as [$line, $isDebit]) {
+                $account = $accounts[$line->accountCode] ?? null;
+                if ($account === null || ! $account->never_negative || $account->increasesOnDebit() === $isDebit) {
+                    continue; // not guarded, or this side increases it
+                }
+                $keys[$account->getKey()."\x1f{$t->currency}\x1f".$line->partyKey()] = [$account, $t->currency, $line->partyType, $line->partyId];
             }
         }
+        ksort($keys, SORT_STRING);
 
-        return $accounts;
+        $db = AccountingDb::connection();
+        foreach ($keys as [$account, $currency, $partyType, $partyId]) {
+            $key = ['account_id' => $account->getKey(), 'currency' => $currency, 'party_key' => $partyId === null ? '' : "{$partyType}:{$partyId}"];
+            $db->table('accounting_balance_locks')->insertOrIgnore($key);
+            $db->table('accounting_balance_locks')->where($key)->lockForUpdate()->first();
+        }
+
+        return array_values($keys);
+    }
+
+    /**
+     * Decide each line's side, check the caller's lines, and add the
+     * exchange-account lines. Rules, in order:
+     *   1. A base-currency line's base amount is its amount; a line in
+     *      another currency must carry its base amount.
+     *   2. Units unbalanced in exactly one currency are an error, not an
+     *      exchange.
+     *   3. The caller's lines balance in base amounts within 1 per foreign
+     *      line (conversion rounding); a mistyped base amount is refused, it
+     *      never becomes an exchange result.
+     *   4. Where a currency's units net to zero, its base amounts may differ
+     *      by at most 1 per line.
+     *   5. Whatever each currency still nets to goes on the exchange account
+     *      (an exchange, or rounding), so every currency balances in both.
+     *
+     * @return list<ResolvedLine>
+     */
+    private function resolve(Ledger $ledger, EntryDraft $draft): array
+    {
+        $baseCurrency = $ledger->base_currency;
+        $exchangeCode = config('accounting.exchange.account');
+        $codes = array_unique(array_map(fn (DraftLine $l) => $l->accountCode, $draft->lines()));
+        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', $codes)->get()->keyBy('code');
+
+        $lines = [];
+        $seen = [];
+        foreach ($draft->lines() as $l) {
+            $account = $accounts[$l->accountCode] ?? throw new InvalidEntry("Unknown account {$l->accountCode}.");
+            if ($exchangeCode !== null && $l->accountCode === (string) $exchangeCode) {
+                throw new InvalidEntry("Account {$l->accountCode} is the exchange account: use exchangeGain() / exchangeLoss(); its other rows are generated.");
+            }
+            $currency = $l->currency ?? $baseCurrency;
+            if ($currency === $baseCurrency) {
+                if ($l->baseAmount !== null && $l->baseAmount !== $l->amount) {
+                    throw new InvalidEntry("A {$baseCurrency} line on {$l->accountCode} cannot carry a different base amount.");
+                }
+                $base = $l->amount;
+            } else {
+                $this->currencies->decimals($currency); // must be defined
+                $base = $l->baseAmount
+                    ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its base amount (baseAmount: ...).");
+            }
+            $this->assertUsable($account, $currency, $l->partyId !== null);
+
+            $debit = $l->increase === $account->increasesOnDebit();
+            $sign = $debit ? 1 : -1;
+            $line = new ResolvedLine($l->accountCode, $currency, $sign * $l->amount, $sign * $base, $l->partyType, $l->partyId, $l->memo);
+
+            $key = "{$l->accountCode}\x1f{$currency}\x1f".$line->partyKey();
+            if (isset($seen[$key]) && $seen[$key] !== $debit) {
+                throw new InvalidEntry("Account {$l->accountCode} goes both up and down in one entry ({$currency}); net it into one line.");
+            }
+            $seen[$key] = $debit;
+            $lines[] = $line;
+        }
+
+        foreach ($draft->exchangeResults() as [$currency, $signedBase]) {
+            if ($currency === $baseCurrency) {
+                throw new InvalidEntry("An exchange gain or loss is in a currency other than the base currency ({$baseCurrency}).");
+            }
+            $this->currencies->decimals($currency);
+            $lines[] = new ResolvedLine($this->exchangeAccount($ledger)->code, $currency, 0, $signedBase, null, null,
+                $signedBase < 0 ? 'Exchange gain' : 'Exchange loss', TransferKind::ExchangeResult);
+        }
+
+        if (count($lines) < 2) {
+            throw new InvalidEntry('An entry needs at least two lines.');
+        }
+
+        $groups = [];
+        $baseTotal = 0;
+        $foreignLines = 0;
+        foreach ($lines as $line) {
+            $g = &$groups[$line->currency];
+            $g['amount'] = self::add($g['amount'] ?? 0, $line->amount);
+            $g['base'] = self::add($g['base'] ?? 0, $line->baseAmount);
+            $g['lines'] = ($g['lines'] ?? 0) + 1;
+            unset($g);
+            $baseTotal = self::add($baseTotal, $line->baseAmount);
+            $foreignLines += $line->currency === $baseCurrency ? 0 : 1;
+        }
+
+        $unbalanced = array_keys(array_filter($groups, fn ($g) => $g['amount'] !== 0));
+        if (count($unbalanced) === 1) {
+            $c = $unbalanced[0];
+            throw new InvalidEntry("Increases and decreases in {$c} differ by {$groups[$c]['amount']}; an entry must balance."
+                .' Check which accounts go up and which go down: '.implode('; ', (new EntryPreview($lines, []))->journal()));
+        }
+        if (abs($baseTotal) > $foreignLines) {
+            throw new InvalidEntry("Base amounts differ by {$baseTotal}; an entry must balance in the base currency "
+                .'(a realized exchange difference goes on ->exchangeGain() / ->exchangeLoss()). '
+                .implode('; ', (new EntryPreview($lines, []))->journal()));
+        }
+
+        foreach ($groups as $currency => $g) {
+            if ($g['amount'] === 0 && $g['base'] === 0) {
+                continue;
+            }
+            if ($g['amount'] === 0 && abs($g['base']) > $g['lines']) {
+                throw new InvalidEntry(
+                    "The {$currency} lines net to zero but their base amounts differ by {$g['base']}; "
+                    .'allocate the conversion so base amounts balance (rounding of 1 per line is absorbed), '
+                    .'or record a realized difference with ->exchangeGain() / ->exchangeLoss().',
+                );
+            }
+            $lines[] = new ResolvedLine($this->exchangeAccount($ledger)->code, (string) $currency, -$g['amount'], -$g['base'], null, null,
+                $g['amount'] === 0 ? 'Currency rounding' : 'Currency exchange',
+                $g['amount'] === 0 ? TransferKind::Rounding : TransferKind::Exchange);
+        }
+
+        return self::mergeExchangeLines($lines, $exchangeCode === null ? null : (string) $exchangeCode);
+    }
+
+    /**
+     * One exchange-account line per currency, so the account never meets
+     * itself in a transfer.
+     *
+     * @param  list<ResolvedLine>  $lines
+     * @return list<ResolvedLine>
+     */
+    private static function mergeExchangeLines(array $lines, ?string $exchangeCode): array
+    {
+        if ($exchangeCode === null) {
+            return $lines;
+        }
+        $out = [];
+        $merged = [];
+        foreach ($lines as $l) {
+            if ($l->accountCode !== $exchangeCode) {
+                $out[] = $l;
+                continue;
+            }
+            $m = $merged[$l->currency] ?? ['amount' => 0, 'base' => 0, 'result' => false];
+            $merged[$l->currency] = [
+                'amount' => $m['amount'] + $l->amount,
+                'base' => $m['base'] + $l->baseAmount,
+                'result' => $m['result'] || $l->kind === TransferKind::ExchangeResult,
+            ];
+        }
+        foreach ($merged as $currency => $m) {
+            if ($m['amount'] === 0 && $m['base'] === 0) {
+                continue;
+            }
+            [$kind, $memo] = match (true) {
+                $m['amount'] !== 0 => [TransferKind::Exchange, 'Currency exchange'],
+                $m['result'] => [TransferKind::ExchangeResult, $m['base'] < 0 ? 'Exchange gain' : 'Exchange loss'],
+                default => [TransferKind::Rounding, 'Currency rounding'],
+            };
+            $out[] = new ResolvedLine($exchangeCode, (string) $currency, $m['amount'], $m['base'], null, null, $memo, $kind);
+        }
+
+        return $out;
+    }
+
+    /** @param  list<ResolvedLine>  $lines */
+    private function assertBalanced(array $lines): void
+    {
+        $groups = [];
+        foreach ($lines as $l) {
+            $groups[$l->currency]['amount'] = self::add($groups[$l->currency]['amount'] ?? 0, $l->amount);
+            $groups[$l->currency]['base'] = self::add($groups[$l->currency]['base'] ?? 0, $l->baseAmount);
+        }
+        foreach ($groups as $currency => $g) {
+            if ($g['amount'] !== 0 || $g['base'] !== 0) {
+                throw new InvalidEntry("System entry does not balance in {$currency}.");
+            }
+        }
+    }
+
+    private function assertUsable(Account $account, string $currency, bool $hasParty): void
+    {
+        if (! $account->is_postable) {
+            throw new InvalidEntry("Account {$account->code} is a group account; post to one of its children.");
+        }
+        if ($account->isArchived()) {
+            throw new InvalidEntry("Account {$account->code} is archived.");
+        }
+        if ($account->fixed_currency !== null && $account->fixed_currency !== $currency) {
+            throw new InvalidEntry("Account {$account->code} only takes {$account->fixed_currency} (got {$currency}).");
+        }
+        if ($account->parties === PartyRule::Required && ! $hasParty) {
+            throw new InvalidEntry("Account {$account->code} needs a party: say which customer, user or supplier this line is for.");
+        }
+        if ($account->parties === PartyRule::None && $hasParty) {
+            throw new InvalidEntry("Account {$account->code} takes no party; did you mean to put it on another line?");
+        }
+    }
+
+    /** The configured exchange account, checked to be usable for every currency. */
+    private function exchangeAccount(Ledger $ledger): Account
+    {
+        $code = (string) (config('accounting.exchange.account')
+            ?: throw new InvalidEntry('This entry needs accounting.exchange.account configured.'));
+        $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->first();
+        if ($account === null || ! $account->is_postable || $account->fixed_currency !== null
+            || $account->parties === PartyRule::Required || $account->isArchived() || $account->never_negative) {
+            throw new InvalidEntry("Exchange account {$code} must exist in this ledger, be postable, take every currency, need no party, allow negative balances and not be archived.");
+        }
+
+        return $account;
+    }
+
+    private static function add(int $a, int $b): int
+    {
+        $sum = $a + $b;
+        if (! is_int($sum)) {
+            throw new InvalidEntry('Amounts overflow a 64-bit integer.');
+        }
+
+        return $sum;
     }
 
     private function validate(Ledger $ledger, EntryDraft $draft): void
@@ -281,19 +558,7 @@ final class Poster
         if (trim($draft->description) === '' || mb_strlen(trim($draft->description)) > 500) {
             throw new InvalidEntry('An entry needs a description of at most 500 characters.');
         }
-
-        $lines = $draft->lines();
-        if (count($lines) < 2) {
-            throw new InvalidEntry('An entry needs at least two lines.');
-        }
-        if (count($lines) > self::MAX_LINES) {
-            throw new InvalidEntry('An entry has at most '.self::MAX_LINES.' lines; split it.');
-        }
-
-        foreach ($lines as $line) {
-            if ($line->amount === PHP_INT_MIN || $line->baseAmount === PHP_INT_MIN || ($line->amount === 0 && ! $line->baseAmount)) {
-                throw new InvalidEntry('A line amount must be a non-zero integer.');
-            }
+        foreach ($draft->lines() as $line) {
             if ($line->memo !== null && mb_strlen($line->memo) > 500) {
                 throw new InvalidEntry('A line memo has at most 500 characters.');
             }
@@ -308,144 +573,13 @@ final class Poster
         }
     }
 
-    /**
-     * Turn draft lines into stored lines (integers only; the caller converts).
-     *   1. A base-currency line's base amount is its amount. A line in another
-     *      currency must carry its base amount.
-     *   2. A base-currency-only entry must balance exactly.
-     *   3. In an entry with other currencies, each currency is netted by a
-     *      line on the trading account (accounting.exchange.trading_account):
-     *      - where the currency's amounts do not net to zero, that is an
-     *        exchange, and the trading line takes both its units and value;
-     *      - where the amounts net to zero but the base amounts do not, that
-     *        is the caller's conversion rounding: at most 1 per line, else
-     *        the entry is refused (a typo must not become an exchange result).
-     *
-     * @return list<array{code: string, currency: string, amount: int, base: int, partyType: ?string, partyId: ?string, memo: ?string}>
-     */
-    private function resolve(Ledger $ledger, EntryDraft $draft): array
-    {
-        $baseCurrency = $ledger->base_currency;
-
-        $trading = null;
-        $tradingCode = function () use ($ledger, &$trading): string {
-            return $trading ??= $this->tradingAccount($ledger);
-        };
-
-        $out = [];
-        foreach ($draft->lines() as $l) {
-            $currency = $l->currency ?? $baseCurrency;
-            if ($currency === $baseCurrency) {
-                if ($l->baseAmount !== null && $l->baseAmount !== $l->amount) {
-                    throw new InvalidEntry('A base-currency line cannot carry a different base amount.');
-                }
-                $base = $l->amount;
-            } else {
-                $this->currencies->scale($currency); // must be defined
-                $base = $l->baseAmount
-                    ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its base amount (baseAmount: ...).");
-            }
-            $out[] = [
-                'code' => $l->accountCode === EntryDraft::TRADING ? $tradingCode() : $l->accountCode,
-                'currency' => $currency, 'amount' => $l->amount, 'base' => $base,
-                'partyType' => $l->partyType, 'partyId' => $l->partyId, 'memo' => $l->memo,
-            ];
-        }
-
-        $groups = [];
-        $baseTotal = 0;
-        $foreignLines = 0;
-        foreach ($out as $line) {
-            $g = &$groups[$line['currency']];
-            $g['amount'] = self::add($g['amount'] ?? 0, $line['amount']);
-            $g['base'] = self::add($g['base'] ?? 0, $line['base']);
-            $g['lines'] = ($g['lines'] ?? 0) + 1;
-            unset($g);
-            $baseTotal = self::add($baseTotal, $line['base']);
-            $foreignLines += $line['currency'] === $baseCurrency ? 0 : 1;
-        }
-
-        $unbalancedUnits = array_keys(array_filter($groups, fn ($g) => $g['amount'] !== 0));
-        if (count($unbalancedUnits) === 1) {
-            // Units moving in one currency only is not an exchange: an error.
-            $c = $unbalancedUnits[0];
-            throw new InvalidEntry("Debits and credits in {$c} differ by {$groups[$c]['amount']}; an entry must balance.");
-        }
-        // The caller's own lines must balance in value; only conversion
-        // rounding (1 per foreign line) is tolerated. Otherwise a mistyped
-        // value would be absorbed by the trading account as FX profit.
-        if (abs($baseTotal) > $foreignLines) {
-            throw new InvalidEntry(
-                "Base amounts differ by {$baseTotal}; an entry must balance in the base currency "
-                .'(a realized exchange difference goes on ->exchangeGain() / ->exchangeLoss()).',
-            );
-        }
-
-        foreach ($groups as $currency => $g) {
-            if ($g['amount'] === 0 && $g['base'] === 0) {
-                continue;
-            }
-            if ($g['amount'] === 0 && abs($g['base']) > $g['lines']) {
-                throw new InvalidEntry(
-                    "The {$currency} lines net to zero but their base amounts differ by {$g['base']}; "
-                    .'allocate the conversion so base amounts balance (rounding of 1 per line is absorbed), '
-                    .'or record a realized difference with ->exchangeGain() / ->exchangeLoss().',
-                );
-            }
-            $out[] = [
-                'code' => $tradingCode(), 'currency' => $currency, 'amount' => -$g['amount'], 'base' => -$g['base'],
-                'partyType' => null, 'partyId' => null,
-                'memo' => $g['amount'] === 0 ? 'Currency rounding' : 'Currency trading',
-            ];
-        }
-
-        if (count($out) > self::MAX_LINES) {
-            throw new InvalidEntry('An entry has at most '.self::MAX_LINES.' lines; split it.');
-        }
-        $max = config('accounting.posting.max_line_amount');
-        foreach ($out as $line) {
-            if ($line['base'] === 0 && $line['amount'] === 0) {
-                throw new InvalidEntry('A line needs a non-zero amount.');
-            }
-            if ($max !== null && abs($line['base']) > (int) $max) {
-                throw new InvalidEntry("Line amount {$line['base']} exceeds the configured maximum ({$max}).");
-            }
-        }
-
-        return $out;
-    }
-
-    /** The configured trading account, checked to be usable for every currency. */
-    private function tradingAccount(Ledger $ledger): string
-    {
-        $code = (string) (config('accounting.exchange.trading_account')
-            ?: throw new InvalidEntry('This entry needs accounting.exchange.trading_account configured.'));
-        $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->first();
-        if ($account === null || ! $account->is_postable || $account->fixed_currency !== null
-            || $account->requires_party || $account->isArchived()) {
-            throw new InvalidEntry("Trading account {$code} must exist in this ledger, be postable, take every currency, need no party and not be archived.");
-        }
-
-        return $code;
-    }
-
-    private static function add(int $a, int $b): int
-    {
-        $sum = $a + $b;
-        if (! is_int($sum)) {
-            throw new InvalidEntry('Line amounts overflow a 64-bit integer.');
-        }
-
-        return $sum;
-    }
-
-    private function find(Ledger $ledger, EntryDraft $draft): ?Entry
+    private function find(Ledger $ledger, string $sourceType, string $sourceId, string $purpose): ?Entry
     {
         return Entry::query()
             ->where('ledger_id', $ledger->getKey())
-            ->where('source_type', $draft->sourceType)
-            ->where('source_id', $draft->sourceId)
-            ->where('purpose', $draft->purpose)
+            ->where('source_type', $sourceType)
+            ->where('source_id', $sourceId)
+            ->where('purpose', $purpose)
             ->first();
     }
 

@@ -47,42 +47,54 @@ The companion Laravel package in this repository implements most of these rules.
 
 ## 2. The journal: data model
 
-### 2.1 Header + lines (recommended)
+### 2.1 Entries of balanced transfers (recommended)
 
 ```
-entries  (id, ledger_id, period_id, number, entry_date, description,
-          source_type, source_id, posting_role, fingerprint, line_count,
-          reverses_entry_id, actor, created_at)
-lines    (id, entry_id, ledger_id, entry_date, line_no, account_id,
-          amount /* signed */, party_type, party_id, memo)
+entries    (id, ledger_id, period_id, number, entry_date, description,
+            source_type, source_id, purpose, fingerprint, transfer_count,
+            reverses_entry_id, is_adjustment, actor, created_at)
+transfers  (id, entry_id, ledger_id, entry_date, seq,
+            debit_account_id,  debit_party_type,  debit_party_id,
+            credit_account_id, credit_party_type, credit_party_id,
+            currency, amount, base_amount, kind, debit_memo, credit_memo)
 ```
 
-An **entry** is one atomic, balanced accounting event. A **line** moves an amount into or out of one account. Σ(lines.amount) per entry = 0.
+An **entry** is one business event (an invoice, a payment, a payroll run). A **transfer** moves a positive amount from one account (credit) to another (debit). Every transfer row balances by construction: one number, two sides. The database checks each row on its own (`amount >= 0`, the two sides differ), so a half-written or mistyped row cannot exist. An entry holds as many transfers as it needs, and all of them commit or none do.
 
-### 2.2 The alternative: one row = one balanced pair
+This is the model of TigerBeetle (its "linked transfers" are the entry) and of the classic `(debit_account, credit_account, amount)` tables. It keeps the structural guarantee of those designs and adds the one thing they lack: a header that says which rows form one event, with its idempotency key, date, period and author.
 
-The studied system uses rows of the form `(debit_account, credit_account, positive_amount)`. Every row balances by construction, with no deferred check needed. The cost:
+**Write lines, store transfers.** People think of an invoice as lines: receivable up 110, sales up 100, tax up 10. Make that the only way to write: each line says an account goes **up** or **down** by an amount; the ledger knows each account's type, decides debit or credit, checks the lines balance, and pairs them into transfers (receivable ← sales 100, receivable ← tax 10). Nobody types "debit" or "credit", and nobody chooses pairs. One way to write means one way to get it wrong, and the error message can show the journal it would have produced.
 
-| | Header + lines | Balanced-pair rows |
+Pair deterministically: sort lines by (account, currency, party), then match debits to credits in that order. The same lines then always give the same transfers, whatever order they were written in, so replays and reversals compare cleanly. **The pairing carries no meaning.** "Receivable ← sales 100" does not say the tax was not part of the sale; reports that need the other side of a line (statements, audit trails) read the counter-accounts from the whole **entry**, never from the pairing.
+
+In the rest of this guide a **line** means one account's side of the journal: one side of a transfer (a row of the signed view, section 2.3), or one row in the header + lines model. Every rule holds in both.
+
+### 2.2 Header + signed lines, and why we did not choose it
+
+The textbook ERP model stores one row per line with a signed amount and checks `SUM(amount) = 0` per entry at commit (a deferred constraint). It is equally valid; most audited ERPs use it. Compared to transfers:
+
+| | Header + signed lines | Header + balanced transfers |
 |---|---|---|
-| Balance guarantee | Deferred constraint at commit | Structural, per row |
-| Compound entries (sale + VAT + discount) | One atomic entry | N rows grouped by a source key; atomicity depends on the writer |
-| "Which entry is this line part of?" | FK | Convention (`source_kind`, `source_id`, `event_seq`) |
-| Splits (one receipt, many invoices) | Natural | Artificial pairing; the pairing carries no meaning |
-| Reversal | Mirror every line | Mirror every row |
-| Multi-currency | Line carries currency + rate | Awkward |
+| Unbalanced entry possible in storage? | Only until commit; a deferred check (PostgreSQL) or software (MySQL) refuses it | No: every row balances |
+| Guarantee on MySQL / SQLite | Software only | Row CHECKs everywhere |
+| Rows per compound entry | One per line | One per line minus one (or fewer) |
+| "Which accounts were on the other side?" | Read the entry | Read the entry (not the pairing) |
+| Multi-currency | Line carries currency, amount, base amount | Same, per transfer |
+| Balance query | `SUM(amount)` | `SUM` over a two-sided view (debit side +, credit side −) |
 
-**Recommendation:** header + lines with a deferred balance check (section 10.2). Use balanced pairs only for a deliberately tiny ledger with simple two-sided events. The studied platform ledger is exactly that, and the pair model served it well.
+What the transfer model does **not** buy: it does not stop a wrong account, a wrong amount, a double posting or a missing row. Those need the same idempotency key, account rules and invariant checks either way (sections 7 and 10). The real gain is narrower and still worth having: an unbalanced row cannot be stored by any writer, on any database, at any isolation level, and you need no deferred trigger to get there.
 
-### 2.3 Signed amount vs debit/credit columns
+The completeness of an entry ("all its transfers are there") still needs one check: store `transfer_count` on the header and verify the count at commit (deferred trigger on PostgreSQL, invariant job everywhere). A missing transfer leaves every remaining row balanced, so this check is what catches a writer that stopped halfway outside a transaction.
 
-Use **one signed integer column**, with debit positive and credit negative. Then:
+### 2.3 Unsigned amounts, signed views
 
-- balance = `SUM(amount)`, and the entry check is `SUM(amount) = 0`;
-- `CHECK (amount <> 0)` replaces the "exactly one of debit/credit is non-zero" check;
-- presentation code converts to debit/credit columns and to a *natural* balance (positive when an account holds what its type normally holds).
+Store `amount` (and `base_amount`) **unsigned** on the transfer; the side is in the column name. Read through a view that unfolds each transfer into two signed rows: the debit side `+amount`, the credit side `-amount`, each with its account, party, memo and the counter-account. Then:
 
-Two columns (`debit`, `credit`) are also fine. What you MUST NOT do is store a positive amount plus a free-text "side" without a constraint on the side.
+- a balance is `SUM(amount)` over the view for one account;
+- presentation converts to a *natural* balance (positive when an account holds what its type normally holds; reversed for contra accounts);
+- nothing else in the code base needs to know there are two sides per row.
+
+What you MUST NOT do is store a positive amount plus a free-text "side" without a constraint on the side.
 
 ### 2.4 Required columns and why
 
@@ -90,17 +102,18 @@ Two columns (`debit`, `credit`) are also fine. What you MUST NOT do is store a p
 |---|---|
 | `entry_date` (DATE) | The **accounting** date the entry belongs to; drives periods and reports. |
 | `created_at` (timestamp) | The **recorded** time; drives audit, and lets you detect writes made behind a close (section 8.6). |
-| `source_type`, `source_id`, `posting_role` | Idempotency key and audit link to the business document (section 7). |
+| `source_type`, `source_id`, `purpose` | Idempotency key and audit link to the business document (section 7). |
 | `reverses_entry_id` | Links a correction to what it corrects (section 6). |
 | `actor_type`, `actor_id` | Who caused it (user, admin, system job). Null only for system postings, and then `source_*` says why. |
-| `line_count` | Lets the database refuse lines added to an entry later (section 10.2). |
-| `ledger_id` on **lines** too | Tenant-scoped indexes and a cheap cross-tenant check (section 11). |
-| `entry_date` on **lines** too | Balances and statements become single-index range scans; a trigger keeps it equal to the header's. |
-| `party_type`, `party_id` on lines | The subledger dimension (customer, supplier, employee) for control accounts (section 3.3). |
+| `transfer_count` | Lets the database refuse an entry with a transfer missing or added later (section 10.2). |
+| `ledger_id` on **transfers** too | Tenant-scoped indexes and a composite foreign key that makes a cross-tenant row impossible (section 11). |
+| `entry_date` on **transfers** too | Balances and statements become single-index range scans; a composite foreign key keeps it equal to the header's. |
+| party per side | The subledger dimension (customer, supplier, user) for control accounts (section 3.3). Each side has its own: a payment from a customer to the bank has a party on one side only. |
+| `kind` | Tells generated rows (exchange, rounding, revaluation, closing) apart from business rows. |
 
 ### 2.5 Dimensions
 
-Analytic dimensions (cost centre, branch, project, sales channel) SHOULD be **columns or a dimension table on the line**, not new accounts. Multiplying accounts by dimensions ("Sales - Branch A - Delivery") explodes the chart and makes cross-cutting reports impossible. The studied system put a sales channel id on the row, which is the right instinct.
+Analytic dimensions (cost centre, branch, project, sales channel) SHOULD be **columns or a dimension table on the transfer side** (or on the entry, when they apply to all of it), not new accounts. Multiplying accounts by dimensions ("Sales - Branch A - Delivery") explodes the chart and makes cross-cutting reports impossible. The studied system put a sales channel id on the row, which is the right instinct.
 
 ---
 
@@ -128,7 +141,7 @@ Five types are enough for the books to balance, but not for statements. Add a **
 
 Marking control accounts "not postable, balance derived from a separate subledger store" instead is consistent, but it creates a second source of truth that must be reconciled. Prefer the party dimension.
 
-- Flipping `is_postable` or `requires_party` on an account that already has lines MUST be refused, or historical lines silently violate the new rule.
+- Flipping `is_postable` or the party rule on an account that already has lines MUST be refused, or historical lines silently violate the new rule.
 
 ### 3.4 Seeding
 
@@ -143,7 +156,7 @@ Seed the chart from **one declarative list** and make seeding idempotent (`inser
 - Store amounts as **integers in the currency's minor unit** (`BIGINT`): cents for USD, rials for IRR. MUST NOT use floats, at any layer, including JSON payloads.
 - Store the **statutory** unit. Where everyday prices use a different unit from the legal one (a colloquial unit worth 10 legal units, or an old unit kept after a redenomination), statutory books, tax returns and e-invoices use the legal unit. A ledger kept in the display unit cannot feed e-invoicing without conversion and invites ×10 errors.
 - `NUMERIC(p, s)` is acceptable in the database, but then every language boundary must use a decimal type. Integers are harder to get wrong.
-- The currency and its scale belong to the **ledger** (single-currency books) or the **line** (multi-currency, section 4.5). Never infer it.
+- The currency and its decimals belong to the **ledger** (single-currency books) or the **line** (multi-currency, section 4.5). Never infer it.
 - Put a **sanity cap** on a line amount (config). A mistyped extra six zeros becomes a validation error instead of a row that needs a reversal and an explanation to an auditor.
 - Guard overflow: Σ of many large `BIGINT`s can exceed 2^63. In PHP the sum silently becomes a float, so check `is_int()`. In SQL, `SUM(bigint)` returns `numeric` in PostgreSQL, so cast deliberately.
 
@@ -278,7 +291,7 @@ Test the calendar with a **property test**: every day of several years falls in 
 
 ### 6.2 Corrections are reversals
 
-- A correction is a **reversing entry**: every line mirrored (same account and party, negated amount), with `reverses_entry_id` pointing at the original. Then post the corrected entry fresh.
+- A correction is a **reversing entry**: every line mirrored (same account and party, negated amount; with transfers, each row with its sides swapped), with `reverses_entry_id` pointing at the original. Then post the corrected entry fresh.
 - **At most once:** a unique index on `reverses_entry_id`.
 - **Never reverse a reversal:** "undo the undo" chains make the audit trail unreadable. To restore, post the correct entry again. Enforce this in the trigger and in an invariant.
 - **Dating.** If the original's period is still open, date the reversal in that period, usually on the original date, so the period's figures are right. If the period is closed, date it in the current open period. A **material prior-period error** (IAS 8 / ASC 250) is corrected retrospectively: post the correction against **opening retained earnings** with a distinct posting role (`prior_period_adjustment`), not through current-period P&L, and restate comparatives in the reports.
@@ -312,10 +325,10 @@ A session setting is not access control: any SQL session can set it. The real co
 
 ### 7.1 The idempotency key
 
-Every entry carries `(ledger_id, source_type, source_id, posting_role)` with a **unique constraint**:
+Every entry carries `(ledger_id, source_type, source_id, purpose)` with a **unique constraint**:
 
 - `source_*` names the business document (invoice 42, payment 9, stock move X);
-- `posting_role` distinguishes the several entries one document may produce (`issue`, `payment`, `cogs`, `reversal`, `price_adjustment`).
+- `purpose` distinguishes the several entries one document may produce (`issue`, `payment`, `cogs`, `reversal`, `price_adjustment`).
 
 The unique index makes a duplicate **impossible**, not merely checked for. Retries, a backfill running beside a live hook, and two workers on the same job all converge on one row. The studied system relied on exactly this to let a boot-time backfill and live posting run over the same history safely.
 
@@ -465,14 +478,21 @@ Each rule SHOULD exist in the service (for a good error message) **and** in the 
 
 ### 10.2 Database constraints worth having (PostgreSQL)
 
-- `CHECK (amount <> 0)` on lines; `CHECK (line_count >= 2)` on entries.
-- `CHECK` on enumerations (account type, period status), or a native enum.
+Portable (any SQL database with CHECK and composite foreign keys):
+
+- **Every row balanced:** on transfers, `amount >= 0 AND base_amount >= 0 AND (amount > 0 OR base_amount > 0)`; `currency <> base_currency OR amount = base_amount`; the two sides are not the same account and party.
+- **Same tenant, same date:** composite FKs `(ledger_id, debit_account_id) REFERENCES accounts(ledger_id, id)` (and for the credit side), `(entry_id, ledger_id, entry_date) REFERENCES entries(id, ledger_id, entry_date)`, `(ledger_id, base_currency) REFERENCES ledgers(id, base_currency)`. A cross-tenant row, a row dated off its entry, or a base amount in the wrong currency then cannot be stored.
+- **Reversals of originals only:** `(reverses_entry_id, reversed_is_reversal) REFERENCES entries(id, is_reversal)` with `CHECK (reversed_is_reversal = false)`: a reversal of a reversal is a foreign-key violation, not a code path.
+- `CHECK (transfer_count >= 1)` on entries; `CHECK` on enumerations (account type, period status, party rule, transfer kind), or a native enum.
 - Unique: `(ledger_id, code)` on accounts; the idempotency key; `(ledger_id, number)`; `reverses_entry_id`.
-- FKs with `ON DELETE RESTRICT` from lines to accounts and entries.
-- **Balanced at commit:** `CREATE CONSTRAINT TRIGGER ... AFTER INSERT ON entries DEFERRABLE INITIALLY DEFERRED` that checks `count(lines) = line_count AND sum(amount) = 0`. It must be deferred because the header is inserted before its lines.
-- **No late lines:** a `BEFORE INSERT` trigger on lines refuses when the entry already has `line_count` lines. Rows inserted earlier in the same statement are visible to row-level `BEFORE` triggers, so bulk inserts count correctly. Without this check, someone could append a balanced pair of lines to last year's entry.
-- **Same tenant:** the line trigger checks `account.ledger_id = line.ledger_id = entry.ledger_id`. Alternatively use composite FKs `(ledger_id, account_id) REFERENCES accounts(ledger_id, id)`.
-- **Append-only** triggers on entries, lines and period certificates; a **freeze** trigger on closed periods.
+- FKs with `ON DELETE RESTRICT` everywhere.
+
+PostgreSQL triggers on top:
+
+- **Complete at commit:** `CREATE CONSTRAINT TRIGGER ... AFTER INSERT ON entries DEFERRABLE INITIALLY DEFERRED` that checks `count(transfers) = transfer_count`. It must be deferred because the header is inserted before its transfers.
+- **Nothing added later:** a `BEFORE INSERT` trigger on transfers refuses when the entry already has `transfer_count` rows. Rows inserted earlier in the same statement are visible to row-level `BEFORE` triggers, so bulk inserts count correctly.
+- **Account rules per side:** postable, the account's fixed currency, its party rule.
+- **Append-only** triggers on entries, transfers and period certificates; a **freeze** trigger on closed periods.
 - **Immutable identity** of accounts: code, type and ledger.
 
 Know your driver: a deferred constraint fails **at COMMIT**. Frameworks often surface that as a different exception type than statement errors (Laravel raises a bare `PDOException` from commit). Handle both.
@@ -481,8 +501,8 @@ Know your driver: a deferred constraint fails **at COMMIT**. Frameworks often su
 
 Run a scheduled job (daily, plus after migrations) that checks narrow truths and **reports** each breach. It never "fixes" the books; a human posts the correction. Generic ones:
 
-1. Every entry balances and has its declared line count.
-2. Each ledger's lines sum to zero.
+1. Every entry has its declared number of rows, and every row is well-formed.
+2. Each ledger's lines sum to zero, in base amounts and in every currency.
 3. Lines agree with their entry (ledger, date) and their account (same ledger, postable, party where required).
 4. Every entry's date lies within its period, and period rows agree with the calendar. (A write behind a close is caught exactly by the certificate check in 6. Comparing `created_at` with `closed_at` instead would trust two application servers' clocks.)
 5. Every reversal mirrors its original, and no reversal is itself reversed.
@@ -523,6 +543,8 @@ Write each invariant as a **separate** check with a stable name. Make one failin
 - **Retries that re-fetch a live rate** produce different values, so the retry becomes an idempotency conflict, not a replay. Fix the rate on the source document when it is created and convert from that.
 - **Isolation level matters for idempotency.** "Catch the unique violation, then re-read the winner" only works under READ COMMITTED. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction), the re-read uses the old snapshot and cannot see the winner, so the caller must retry the whole transaction.
 - **Deadlocks between multi-period transactions.** A transaction that posts into several periods takes several counter and period locks. Pre-create period rows outside posting transactions (a monthly job), take locks in one fixed order, and retry the transaction on deadlock (SQLSTATE `40P01`).
+- **Balances that must not go negative** (user wallets, prepaid credit): two withdrawals that each check "balance >= amount" and then write can both pass. Serialize them per balance, not per account: one tiny lock row per (account, currency, party), claimed with `INSERT ... ON CONFLICT DO NOTHING` and locked `FOR UPDATE` in sorted order, then check the derived balance **after** writing, before commit. No stored balance is needed, so nothing can drift. Two users never wait for each other. Apply the limit to ordinary postings only: a **reversal may go below zero**. A deposit charged back after the user spent it really did leave them owing; the books must say so, and the invariant job lists every such balance for a human to settle.
+- **Holds** (a withdrawal waiting for approval or a chain confirmation) are ordinary entries, not a pending state outside the books: move the amount from "user balance" to "withdrawals pending" when requested, then out of "pending" when sent, or back when cancelled. The limit above makes over-holding impossible, and giving "sent" and "cancelled" one shared idempotency key makes the two outcomes mutually exclusive in the database.
 - Test races with **two real database sessions** and a short `lock_timeout`, asserting that the second session blocks (SQLSTATE `55P03`). Unit tests with mocks cannot show this.
 
 ---
@@ -545,7 +567,7 @@ This is exact because closed periods are immutable and nothing can be dated behi
 
 ### 13.4 Statements and pagination
 
-- Account and party statements: opening balance = balance as of the day before `from`; then lines ordered by `(entry_date, entry_id, line_no)` with a running balance.
+- Account and party statements: opening balance = balance as of the day before `from`; then lines ordered by `(entry_date, entry_id, seq)` with a running balance, one row per entry by default (with the counter-accounts read from the entry) and every line on request.
 - Paginate with a **keyset cursor** on that ordering. A page's running balance starts from the opening balance plus everything before the cursor, computed by query, not by summing earlier pages client-side.
 - Stream large exports. If an export has a row ceiling, **fail** when the ceiling is exceeded rather than truncating silently. The studied system failed, which is the right default.
 
@@ -702,7 +724,7 @@ Two StackOverflow threads are often used as a blueprint: [Relational Data Model 
 
 **Worth taking:**
 
-- **One business transaction is one atomic article.** The answer's argument against "two independent rows that must both exist" is sound. This guide's header + lines entry, balanced at commit, keeps the atomicity while allowing compound entries.
+- **One business transaction is one atomic article.** The answer's argument against "two independent rows that must both exist" is sound. This guide's entry of balanced transfers keeps that atomicity (one transaction, a header that counts its rows) while allowing compound entries.
 - **Validate before the verb, and write only through one API.** This guide's single writer (section 7).
 - **Stable, meaningful ledger numbers** and **posting only to leaf accounts** (section 3).
 - **Stored statements are published figures.** A statement sent to a customer, or a closed month, is audited, so what it said must be kept. That is this guide's period certificate (section 8.4).
@@ -728,15 +750,16 @@ Two StackOverflow threads are often used as a blueprint: [Relational Data Model 
 ## 21. Checklist
 
 **Model**
-- [ ] Header + lines with signed integer amounts in minor units; base currency on the ledger; `currency` + `amount` + `base_amount` on each line (section 4.5)
+- [ ] Entries of balanced transfers (or header + signed lines), integer amounts in minor units; base currency on the ledger; `currency` + `amount` + `base_amount` on each row (section 4.5)
+- [ ] One way to write: lines that say "up" or "down"; the ledger decides debit or credit
 - [ ] Accounting date (`DATE`) and recorded time stored separately; period FK with `[start, end)` bounds
-- [ ] Party dimension on lines; control accounts require it
+- [ ] Party dimension per side; control accounts require it
 - [ ] Group vs postable accounts; code, type and ledger immutable; archive instead of delete
 
 **Integrity**
-- [ ] Balanced-at-commit deferred trigger; no lines added later; `amount <> 0`
-- [ ] Append-only triggers on entries, lines and certificates; closed periods frozen
-- [ ] Same-ledger checks for lines, accounts, periods and reversals
+- [ ] Every row balanced by CHECK; entry complete at commit; nothing added later
+- [ ] Append-only triggers on entries, transfers and certificates; closed periods frozen
+- [ ] Same-ledger composite FKs for transfers, accounts, periods and reversals
 - [ ] Unique: idempotency key, `(ledger, number)`, `reverses_entry_id`, `(ledger, code)`
 
 **Behaviour**
