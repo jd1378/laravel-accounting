@@ -165,8 +165,14 @@ return new class extends Migration
             // integers in minor units:
             //   amount       how much of `currency` (100 USDT = 100000000);
             //                each entry balances on it per currency.
-            //   base_amount  what that was worth in the ledger's base currency
-            //                when posted; each entry balances on it in total.
+            //   base_amount  this line's effect on the books in the ledger's
+            //                base currency: what `amount` was worth when
+            //                posted, or, on a line with amount 0, a
+            //                revaluation, exchange-result or rounding
+            //                adjustment. Each entry balances on it in total.
+            //                An account's base balance (the sum) is its
+            //                carrying value; no single line is "what it is
+            //                worth now".
             // For a base-currency line the two are equal.
             $t->string('currency', 10);
             $t->bigInteger('amount');

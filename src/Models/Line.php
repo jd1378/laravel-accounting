@@ -17,7 +17,8 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string $account_id
  * @property string $currency
  * @property int $amount signed minor units of `currency`: debit > 0, credit < 0
- * @property int $base_amount signed: its value in the ledger's base currency
+ * @property int $base_amount signed: this line's effect in the ledger's base currency
+ *                              (worth of `amount` when posted, or an adjustment when amount is 0)
  */
 class Line extends Model
 {

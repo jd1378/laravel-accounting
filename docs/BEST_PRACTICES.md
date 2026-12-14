@@ -198,7 +198,7 @@ The base (functional) currency is a fact about the business: the local currency 
 **Storage.** Each ledger has a **base currency**; the books balance in it. Every line stores two numbers next to its currency:
 
 - `currency` and `amount`: the signed amount in **that currency's minor units** (100 USDT = 100000000);
-- `base_amount`: what it was worth in the base currency's minor units when posted (equal to `amount` for a base-currency line).
+- `base_amount`: the line's effect on the books in the base currency's minor units. Usually what `amount` was worth when posted (equal to `amount` for a base-currency line). On revaluation, exchange-result and rounding lines, `amount` is 0 and `base_amount` is the adjustment. An account's base balance, the sum, is its carrying value; no single line says what a holding is worth today.
 
 Name the columns so that "amount" always means the line's own currency. A schema whose `amount` silently means the *base* value invites exactly the wrong reading ("is this USDT amount in USDT or in the base currency?"), and a `SUM(amount)` that means different things in different tables.
 

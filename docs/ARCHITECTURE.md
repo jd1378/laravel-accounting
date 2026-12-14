@@ -35,10 +35,10 @@ Dependency direction: `Accounting` → `Poster`, `PeriodManager`, `PeriodEnd`, `
 | `accounting_accounts` | name, parent, archived_at, `revaluable` mutable | code, type and ledger immutable; `is_postable`, `requires_party`, `fixed_currency` frozen once used; parent is a group of the same ledger and type, no cycles |
 | `accounting_periods` | open ⇄ soft_closed → closed | `[starts_on, ends_before)` and identity immutable; records who soft-closed, reopened and hard-closed; closed is final |
 | `accounting_entries` | append-only | idempotency key `(source_type, source_id, purpose)`, `line_count`, `fingerprint`, `reverses_entry_id`, `is_adjustment` |
-| `accounting_lines` | append-only | `currency` + signed `amount` (how much of it) + signed `base_amount` (worth in the base currency), denormalized `ledger_id` + `entry_date`, party |
+| `accounting_lines` | append-only | `currency` + signed `amount` (how much of it) + signed `base_amount` (effect in the base currency), denormalized `ledger_id` + `entry_date`, party |
 | `accounting_period_balances` | append-only | per account and currency: `net_amount`, `base_debit`, `base_credit`, written at hard close |
 
-**One vocabulary everywhere.** `amount` always means "how much of this line's `currency`"; `base_amount` always means "what it is worth in the ledger's base currency". The draft API uses the same pair (`debit($code, $amount, currency:, baseAmount:)`), and `balance(..., currency:)` reads either.
+**One vocabulary everywhere.** `amount` always means "how much of this line's `currency`"; `base_amount` always means "this line's effect on the books in the ledger's base currency": usually what `amount` was worth when posted, or, with `amount` 0, a revaluation, exchange-result or rounding adjustment. The draft API uses the same pair (`debit($code, $amount, currency:, baseAmount:)`), and `balance(..., currency:)` reads either.
 | `accounting_sequences` | counter | `(ledger, series, scope)` |
 
 Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.

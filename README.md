@@ -115,7 +115,7 @@ Years close in order (`postYearEndClose` refuses a year whose predecessor is unc
 Every line records **two numbers**:
 
 - `amount`: how much of the line's own currency it moves, e.g. 100 USDT;
-- `base_amount`: what that was worth in the ledger's base currency when posted, e.g. $100.00.
+- `base_amount`: the line's effect on the books in the ledger's base currency. Usually what `amount` was worth when posted, e.g. $100.00. On revaluation, exchange-result and rounding lines, `amount` is 0 and `base_amount` is the adjustment.
 
 The USDT stays USDT. `balance($wallet, currency: 'USDT')` returns exactly the USDT held, whatever the rate does. `balance($wallet)` without a currency returns what it is worth in the books. The base amount exists because double entry, P&L, the balance sheet and tax all need one measuring currency (see BEST_PRACTICES 4.5).
 
