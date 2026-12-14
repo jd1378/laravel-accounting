@@ -24,13 +24,16 @@ final class LinesMatchTheirEntry implements Invariant
         $rows = AccountingDb::connection()->table('accounting_lines as l')
             ->join('accounting_entries as e', 'e.id', '=', 'l.entry_id')
             ->join('accounting_accounts as a', 'a.id', '=', 'l.account_id')
+            ->join('accounting_ledgers as g', 'g.id', '=', 'l.ledger_id')
             ->where(fn ($q) => $q->where('l.ledger_id', $ledger->getKey())->orWhere('e.ledger_id', $ledger->getKey()))
             ->where(fn ($q) => $q
                 ->whereColumn('l.ledger_id', '<>', 'e.ledger_id')
                 ->orWhereColumn('l.entry_date', '<>', 'e.entry_date')
                 ->orWhereColumn('a.ledger_id', '<>', 'l.ledger_id')
                 ->orWhere('a.is_postable', false)
-                ->orWhere(fn ($q) => $q->where('a.requires_party', true)->whereNull('l.party_id')))
+                ->orWhere(fn ($q) => $q->where('a.requires_party', true)->where(fn ($q) => $q->whereNull('l.party_id')->orWhereNull('l.party_type')))
+                ->orWhere(fn ($q) => $q->whereNotNull('a.currency')->whereColumn('a.currency', '<>', 'l.currency'))
+                ->orWhere(fn ($q) => $q->whereColumn('l.currency', 'g.currency')->whereColumn('l.amount', '<>', 'l.amount_fx')))
             ->select(['l.id', 'l.entry_id', 'l.account_id'])
             ->limit(1000)
             ->get();

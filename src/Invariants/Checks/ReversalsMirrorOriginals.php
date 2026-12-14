@@ -37,8 +37,8 @@ final class ReversalsMirrorOriginals implements Invariant
             })
             ->where('r.ledger_id', $ledger->getKey())
             ->whereNotNull('r.reverses_entry_id')
-            ->groupBy('r.id', 'l.account_id', 'l.party_type', 'l.party_id')
-            ->havingRaw('sum(l.amount) <> 0')
+            ->groupBy('r.id', 'l.account_id', 'l.currency', 'l.party_type', 'l.party_id')
+            ->havingRaw('sum(l.amount) <> 0 or sum(l.amount_fx) <> 0')
             ->distinct()
             ->limit(1000)
             ->pluck('r.id');

@@ -3,7 +3,9 @@
 namespace Jd1378\Accounting;
 
 use Illuminate\Support\ServiceProvider;
+use Jd1378\Accounting\Closing\PeriodEnd;
 use Jd1378\Accounting\Console\VerifyCommand;
+use Jd1378\Accounting\Currencies\CurrencyBook;
 use Jd1378\Accounting\Periods\MonthlyCalendar;
 use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Periods\PeriodManager;
@@ -24,6 +26,8 @@ class AccountingServiceProvider extends ServiceProvider
                 ? new MonthlyCalendar((int) config('accounting.fiscal_year_start_month', 1))
                 : $app->make($class);
         });
+        $this->app->singleton(CurrencyBook::class);
+        $this->app->singleton(PeriodEnd::class);
         $this->app->singleton(PeriodManager::class);
         $this->app->singleton(SequenceAllocator::class);
         $this->app->singleton(Poster::class);

@@ -81,7 +81,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_cross_ledger_lines_are_refused(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', 2);
+        $other = $this->accounting->createLedger('Other', 'USD');
         $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
 
         $this->assertRefused(fn () => DB::transaction(function () use ($other) {
@@ -89,6 +89,7 @@ class PostgresGuardsTest extends TestCase
             DB::table('accounting_lines')->insert([
                 'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'line_no' => 1,
                 'account_id' => $other->account('1100')->getKey(), 'amount' => 100,
+                'currency' => 'USD', 'amount_fx' => 100,
             ]);
             $this->rawLine($id, 2, '4000', -100, '2026-03-10');
         }));
@@ -176,7 +177,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_purge_of_one_ledger_does_not_unlock_another(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', 2);
+        $other = $this->accounting->createLedger('Other', 'USD');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
@@ -217,6 +218,55 @@ class PostgresGuardsTest extends TestCase
             ->where('id', $this->ledger->account('2300')->getKey())->update(['parent_id' => $assets]));
     }
 
+    public function test_currency_rules_are_enforced_by_the_database(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'currency' => 'USDT'],
+        ]);
+
+        // Balanced in value but not in USDT units: refused at commit.
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 2);
+            $this->rawFxLine($id, 1, '1150', 100, 'USDT', 1_000000);
+            $this->rawFxLine($id, 2, '1100', -100, 'USDT', -2_000000);
+        }));
+        // A functional-currency line whose units differ from its value.
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 2);
+            $this->rawFxLine($id, 1, '1100', 100, 'USD', 101);
+            $this->rawFxLine($id, 2, '4000', -100, 'USD', -101);
+        }));
+        // A fixed-currency account taking another currency.
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 2);
+            $this->rawFxLine($id, 1, '1150', 100, 'USD', 100);
+            $this->rawFxLine($id, 2, '4000', -100, 'USD', -100);
+        }));
+        // A currency's scale never changes.
+        $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USDT')->update(['scale' => 8]));
+    }
+
+    public function test_only_adjustments_enter_a_soft_closed_period(): void
+    {
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        $feb = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($feb) {
+            $id = $this->rawEntry('2026-02-10', 2, $feb);
+            $this->rawLine($id, 1, '1100', 100, '2026-02-10');
+            $this->rawLine($id, 2, '4000', -100, '2026-02-10');
+        }));
+    }
+
+    private function rawFxLine(string $entryId, int $no, string $code, int $amount, string $currency, int $fx): void
+    {
+        DB::table('accounting_lines')->insert([
+            'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10',
+            'line_no' => $no, 'account_id' => $this->ledger->account($code)->getKey(),
+            'amount' => $amount, 'currency' => $currency, 'amount_fx' => $fx,
+        ]);
+    }
+
     private function assertRefused(callable $write): void
     {
         try {
@@ -250,6 +300,7 @@ class PostgresGuardsTest extends TestCase
         DB::table('accounting_lines')->insert([
             'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => $date,
             'line_no' => $no, 'account_id' => $this->ledger->account($code)->getKey(), 'amount' => $amount,
+            'currency' => 'USD', 'amount_fx' => $amount,
         ]);
     }
 }

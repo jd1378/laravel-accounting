@@ -5,35 +5,38 @@ How the package implements [BEST_PRACTICES.md](BEST_PRACTICES.md), the decisions
 ## Layout
 
 ```
-config/accounting.php              connection, calendar, caps, close policy, numbering, invariants
+config/accounting.php              connection, calendar, fx trading account, caps, close policy, numbering, invariants
 database/migrations/
-  ..._create_accounting_tables     ledgers, accounts, periods, entries, lines, period_balances, sequences
+  ..._create_accounting_tables     currencies, ledgers, accounts, periods, entries, lines, period_balances, sequences
   ..._add_accounting_database_guards   PostgreSQL CHECKs + triggers (no-op on other drivers)
 src/
   Accounting.php                   public API (also the Accounting facade)
   Posting/EntryDraft, DraftLine    immutable-ish builder of an entry; fingerprint
   Posting/Poster                   the single writer: validate, idempotency, write, reverse
-  Periods/PeriodManager            lock protocol, period creation, close + certificate
+  Periods/PeriodManager            lock protocol, period creation, soft close / reopen / hard close + certificate
+  Closing/PeriodEnd                revaluation, fiscal year-end close
+  Currencies/CurrencyBook          currency registry (code + scale)
   Periods/*Calendar                PeriodCalendar implementations
   Sequences/SequenceAllocator      gapless counters
-  Reports/Balances                 balance, trial balance, statement (roll-forward)
+  Reports/Balances                 balance (value or units), trial balance, income statement, statement
   Invariants/                      Invariant interface, checker, built-in checks
   Models/                          Eloquent models (read side; writes go through Poster)
   Console/VerifyCommand            accounting:verify
 ```
 
-Dependency direction: `Accounting` → `Poster`, `PeriodManager`, `Balances`, `SequenceAllocator`, `InvariantChecker` → models and the query builder. Nothing depends on HTTP. Posting rules for your domain (which accounts an invoice hits) belong in **your** application, as pure functions that return an `EntryDraft`.
+Dependency direction: `Accounting` → `Poster`, `PeriodManager`, `PeriodEnd`, `Balances`, `SequenceAllocator`, `CurrencyBook`, `InvariantChecker` → models and the query builder. Nothing depends on HTTP, queues or client sync. Posting rules for your domain (which accounts an invoice hits), currency conversion and sync all belong in **your** application; the application hands the ledger an `EntryDraft` of integers.
 
 ## Tables
 
 | Table | Mutability | Notes |
 |---|---|---|
-| `accounting_ledgers` | name and owner mutable | currency, scale, timezone and start date frozen once entries exist |
-| `accounting_accounts` | name, parent, archived_at mutable | code, type and ledger immutable; posting rules fixed once used; parent is a group of the same ledger and type, no cycles |
-| `accounting_periods` | open → closed once | bounds and identity immutable; closed is final |
-| `accounting_entries` | append-only | idempotency key, `line_count`, `fingerprint`, `reverses_entry_id` |
-| `accounting_lines` | append-only | signed `amount`, denormalized `ledger_id` + `entry_date`, party |
-| `accounting_period_balances` | append-only | per-account totals written at close |
+| `accounting_currencies` | name mutable | code and scale (0..8) never change; scale is metadata, never used in arithmetic |
+| `accounting_ledgers` | name and owner mutable | functional currency, timezone and start date frozen once entries exist |
+| `accounting_accounts` | name, parent, archived_at, revalue mutable | code, type and ledger immutable; posting rules and fixed currency frozen once used; parent is a group of the same ledger and type, no cycles |
+| `accounting_periods` | open ⇄ soft_closed → closed | bounds and identity immutable; closed is final |
+| `accounting_entries` | append-only | idempotency key, `line_count`, `fingerprint`, `reverses_entry_id`, `is_adjustment` |
+| `accounting_lines` | append-only | signed `amount` (functional value), `currency` + signed `amount_fx` (units), denormalized `ledger_id` + `entry_date`, party |
+| `accounting_period_balances` | append-only | per account and currency: functional debit/credit turnover and net units, written at close |
 | `accounting_sequences` | counter | `(ledger, series, scope)` |
 
 Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.
@@ -42,7 +45,10 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 | Rule (BEST_PRACTICES §) | Application | Database (pgsql) | Invariant |
 |---|---|---|---|
-| Balanced entries (2, 10.2) | `Poster::validate` | deferred `accounting_entries_balanced` | `EntriesBalance`, `LedgerBalances` |
+| Balanced entries, in value and per currency (2, 4.5, 10.2) | `Poster::resolve` | deferred `accounting_entries_balanced` | `EntriesBalance`, `LedgerBalances` |
+| Currency rules: units = value in functional currency, fixed-currency accounts (4.5) | `Poster::resolve`, `Poster::accounts` | line guard; `accounting_currencies_guard` | `LinesMatchTheirEntry` |
+| Exchanges net through the trading account (4.5) | `Poster::resolve` adds the lines | per-currency balance at commit | `EntriesBalance` |
+| Soft close: adjustments only (8.1) | `periodForPosting(…, adjustment)` | entry guard | n/a |
 | No lines added later (10.2) | lines written once in `Poster::write` | `accounting_lines_insert_guard` count check | `EntriesBalance` |
 | Append-only (6.1) | `AppendOnly` model trait | `accounting_refuse_change` | `ClosedPeriodsUnchanged` |
 | Group / control / archived accounts (3.3) | `Poster::accounts` | line guard (group, party) | `LinesMatchTheirEntry` |
@@ -77,7 +83,13 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 **READ COMMITTED is required** for the idempotency race path. After a unique violation the poster re-reads the winning entry. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction) the winner is invisible to the snapshot, so the original `UniqueConstraintViolationException` is rethrown and the caller must retry the transaction.
 
-**Closed is final (hard close only).** There is no reopen API and no soft close or adjusting period yet (BEST_PRACTICES 8.1 and 8.5). Hard-close a period only once its adjustments are done; monthly hard close is optional. In particular, do not close December until the year-end adjustments are posted.
+**Soft close, then hard close.** `softClosePeriod()` stops ordinary postings while drafts marked `->asAdjustment()` (accruals, audit adjustments, revaluation, the year-end close) still post. `reopenPeriod()` undoes a soft close; it also reopens later soft-closed periods, so a soft close never sits after an open period. `closePeriod()` is final and certifies. The usual cadence: soft-close each month a few days after it ends, revalue, then hard-close once the year's audit is done. Who may post adjustments is your application's authorization decision.
+
+**The application converts currencies; the ledger stores integers.** A foreign line carries its units (`amount_fx`, smallest booked unit of its currency) and its functional value (`amount`). The ledger never sees a rate. This keeps decimal arithmetic, rate sources and rounding policy in one place: yours. The ledger still enforces balance in value and per currency, adds the trading lines for exchanges, and absorbs at most 1 unit per line of conversion rounding where no exchange took place; anything more is refused.
+
+**One trading account, two jobs.** `accounting.fx.trading_account` nets every exchange and is the counter-account of every revaluation. Its balance per currency is the open position; its functional balance is the FX result (realized and unrealized together). Separate realized from unrealized only if you need it: that requires open-item matching.
+
+**Revaluation and year-end close are re-runnable.** Each run posts only what is still left (a supplementary entry with role `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left, so a retry or a late adjustment is handled without conflicts. The income statement leaves out `year_end_close*` entries.
 
 **Late postings are refused, not rolled forward.** `PeriodClosed` tells the caller to date the entry in an open period. A pipeline that must never stall can catch it and re-date explicitly, keeping the original date in `meta` (BEST_PRACTICES 8.6).
 
@@ -112,11 +124,15 @@ The triggers stop mistakes and bypasses by **writers that use the application's 
 - **Domain invariants:** implement `Invariant`, register it in config.
 - **Calendars:** implement `PeriodCalendar`, bind it in config, and add a tiling property test like `CalendarTest::test_periods_tile_time`.
 
+## What is deliberately in the core, and what is not
+
+The core holds everything that shapes **immutable** data, because changing it after go-live means rewriting rows the triggers protect: the line's currency columns, period states, the adjustment flag, the per-currency certificate. Features that only **add** tables on top of `post()` (schedules, allocations, approvals, reconciliations) stay out until needed; adding them later breaks nothing.
+
 ## Known limits (v0.1)
 
-- Single currency per ledger (multi-currency design in BEST_PRACTICES 4.5).
-- No year-end closing helper; post it as a normal entry with role `year_end_close`.
-- Hard close only: no soft close, adjusting period or reopen (BEST_PRACTICES 8.1).
-- No accrual schedules, open-item allocation, manual-journal approval workflow, bank reconciliation or tax engine. Build these in the application on top of `post()`; BEST_PRACTICES 14, 16 and 17 give the designs.
+- No reopening of a hard-closed period (by design; BEST_PRACTICES 8.5).
+- FX result is not split into realized and unrealized (needs open-item matching).
+- No accrual schedules, open-item allocation, manual-journal approval workflow, bank reconciliation or tax engine. These only add tables on top of `post()`, so they can come later without touching posted data; BEST_PRACTICES 14, 16 and 17 give the designs.
+- No balance sheet report (trial balance + income statement + `closeYear` cover the data; presentation is yours).
 - MySQL is untested.
 - Amounts and sums are PHP ints; a sum beyond 2^63 throws `OverflowException` rather than saturating.

@@ -39,6 +39,7 @@ class Period extends Model
             'starts_on' => 'immutable_date',
             'ends_on' => 'immutable_date',
             'status' => PeriodStatus::class,
+            'soft_closed_at' => 'immutable_datetime',
             'closed_at' => 'immutable_datetime',
             'entry_count' => 'integer',
         ];
@@ -81,5 +82,10 @@ class Period extends Model
     public function isClosed(): bool
     {
         return $this->status === PeriodStatus::Closed;
+    }
+
+    public function isSoftClosed(): bool
+    {
+        return $this->status === PeriodStatus::SoftClosed;
     }
 }

@@ -7,6 +7,7 @@ use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Str;
+use Jd1378\Accounting\Currencies\CurrencyBook;
 use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
@@ -32,6 +33,7 @@ final class Poster
     public function __construct(
         private readonly PeriodManager $periods,
         private readonly SequenceAllocator $sequences,
+        private readonly CurrencyBook $currencies,
     ) {
     }
 
@@ -46,7 +48,7 @@ final class Poster
     public function post(Ledger $ledger, EntryDraft $draft): Entry
     {
         $this->validate($ledger, $draft);
-        $fingerprint = $draft->fingerprint();
+        $fingerprint = $draft->fingerprint($ledger->currency);
 
         if ($existing = $this->find($ledger, $draft)) {
             return $this->replay($existing, $fingerprint);
@@ -97,7 +99,7 @@ final class Poster
 
         if ($date === null) {
             $originalDay = $original->entry_date->toDateString();
-            $date = $this->periods->closedThrough($ledger) <= $originalDay ? $originalDay : $ledger->today();
+            $date = $this->periods->isOpenOn($ledger, $originalDay) ? $originalDay : $ledger->today();
         }
 
         $draft = EntryDraft::forRef(
@@ -120,12 +122,15 @@ final class Poster
     {
         $original->loadMissing('lines.account');
 
+        // Both amounts are fixed, so a mirror never depends on today's rate.
         return $original->lines->map(fn ($line) => new DraftLine(
             $line->account->code,
-            -$line->amount,
+            -$line->amount_fx,
             $line->party_type,
             $line->party_id,
             $line->memo,
+            $line->currency,
+            -$line->amount,
         ))->all();
     }
 
@@ -148,7 +153,7 @@ final class Poster
         foreach (self::mirror($target) as $line) {
             $expected->signedLine($line);
         }
-        if (! hash_equals($expected->fingerprint(), $draft->fingerprint())) {
+        if (! hash_equals($expected->fingerprint($ledger->currency), $draft->fingerprint($ledger->currency))) {
             throw new CannotReverse('A reversal must mirror every line of the entry it reverses.');
         }
     }
@@ -160,7 +165,8 @@ final class Poster
         if ($draft->reversesEntryId() !== null) {
             $this->assertTrueReversal($ledger, $draft);
         }
-        $accounts = $this->accounts($ledger, $draft);
+        $lines = $this->resolve($ledger, $draft);
+        $accounts = $this->accounts($ledger, $draft, $lines);
 
         $number = null;
         if (config('accounting.numbering.enabled', true)) {
@@ -170,7 +176,7 @@ final class Poster
             $number = SequenceAllocator::format($series, $fiscalYear, $this->sequences->next($ledger, $series, $fiscalYear));
         }
 
-        $period = $this->periods->periodForPosting($ledger, $draft->date);
+        $period = $this->periods->periodForPosting($ledger, $draft->date, $draft->isAdjustment());
 
         // Written through the query builder so entry_date is stored exactly as
         // Y-m-d: Eloquent's date cast would store "Y-m-d 00:00:00", which a
@@ -189,7 +195,8 @@ final class Poster
             'source_id' => $draft->sourceId,
             'posting_role' => $draft->role,
             'fingerprint' => $fingerprint,
-            'line_count' => count($draft->lines()),
+            'line_count' => count($lines),
+            'is_adjustment' => $draft->isAdjustment(),
             'reverses_entry_id' => $draft->reversesEntryId(),
             'actor_type' => $actor?->getMorphClass(),
             'actor_id' => $actor === null ? null : (string) $actor->getKey(),
@@ -198,17 +205,19 @@ final class Poster
         ]);
 
         $rows = [];
-        foreach ($draft->lines() as $i => $line) {
+        foreach ($lines as $i => $line) {
             $rows[] = [
                 'entry_id' => $entryId,
                 'ledger_id' => $ledger->getKey(),
                 'entry_date' => $draft->date->toDateString(),
                 'line_no' => $i + 1,
-                'account_id' => $accounts[$line->accountCode]->getKey(),
-                'amount' => $line->amount,
-                'party_type' => $line->partyType,
-                'party_id' => $line->partyId,
-                'memo' => $line->memo,
+                'account_id' => $accounts[$line['code']]->getKey(),
+                'amount' => $line['amount'],
+                'currency' => $line['currency'],
+                'amount_fx' => $line['fx'],
+                'party_type' => $line['partyType'],
+                'party_id' => $line['partyId'],
+                'memo' => $line['memo'],
             ];
         }
         foreach (array_chunk($rows, 500) as $chunk) {
@@ -218,10 +227,13 @@ final class Poster
         return Entry::query()->findOrFail($entryId);
     }
 
-    /** @return array<string, Account> */
-    private function accounts(Ledger $ledger, EntryDraft $draft): array
+    /**
+     * @param  list<array<string, mixed>>  $lines  resolved lines
+     * @return array<string, Account>
+     */
+    private function accounts(Ledger $ledger, EntryDraft $draft, array $lines): array
     {
-        $codes = array_values(array_unique(array_map(fn (DraftLine $l) => $l->accountCode, $draft->lines())));
+        $codes = array_values(array_unique(array_map(fn (array $l) => $l['code'], $lines)));
         $accounts = Account::query()
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('code', $codes)
@@ -229,10 +241,13 @@ final class Poster
             ->keyBy('code')
             ->all();
 
-        foreach ($draft->lines() as $line) {
-            $account = $accounts[$line->accountCode] ?? null;
+        foreach ($lines as $line) {
+            $account = $accounts[$line['code']] ?? null;
             if ($account === null) {
-                throw new InvalidEntry("Unknown account {$line->accountCode}.");
+                throw new InvalidEntry("Unknown account {$line['code']}.");
+            }
+            if ($account->currency !== null && $account->currency !== $line['currency']) {
+                throw new InvalidEntry("Account {$account->code} only takes {$account->currency} lines (got {$line['currency']}).");
             }
             if (! $account->is_postable) {
                 throw new InvalidEntry("Account {$account->code} is a group account; post to one of its children.");
@@ -242,7 +257,7 @@ final class Poster
             if ($account->isArchived() && $draft->reversesEntryId() === null) {
                 throw new InvalidEntry("Account {$account->code} is archived.");
             }
-            if ($account->requires_party && ($line->partyId === null || $line->partyType === null)) {
+            if ($account->requires_party && ($line['partyId'] === null || $line['partyType'] === null)) {
                 throw new InvalidEntry("Account {$account->code} is a control account; the line needs a party.");
             }
         }
@@ -264,25 +279,13 @@ final class Poster
             throw new InvalidEntry('An entry has at most '.self::MAX_LINES.' lines; split it.');
         }
 
-        $max = config('accounting.posting.max_line_amount');
-        $sum = 0;
         foreach ($lines as $line) {
-            if ($line->amount === 0 || $line->amount === PHP_INT_MIN) {
+            if ($line->amount === PHP_INT_MIN || ($line->amount === 0 && ! $line->functional)) {
                 throw new InvalidEntry('A line amount must be a non-zero integer.');
-            }
-            if ($max !== null && abs($line->amount) > (int) $max) {
-                throw new InvalidEntry("Line amount {$line->amount} exceeds the configured maximum ({$max}).");
             }
             if ($line->memo !== null && mb_strlen($line->memo) > 500) {
                 throw new InvalidEntry('A line memo has at most 500 characters.');
             }
-            $sum += $line->amount;
-            if (! is_int($sum)) {
-                throw new InvalidEntry('Line amounts overflow a 64-bit integer.');
-            }
-        }
-        if ($sum !== 0) {
-            throw new InvalidEntry("Debits and credits differ by {$sum}; an entry must balance.");
         }
 
         $maxFuture = config('accounting.posting.max_future_days');
@@ -292,6 +295,104 @@ final class Poster
                 throw new InvalidEntry("Entry date {$draft->date->toDateString()} is more than {$maxFuture} days ahead.");
             }
         }
+    }
+
+    /**
+     * Turn draft lines into stored lines (integers only; the caller converts).
+     *   1. A functional-currency line's value is its amount. A foreign line
+     *      must carry its functional value.
+     *   2. A functional-only entry must balance exactly.
+     *   3. In an entry with foreign currencies, each currency is netted by a
+     *      line on the trading account (accounting.fx.trading_account):
+     *      - where the currency's amounts do not net to zero, that is an
+     *        exchange, and the trading line takes both its units and value;
+     *      - where the units net to zero but the values do not, that is the
+     *        caller's conversion rounding: at most 1 unit per line, else the
+     *        entry is refused (a typo must not become an FX result).
+     *
+     * @return list<array{code: string, currency: string, fx: int, amount: int, partyType: ?string, partyId: ?string, memo: ?string}>
+     */
+    private function resolve(Ledger $ledger, EntryDraft $draft): array
+    {
+        $functional = $ledger->currency;
+
+        $out = [];
+        foreach ($draft->lines() as $l) {
+            $currency = $l->currency ?? $functional;
+            if ($currency === $functional) {
+                if ($l->functional !== null && $l->functional !== $l->amount) {
+                    throw new InvalidEntry('A functional-currency line cannot carry a different functional amount.');
+                }
+                $amount = $l->amount;
+            } else {
+                $this->currencies->scale($currency); // must be defined
+                $amount = $l->functional
+                    ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its functional value (functional: ...).");
+            }
+            $out[] = [
+                'code' => $l->accountCode, 'currency' => $currency, 'fx' => $l->amount, 'amount' => $amount,
+                'partyType' => $l->partyType, 'partyId' => $l->partyId, 'memo' => $l->memo,
+            ];
+        }
+
+        $groups = [];
+        foreach ($out as $line) {
+            $g = &$groups[$line['currency']];
+            $g['fx'] = self::add($g['fx'] ?? 0, $line['fx']);
+            $g['amount'] = self::add($g['amount'] ?? 0, $line['amount']);
+            $g['lines'] = ($g['lines'] ?? 0) + 1;
+            unset($g);
+        }
+
+        if (array_keys($groups) === [$functional]) {
+            if ($groups[$functional]['fx'] !== 0) {
+                throw new InvalidEntry("Debits and credits differ by {$groups[$functional]['fx']}; an entry must balance.");
+            }
+        } else {
+            foreach ($groups as $currency => $g) {
+                if ($g['fx'] === 0 && $g['amount'] === 0) {
+                    continue;
+                }
+                if ($g['fx'] === 0 && abs($g['amount']) > $g['lines']) {
+                    throw new InvalidEntry(
+                        "The {$currency} lines net to zero but their functional values differ by {$g['amount']}; "
+                        .'allocate the conversion so values balance (rounding of 1 per line is absorbed).',
+                    );
+                }
+                $trading = config('accounting.fx.trading_account')
+                    ?: throw new InvalidEntry('An entry with foreign currencies needs accounting.fx.trading_account configured.');
+                $out[] = [
+                    'code' => (string) $trading, 'currency' => $currency, 'fx' => -$g['fx'], 'amount' => -$g['amount'],
+                    'partyType' => null, 'partyId' => null,
+                    'memo' => $g['fx'] === 0 ? 'Currency rounding' : 'Currency trading',
+                ];
+            }
+        }
+
+        if (count($out) > self::MAX_LINES) {
+            throw new InvalidEntry('An entry has at most '.self::MAX_LINES.' lines; split it.');
+        }
+        $max = config('accounting.posting.max_line_amount');
+        foreach ($out as $line) {
+            if ($line['amount'] === 0 && $line['fx'] === 0) {
+                throw new InvalidEntry('A line needs a non-zero amount.');
+            }
+            if ($max !== null && abs($line['amount']) > (int) $max) {
+                throw new InvalidEntry("Line amount {$line['amount']} exceeds the configured maximum ({$max}).");
+            }
+        }
+
+        return $out;
+    }
+
+    private static function add(int $a, int $b): int
+    {
+        $sum = $a + $b;
+        if (! is_int($sum)) {
+            throw new InvalidEntry('Line amounts overflow a 64-bit integer.');
+        }
+
+        return $sum;
     }
 
     private function find(Ledger $ledger, EntryDraft $draft): ?Entry

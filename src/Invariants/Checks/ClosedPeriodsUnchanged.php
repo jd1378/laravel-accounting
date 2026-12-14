@@ -47,7 +47,7 @@ final class ClosedPeriodsUnchanged implements Invariant
 
             $stored = [];
             foreach ($period->balances as $b) {
-                $stored[(string) $b->account_id] = [(int) $b->debit_total, (int) $b->credit_total];
+                $stored["{$b->account_id}|{$b->currency}"] = [(int) $b->debit_total, (int) $b->credit_total, (int) $b->fx_net];
             }
             if (PeriodCertificate::of($stored, $live->entryCount)->checksum !== $live->checksum) {
                 yield new Breach($this->name(), $ledger->getKey(), "stored totals of period {$period->key} disagree with its lines", [

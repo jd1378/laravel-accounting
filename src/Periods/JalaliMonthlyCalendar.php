@@ -44,6 +44,15 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
         return (string) $this->parse($key)[0];
     }
 
+    public function fiscalYearBounds(string $fiscalYear): array
+    {
+        if (! preg_match('/^\d{4}$/', $fiscalYear)) {
+            throw new InvalidArgumentException("Not a fiscal year: {$fiscalYear}");
+        }
+
+        return [$this->gregorian((int) $fiscalYear, 1), $this->gregorian((int) $fiscalYear + 1, 1)];
+    }
+
     private function gregorian(int $year, int $month): CarbonImmutable
     {
         $cal = $this->calendar();

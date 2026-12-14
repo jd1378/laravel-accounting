@@ -15,7 +15,9 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property \Carbon\CarbonImmutable $entry_date
  * @property int $line_no
  * @property string $account_id
- * @property int $amount signed minor units: debit > 0, credit < 0
+ * @property int $amount signed functional minor units: debit > 0, credit < 0
+ * @property string $currency
+ * @property int $amount_fx signed minor units of `currency`
  */
 class Line extends Model
 {
@@ -34,6 +36,7 @@ class Line extends Model
             'entry_date' => 'immutable_date',
             'line_no' => 'integer',
             'amount' => 'integer',
+            'amount_fx' => 'integer',
         ];
     }
 

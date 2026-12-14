@@ -15,6 +15,18 @@ return new class extends Migration
     {
         $schema = Schema::connection($this->getConnection());
 
+        // Currencies a ledger may use. Amounts are integers in each
+        // currency's smallest booked unit; scale only records how many
+        // decimals that unit is (USD 2, IRR 0, USDT 6) for display and
+        // exports. The ledger never does decimal arithmetic. At most 8, so a
+        // 64-bit integer still holds 92 billion units: book crypto in a unit
+        // like 1e-8, not wei, and round dust off where it enters.
+        $schema->create('accounting_currencies', function (Blueprint $t) {
+            $t->string('code', 10)->primary();
+            $t->unsignedTinyInteger('scale');
+            $t->string('name')->nullable();
+        });
+
         // A ledger is one set of books: a tenant, a company, a branch.
         // Every other table is scoped by ledger_id, and every unique key
         // includes it, so two ledgers can never see or collide with each other.
@@ -25,14 +37,15 @@ return new class extends Migration
             $t->string('owner_id', 64)->nullable();
             $t->index(['owner_type', 'owner_id']);
             $t->string('name');
-            $t->char('currency', 3);
-            // Digits after the decimal point of the currency (USD 2, IRR 0).
-            // Amounts are stored as integers in that minor unit.
-            $t->unsignedTinyInteger('currency_scale');
+            // The functional currency: every line's `amount` is in it, and the
+            // books balance in it.
+            $t->string('currency', 10);
             $t->string('timezone', 64);
             // Nothing may be posted before this date (books start).
             $t->date('starts_on')->nullable();
             $t->timestamps();
+
+            $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
 
         $schema->create('accounting_accounts', function (Blueprint $t) {
@@ -50,12 +63,18 @@ return new class extends Migration
             // true = a control account: every line must name a party, so the
             // subledger (per customer / supplier) is the lines themselves.
             $t->boolean('requires_party')->default(false);
+            // Set = only lines in this currency (a USDT wallet, a USD bank).
+            $t->string('currency', 10)->nullable();
+            // Monetary foreign-currency account (cash, wallet, receivable):
+            // revalue() brings its functional balance to the value you give.
+            $t->boolean('revalue')->default(false);
             $t->timestamp('archived_at')->nullable();
             $t->json('meta')->nullable();
             $t->timestamps();
 
             $t->unique(['ledger_id', 'code']);
             $t->index(['ledger_id', 'type']);
+            $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
         // Self-references go in a second statement: the primary key must exist first.
         $schema->table('accounting_accounts', function (Blueprint $t) {
@@ -71,7 +90,9 @@ return new class extends Migration
             $t->string('fiscal_year', 16);    // e.g. "2026" or "1405"
             $t->date('starts_on');            // inclusive
             $t->date('ends_on');              // exclusive
-            $t->string('status', 8)->default('open'); // open | closed
+            // open -> soft_closed (adjustments only) -> closed (final).
+            $t->string('status', 12)->default('open');
+            $t->timestamp('soft_closed_at')->nullable();
             $t->timestamp('closed_at')->nullable();
             $t->string('closed_by_type', 100)->nullable();
             $t->string('closed_by_id', 64)->nullable();
@@ -101,6 +122,9 @@ return new class extends Migration
             // sha256 of the canonical lines, to tell a replay from a conflict.
             $t->char('fingerprint', 64);
             $t->unsignedSmallInteger('line_count');
+            // Allowed into a soft-closed period (accruals, audit adjustments,
+            // revaluation, year-end close).
+            $t->boolean('is_adjustment')->default(false);
             $t->ulid('reverses_entry_id')->nullable();
             $t->string('actor_type', 100)->nullable();
             $t->string('actor_id', 64)->nullable();
@@ -129,13 +153,22 @@ return new class extends Migration
             $t->date('entry_date');
             $t->unsignedSmallInteger('line_no');
             $t->foreignUlid('account_id')->constrained('accounting_accounts')->restrictOnDelete();
+            // Signed functional-currency minor units: debit > 0, credit < 0.
+            // The entry balances on this column.
             $t->bigInteger('amount');
+            // The line's own currency and its signed amount in that currency's
+            // minor unit. Equal to `amount` when currency is the functional one.
+            // Each entry also balances per currency on amount_fx.
+            $t->string('currency', 10);
+            $t->bigInteger('amount_fx');
             $t->string('party_type', 100)->nullable();
             $t->string('party_id', 64)->nullable();
             $t->string('memo', 500)->nullable();
 
             $t->unique(['entry_id', 'line_no']);
             $t->index(['account_id', 'entry_date']);
+            $t->index(['account_id', 'currency', 'entry_date']);
+            $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
             $t->index(['account_id', 'party_type', 'party_id', 'entry_date'], 'accounting_lines_subledger_idx');
             $t->index(['ledger_id', 'entry_date']);
             // A party's statement across all accounts.
@@ -148,10 +181,13 @@ return new class extends Migration
         $schema->create('accounting_period_balances', function (Blueprint $t) {
             $t->foreignUlid('period_id')->constrained('accounting_periods')->restrictOnDelete();
             $t->foreignUlid('account_id')->constrained('accounting_accounts')->restrictOnDelete();
+            $t->string('currency', 10);
+            // Functional debit and credit turnover, and the net in `currency`.
             $t->unsignedBigInteger('debit_total');
             $t->unsignedBigInteger('credit_total');
+            $t->bigInteger('fx_net');
 
-            $t->primary(['period_id', 'account_id']);
+            $t->primary(['period_id', 'account_id', 'currency']);
         });
 
         // Gapless counters (entry numbers, invoice numbers, ...).
@@ -177,6 +213,7 @@ return new class extends Migration
         $schema->dropIfExists('accounting_periods');
         $schema->dropIfExists('accounting_accounts');
         $schema->dropIfExists('accounting_ledgers');
+        $schema->dropIfExists('accounting_currencies');
         $schema->enableForeignKeyConstraints();
     }
 };

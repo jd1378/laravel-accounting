@@ -16,6 +16,17 @@ use InvalidArgumentException;
  *       ->debit('1200', 11_000, party: $invoice->customer)
  *       ->credit('4000', 10_000)
  *       ->credit('2300', 1_000);
+ *
+ * Foreign currency: give the line's currency and its amount in that
+ * currency's smallest unit, plus its value in the functional currency. You
+ * convert, with the rate source you trust; the ledger does no decimal math.
+ *
+ *   EntryDraft::forRef('swap', $id, 'convert', $date, 'Buy 100 USDT')
+ *       ->debit('1150', 100_000000, currency: 'USDT', functional: 50_000_000_0)
+ *       ->credit('1100', 50_000_000_0);                    // IRR, functional
+ *
+ * An entry that mixes currencies gets its currency-trading lines added for
+ * you (accounting.fx.trading_account).
  */
 final class EntryDraft
 {
@@ -28,6 +39,8 @@ final class EntryDraft
     private ?array $meta = null;
 
     private ?string $reversesEntryId = null;
+
+    private bool $adjustment = false;
 
     private function __construct(
         public readonly string $sourceType,
@@ -61,15 +74,37 @@ final class EntryDraft
         return new self($sourceType, $sourceId, $role, self::date($date), $description);
     }
 
-    public function debit(string $accountCode, int $amount, ?Model $party = null, ?string $memo = null): self
+    /**
+     * @param  int  $amount  positive, in the smallest unit of $currency (default: functional)
+     * @param  int|null  $functional  required for a foreign currency: the line's value in
+     *                                functional smallest units, positive
+     */
+    public function debit(string $accountCode, int $amount, ?Model $party = null, ?string $memo = null, ?string $currency = null, ?int $functional = null): self
     {
-        return $this->add($accountCode, $this->positive($amount), $party, $memo);
+        return $this->add($accountCode, $this->positive($amount), $party, $memo, $currency, $functional === null ? null : $this->nonNegative($functional));
     }
 
-    public function credit(string $accountCode, int $amount, ?Model $party = null, ?string $memo = null): self
+    public function credit(string $accountCode, int $amount, ?Model $party = null, ?string $memo = null, ?string $currency = null, ?int $functional = null): self
     {
-        return $this->add($accountCode, -$this->positive($amount), $party, $memo);
+        return $this->add($accountCode, -$this->positive($amount), $party, $memo, $currency, $functional === null ? null : -$this->nonNegative($functional));
     }
+
+    /**
+     * Mark as an adjustment: allowed into a soft-closed period (accruals,
+     * audit adjustments). Authorize who may do this in your application.
+     */
+    public function asAdjustment(): self
+    {
+        $this->adjustment = true;
+
+        return $this;
+    }
+
+    public function isAdjustment(): bool
+    {
+        return $this->adjustment;
+    }
+
 
     /** A line with a raw signed amount and party reference (used by reversal). */
     public function signedLine(DraftLine $line): self
@@ -125,15 +160,18 @@ final class EntryDraft
     }
 
     /**
-     * What makes two postings "the same": the accounts, amounts, parties and
-     * the reversal link, order-insensitive. Description, memo, meta and date
-     * are left out so a retry with reworded text or a retry after midnight is
-     * still recognized as a retry.
+     * What makes two postings "the same": accounts, currencies, amounts,
+     * functional amounts, parties and the reversal link, order-insensitive.
+     * Description, memo, meta and date are left out so a retry with
+     * reworded text or after midnight is still a retry.
      */
-    public function fingerprint(): string
+    public function fingerprint(string $functionalCurrency): string
     {
         $parts = array_map(
-            fn (DraftLine $l) => implode("\x1f", [$l->accountCode, (string) $l->amount, $l->partyType ?? '', $l->partyId ?? '']),
+            fn (DraftLine $l) => implode("\x1f", [
+                $l->accountCode, $l->currency ?? $functionalCurrency, (string) $l->amount,
+                $l->functional === null ? '' : (string) $l->functional, $l->partyType ?? '', $l->partyId ?? '',
+            ]),
             $this->lines,
         );
         sort($parts, SORT_STRING);
@@ -141,7 +179,7 @@ final class EntryDraft
         return hash('sha256', ($this->reversesEntryId ?? '')."\x1e".implode("\x1e", $parts));
     }
 
-    private function add(string $accountCode, int $amount, ?Model $party, ?string $memo): self
+    private function add(string $accountCode, int $amount, ?Model $party, ?string $memo, ?string $currency, ?int $functional): self
     {
         $this->lines[] = new DraftLine(
             $accountCode,
@@ -149,6 +187,8 @@ final class EntryDraft
             $party?->getMorphClass(),
             $party === null ? null : (string) $party->getKey(),
             $memo,
+            $currency,
+            $functional,
         );
 
         return $this;
@@ -158,6 +198,15 @@ final class EntryDraft
     {
         if ($amount <= 0) {
             throw new InvalidArgumentException("debit()/credit() take a positive amount in minor units (got {$amount}).");
+        }
+
+        return $amount;
+    }
+
+    private function nonNegative(int $amount): int
+    {
+        if ($amount < 0) {
+            throw new InvalidArgumentException("A functional amount is given unsigned; debit()/credit() set its sign (got {$amount}).");
         }
 
         return $amount;

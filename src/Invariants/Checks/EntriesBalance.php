@@ -7,7 +7,7 @@ use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
 
-/** Every entry has its declared lines (at least two) and they sum to zero. */
+/** Every entry has its declared lines (at least two) and balances in value and in every currency. */
 final class EntriesBalance implements Invariant
 {
     public function name(): string
@@ -28,6 +28,19 @@ final class EntriesBalance implements Invariant
         foreach ($rows as $r) {
             yield new Breach($this->name(), $ledger->getKey(), "entry {$r->id} is not balanced", [
                 'entry_id' => $r->id, 'declared_lines' => (int) $r->declared, 'lines' => (int) $r->n, 'sum' => (int) $r->total,
+            ]);
+        }
+
+        $perCurrency = AccountingDb::connection()->table('accounting_lines')
+            ->where('ledger_id', $ledger->getKey())
+            ->groupBy('entry_id', 'currency')
+            ->havingRaw('sum(amount_fx) <> 0')
+            ->select(['entry_id', 'currency'])
+            ->limit(1000)
+            ->get();
+        foreach ($perCurrency as $r) {
+            yield new Breach($this->name(), $ledger->getKey(), "entry {$r->entry_id} does not balance in {$r->currency}", [
+                'entry_id' => $r->entry_id, 'currency' => $r->currency,
             ]);
         }
     }

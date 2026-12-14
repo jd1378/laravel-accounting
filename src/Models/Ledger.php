@@ -13,8 +13,7 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 /**
  * @property string $id
  * @property string $name
- * @property string $currency
- * @property int $currency_scale
+ * @property string $currency functional currency
  * @property string $timezone
  * @property CarbonImmutable|null $starts_on
  */
@@ -30,19 +29,18 @@ class Ledger extends Model
     protected function casts(): array
     {
         return [
-            'currency_scale' => 'integer',
             'starts_on' => 'immutable_date',
         ];
     }
 
     protected static function booted(): void
     {
-        // Scale and timezone give every stored amount and date its meaning;
+        // Currency and timezone give every stored amount and date its meaning;
         // moving the books start would strand history. Fixed once posted to.
         static::updating(function (Ledger $ledger) {
-            if ($ledger->isDirty(['currency', 'currency_scale', 'timezone', 'starts_on'])
+            if ($ledger->isDirty(['currency', 'timezone', 'starts_on'])
                 && $ledger->entries()->exists()) {
-                throw new ImmutableRecord('A ledger with entries keeps its currency, scale, timezone and start date.');
+                throw new ImmutableRecord('A ledger with entries keeps its currency, timezone and start date.');
             }
         });
     }
@@ -71,6 +69,11 @@ class Ledger extends Model
     public function today(): CarbonImmutable
     {
         return CarbonImmutable::now($this->timezone)->startOfDay();
+    }
+
+    public function functionalCurrency(): Currency
+    {
+        return Currency::query()->findOrFail($this->currency);
     }
 
     public function account(string $code): Account

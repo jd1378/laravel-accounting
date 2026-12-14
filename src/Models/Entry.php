@@ -44,6 +44,7 @@ class Entry extends Model
         return [
             'entry_date' => 'immutable_date',
             'line_count' => 'integer',
+            'is_adjustment' => 'boolean',
             'meta' => 'array',
         ];
     }

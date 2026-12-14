@@ -12,6 +12,8 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string $account_id
  * @property int $debit_total
  * @property int $credit_total
+ * @property string $currency
+ * @property int $fx_net
  */
 class PeriodBalance extends Model
 {
@@ -33,6 +35,7 @@ class PeriodBalance extends Model
         return [
             'debit_total' => 'integer',
             'credit_total' => 'integer',
+            'fx_net' => 'integer',
         ];
     }
 

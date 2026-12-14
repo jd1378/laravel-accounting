@@ -20,6 +20,8 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string|null $parent_id
  * @property bool $is_postable
  * @property bool $requires_party
+ * @property string|null $currency only lines in this currency
+ * @property bool $revalue revalued to the closing rate by revalue()
  * @property \Carbon\CarbonImmutable|null $archived_at
  */
 class Account extends Model
@@ -34,6 +36,7 @@ class Account extends Model
     protected $attributes = [
         'is_postable' => true,
         'requires_party' => false,
+        'revalue' => false,
     ];
 
     protected function casts(): array
@@ -42,6 +45,7 @@ class Account extends Model
             'type' => AccountType::class,
             'is_postable' => 'boolean',
             'requires_party' => 'boolean',
+            'revalue' => 'boolean',
             'archived_at' => 'immutable_datetime',
             'meta' => 'array',
         ];
@@ -59,7 +63,7 @@ class Account extends Model
             if ($account->isDirty(['ledger_id', 'code', 'type'])) {
                 throw new ImmutableRecord("Account {$account->getOriginal('code')}: ledger, code and type never change; open a new account.");
             }
-            if ($account->isDirty(['is_postable', 'requires_party']) && $account->lines()->exists()) {
+            if ($account->isDirty(['is_postable', 'requires_party', 'currency']) && $account->lines()->exists()) {
                 throw new ImmutableRecord("Account {$account->code} has lines; its posting rules are fixed.");
             }
         });

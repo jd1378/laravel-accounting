@@ -79,13 +79,17 @@ abstract class TestCase extends Orchestra
 
         $this->freezeAt('2026-03-15 10:00:00');
         $this->accounting = $this->app->make(Accounting::class);
-        $this->ledger = $this->accounting->createLedger('Test books', 'USD', 2, 'UTC');
+        $this->accounting->defineCurrency('USD', 2);
+        $this->accounting->defineCurrency('USDT', 6);
+        $this->accounting->defineCurrency('EUR', 2);
+        $this->ledger = $this->accounting->createLedger('Test books', 'USD', 'UTC');
         $this->accounting->seedChart($this->ledger, [
             ['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false],
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset', 'parent' => '1000'],
             ['code' => '1200', 'name' => 'Receivables', 'type' => 'asset', 'parent' => '1000', 'requires_party' => true],
             ['code' => '2300', 'name' => 'VAT payable', 'type' => 'liability'],
             ['code' => '3000', 'name' => 'Owner equity', 'type' => 'equity'],
+            ['code' => '3900', 'name' => 'Retained earnings', 'type' => 'equity'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
             ['code' => '5000', 'name' => 'Expenses', 'type' => 'expense'],
         ]);

@@ -116,7 +116,7 @@ class PostingTest extends TestCase
 
     public function test_ledgers_are_isolated(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', 2);
+        $other = $this->accounting->createLedger('Other', 'USD');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
@@ -154,7 +154,7 @@ class PostingTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->expectException(\Jd1378\Accounting\Exceptions\ImmutableRecord::class);
-        $this->ledger->update(['currency_scale' => 0]);
+        $this->ledger->update(['timezone' => 'Asia/Tehran']);
     }
 
     public function test_an_account_parent_must_be_a_group_of_the_same_type(): void

@@ -30,15 +30,19 @@ return new class extends Migration
         }
 
         $db->unprepared(<<<'SQL'
+ALTER TABLE accounting_currencies
+  ADD CONSTRAINT accounting_currencies_scale_check CHECK (scale BETWEEN 0 AND 8),
+  ADD CONSTRAINT accounting_currencies_code_check CHECK (code ~ '^[A-Z0-9]{2,10}$');
+
 ALTER TABLE accounting_accounts
   ADD CONSTRAINT accounting_accounts_type_check
   CHECK (type IN ('asset', 'liability', 'equity', 'revenue', 'expense'));
 
 ALTER TABLE accounting_periods
-  ADD CONSTRAINT accounting_periods_status_check CHECK (status IN ('open', 'closed')),
+  ADD CONSTRAINT accounting_periods_status_check CHECK (status IN ('open', 'soft_closed', 'closed')),
   ADD CONSTRAINT accounting_periods_range_check CHECK (ends_on > starts_on),
   ADD CONSTRAINT accounting_periods_closed_check CHECK (
-    (status = 'open' AND closed_at IS NULL AND checksum IS NULL)
+    (status IN ('open', 'soft_closed') AND closed_at IS NULL AND checksum IS NULL)
     OR (status = 'closed' AND closed_at IS NOT NULL AND checksum IS NOT NULL AND entry_count IS NOT NULL)
   );
 
@@ -47,7 +51,9 @@ ALTER TABLE accounting_entries
   ADD CONSTRAINT accounting_entries_not_self_reversal CHECK (reverses_entry_id IS DISTINCT FROM id);
 
 ALTER TABLE accounting_lines
-  ADD CONSTRAINT accounting_lines_amount_check CHECK (amount <> 0);
+  -- A revaluation line moves value without moving foreign units (amount_fx 0);
+  -- a tiny conversion can round to 0 functional. Never both zero.
+  ADD CONSTRAINT accounting_lines_amount_check CHECK (amount <> 0 OR amount_fx <> 0);
 
 -- ---- Append-only ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_purging(ledger text) RETURNS boolean AS $$
@@ -103,10 +109,12 @@ BEGIN
     RAISE EXCEPTION 'accounting: entry date % is outside its period [%, %)', NEW.entry_date, p.starts_on, p.ends_on;
   END IF;
   -- Covers both "its own period is closed" and "a later period is closed":
-  -- nothing is ever written behind the last close.
+  -- nothing is ever written behind the last close. Behind a soft close only
+  -- adjustments may be written.
   IF EXISTS (
     SELECT 1 FROM accounting_periods
-    WHERE ledger_id = NEW.ledger_id AND status = 'closed' AND ends_on > NEW.entry_date
+    WHERE ledger_id = NEW.ledger_id AND ends_on > NEW.entry_date
+      AND (status = 'closed' OR (status = 'soft_closed' AND NOT NEW.is_adjustment))
   ) THEN
     RAISE EXCEPTION 'accounting: % is inside a closed period; post the correction in an open period', NEW.entry_date;
   END IF;
@@ -141,6 +149,10 @@ BEGIN
   IF e.ledger_id IS DISTINCT FROM NEW.ledger_id OR e.entry_date IS DISTINCT FROM NEW.entry_date THEN
     RAISE EXCEPTION 'accounting: line ledger/date must equal its entry''s';
   END IF;
+  IF NEW.currency = (SELECT currency FROM accounting_ledgers WHERE id = NEW.ledger_id)
+     AND NEW.amount <> NEW.amount_fx THEN
+    RAISE EXCEPTION 'accounting: a functional-currency line has amount = amount_fx';
+  END IF;
   -- An entry's lines are written once, with it. Rows of the same statement
   -- processed earlier are visible here, so a bulk insert counts correctly.
   SELECT count(*) INTO n FROM accounting_lines WHERE entry_id = NEW.entry_id;
@@ -154,7 +166,10 @@ BEGIN
     RAISE EXCEPTION 'accounting: % is inside a closed period', NEW.entry_date;
   END IF;
 
-  SELECT ledger_id, is_postable, requires_party INTO a FROM accounting_accounts WHERE id = NEW.account_id;
+  SELECT ledger_id, is_postable, requires_party, currency INTO a FROM accounting_accounts WHERE id = NEW.account_id;
+  IF a.currency IS NOT NULL AND a.currency <> NEW.currency THEN
+    RAISE EXCEPTION 'accounting: account % only takes % lines', NEW.account_id, a.currency;
+  END IF;
   IF a.ledger_id IS DISTINCT FROM NEW.ledger_id THEN
     RAISE EXCEPTION 'accounting: account % belongs to another ledger', NEW.account_id;
   END IF;
@@ -183,6 +198,11 @@ BEGIN
   IF n <> NEW.line_count OR s <> 0 THEN
     RAISE EXCEPTION 'accounting: entry % is not balanced (% of % lines, sum %)', NEW.id, n, NEW.line_count, s;
   END IF;
+  IF EXISTS (
+    SELECT 1 FROM accounting_lines WHERE entry_id = NEW.id GROUP BY currency HAVING sum(amount_fx) <> 0
+  ) THEN
+    RAISE EXCEPTION 'accounting: entry % does not balance in every currency', NEW.id;
+  END IF;
   RETURN NULL;
 END
 $$ LANGUAGE plpgsql;
@@ -200,7 +220,8 @@ BEGIN
     IF NEW.ledger_id <> OLD.ledger_id OR NEW.code <> OLD.code OR NEW.type <> OLD.type THEN
       RAISE EXCEPTION 'accounting: an account''s ledger, code and type never change; open a new account';
     END IF;
-    IF (NEW.is_postable IS DISTINCT FROM OLD.is_postable OR NEW.requires_party IS DISTINCT FROM OLD.requires_party)
+    IF (NEW.is_postable IS DISTINCT FROM OLD.is_postable OR NEW.requires_party IS DISTINCT FROM OLD.requires_party
+        OR NEW.currency IS DISTINCT FROM OLD.currency)
        AND EXISTS (SELECT 1 FROM accounting_lines WHERE account_id = OLD.id) THEN
       RAISE EXCEPTION 'accounting: account % has lines; its posting rules are fixed', OLD.id;
     END IF;
@@ -232,10 +253,10 @@ CREATE TRIGGER accounting_accounts_guard BEFORE INSERT OR UPDATE ON accounting_a
 -- ---- Ledgers -------------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_ledgers_guard() RETURNS trigger AS $$
 BEGIN
-  IF (NEW.currency, NEW.currency_scale, NEW.timezone, NEW.starts_on)
-       IS DISTINCT FROM (OLD.currency, OLD.currency_scale, OLD.timezone, OLD.starts_on)
+  IF (NEW.currency, NEW.timezone, NEW.starts_on)
+       IS DISTINCT FROM (OLD.currency, OLD.timezone, OLD.starts_on)
      AND EXISTS (SELECT 1 FROM accounting_entries WHERE ledger_id = OLD.id) THEN
-    RAISE EXCEPTION 'accounting: a ledger with entries keeps its currency, scale, timezone and start date';
+    RAISE EXCEPTION 'accounting: a ledger with entries keeps its currency, timezone and start date';
   END IF;
   RETURN NEW;
 END
@@ -243,6 +264,19 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER accounting_ledgers_guard BEFORE UPDATE ON accounting_ledgers
   FOR EACH ROW EXECUTE FUNCTION accounting_ledgers_guard();
+
+-- ---- Currencies ----------------------------------------------------------
+CREATE OR REPLACE FUNCTION accounting_currencies_guard() RETURNS trigger AS $$
+BEGIN
+  IF NEW.code <> OLD.code OR NEW.scale <> OLD.scale THEN
+    RAISE EXCEPTION 'accounting: a currency''s code and scale never change';
+  END IF;
+  RETURN NEW;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER accounting_currencies_guard BEFORE UPDATE ON accounting_currencies
+  FOR EACH ROW EXECUTE FUNCTION accounting_currencies_guard();
 
 -- ---- Periods -------------------------------------------------------------
 -- open -> closed is the only transition; a closed period is final.
@@ -256,6 +290,14 @@ BEGIN
   END IF;
   IF OLD.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: period % is closed and final; corrections post into an open period', OLD.key;
+  END IF;
+  -- open <-> soft_closed, and either -> closed. A soft-closed period
+  -- reopens only while no later period is closed.
+  IF NEW.status = 'open' AND OLD.status = 'soft_closed' AND EXISTS (
+    SELECT 1 FROM accounting_periods
+    WHERE ledger_id = OLD.ledger_id AND status = 'closed' AND starts_on > OLD.starts_on
+  ) THEN
+    RAISE EXCEPTION 'accounting: period % cannot reopen behind a closed period', OLD.key;
   END IF;
   IF NEW.ledger_id <> OLD.ledger_id OR NEW.key <> OLD.key OR NEW.fiscal_year <> OLD.fiscal_year
      OR NEW.starts_on <> OLD.starts_on OR NEW.ends_on <> OLD.ends_on THEN
@@ -278,6 +320,7 @@ SQL);
         }
 
         $db->unprepared(<<<'SQL'
+DROP TRIGGER IF EXISTS accounting_currencies_guard ON accounting_currencies;
 DROP TRIGGER IF EXISTS accounting_ledgers_guard ON accounting_ledgers;
 DROP TRIGGER IF EXISTS accounting_periods_guard ON accounting_periods;
 DROP TRIGGER IF EXISTS accounting_accounts_guard ON accounting_accounts;
@@ -295,6 +338,7 @@ DROP FUNCTION IF EXISTS accounting_entries_insert_guard();
 DROP FUNCTION IF EXISTS accounting_refuse_change();
 DROP FUNCTION IF EXISTS accounting_purging(text);
 DROP FUNCTION IF EXISTS accounting_ledgers_guard();
+DROP FUNCTION IF EXISTS accounting_currencies_guard();
 ALTER TABLE accounting_lines DROP CONSTRAINT IF EXISTS accounting_lines_amount_check;
 ALTER TABLE accounting_entries DROP CONSTRAINT IF EXISTS accounting_entries_not_self_reversal;
 ALTER TABLE accounting_entries DROP CONSTRAINT IF EXISTS accounting_entries_line_count_check;

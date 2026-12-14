@@ -23,4 +23,11 @@ interface PeriodCalendar
 
     /** The fiscal year the period belongs to, e.g. "2026". */
     public function fiscalYear(string $key): string;
+
+    /**
+     * Inclusive start and exclusive end of a fiscal year.
+     *
+     * @return array{0: CarbonImmutable, 1: CarbonImmutable}
+     */
+    public function fiscalYearBounds(string $fiscalYear): array;
 }

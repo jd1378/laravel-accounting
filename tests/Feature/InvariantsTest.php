@@ -33,6 +33,8 @@ class InvariantsTest extends TestCase
             'line_no' => 3,
             'account_id' => $this->ledger->account('5000')->getKey(),
             'amount' => 999,
+            'currency' => 'USD',
+            'amount_fx' => 999,
         ]);
 
         if (self::usingPgsql()) {

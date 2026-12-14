@@ -81,7 +81,7 @@ class ReversalTest extends TestCase
 
     public function test_a_reversal_cannot_target_another_ledger(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', 2);
+        $other = $this->accounting->createLedger('Other', 'USD');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],

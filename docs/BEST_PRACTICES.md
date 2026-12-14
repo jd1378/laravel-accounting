@@ -27,7 +27,7 @@ The companion Laravel package in this repository implements most of these rules.
 15. [Inventory valuation and COGS](#15-inventory-valuation-and-cogs)
 16. [Tax and e-invoicing](#16-tax-and-e-invoicing)
 17. [Bank reconciliation](#17-bank-reconciliation)
-18. [Offline clients, sync and devices](#18-offline-clients-sync-and-devices)
+18. [Offline clients and sync: keep them out of the ledger](#18-offline-clients-and-sync-keep-them-out-of-the-ledger)
 19. [Retention, erasure, audit and testing](#19-retention-erasure-audit-and-testing)
 20. [Lessons from the studied system](#20-lessons-from-the-studied-system)
 21. [Checklist](#21-checklist)
@@ -167,11 +167,41 @@ Two different questions hide behind "gross vs net":
 - **Principal vs agent** (the material one, for marketplaces and delivery platforms). If you are the agent, revenue is your **commission**, and the rest is a liability to the merchant. If you are the principal, revenue is the full order value and the platform fee is an expense. This changes reported revenue by an order of magnitude. Decide it per revenue stream, document it, and encode it in the posting rules.
 - **Discount presentation.** Reported revenue is the transaction price, net of discounts. Booking list price to sales plus a separate discounts contra-revenue account is internal detail that preserves information; the studied POS did this. Present the net figure, and do not mix conventions across channels.
 
-### 4.5 Multi-currency (when you need it)
+### 4.5 Multi-currency
 
-- Each ledger has a **functional currency**. A foreign-currency line stores `amount` (functional), `fx_amount`, `fx_currency` and `fx_rate`, frozen at posting.
-- The balance check is on the functional amount. A cross-currency entry (buying USD with EUR) cannot balance per foreign currency unless it goes through a **currency position (clearing) account**. Add one if you want a per-currency balance check.
-- At period end, **monetary** items (cash, receivables, payables in foreign currency) are revalued with **revaluation entries**, not edits. Non-monetary items (inventory, fixed assets, prepayments) stay at the historical rate. **Realized** FX gain or loss is recognized at settlement.
+Decide early. Lines are immutable, so adding currency columns after go-live means rewriting rows your own triggers forbid touching. If the business will ever hold more than one currency (a USDT wallet next to a rial bank account is enough), build the columns in from the start, even if only one currency is used at first.
+
+**Storage.** Each ledger has a **functional currency**; the books balance in it. Every line stores:
+
+- `currency` and `amount_fx`: the signed amount in **that currency's smallest booked unit**;
+- `amount`: its signed value in functional smallest units (equal to `amount_fx` for a functional-currency line).
+
+All of them are integers. The ledger never does decimal arithmetic. A currency registry records each currency's **scale** (USD 2, IRR 0, USDT 6) for display and exports only.
+
+- "Smallest booked unit" is your choice, not the blockchain's. Wei (1e-18 ETH) overflows a 64-bit integer at about 9.2 ETH. Cap scale at 8 (92 billion units of headroom) and round dust off where it enters.
+- Avoid `NUMERIC(36,18)` everywhere "to be safe". It does not remove rounding decisions; it hides them, and every language boundary then needs a decimal type.
+
+**Who converts.** The application, with whatever rate source it trusts (the exchange's fill price, a central-bank rate, a price feed). It posts both amounts. The ledger stays a ledger: no rate table, no rate parsing, no rounding mode. If you want the rate on record for audit, it is derivable from the two amounts, or it goes in the entry's meta.
+
+**Balancing (the trading-account method).** Every entry balances in functional value, **and** in each currency's own units. A conversion cannot balance per currency by itself (100 USDT in, 10,000 cents out), so it nets each currency through a **currency trading account**:
+
+| Line | Currency | Units | Value |
+|---|---|---|---|
+| USDT wallet | USDT | +100.000000 | +100.00 |
+| Cash | USD | -100.00 | -100.00 |
+| Trading | USDT | -100.000000 | -100.00 |
+| Trading | USD | +100.00 | +100.00 |
+
+The trading lines can be added automatically: the ledger sees which currencies do not net to zero and adds the netting lines. The trading account then gives you two things for free:
+
+- its balance **per currency** is your open position in that currency;
+- its **functional** balance is your FX result, realized and unrealized together. Make it a revenue-type "FX gains and losses" account and the result appears in P&L.
+
+**Rounding.** When an entry has no exchange in a currency (its units net to zero), its values must net to zero too. The caller should allocate with largest-remainder. A residue of up to one unit per line can be absorbed onto the trading account as conversion rounding. Anything larger is a typo and MUST be refused: it must not be booked as FX profit.
+
+**Revaluation.** At period end, **monetary** foreign-currency balances (cash, wallets, receivables, payables, user balances) are brought to the closing rate with a revaluation entry: per account, currency and party, a value-only line (units 0) against the trading account. Non-monetary items (inventory, prepayments, fixed assets) stay at historical rates, so mark revaluable accounts explicitly. The application supplies the closing value; the rate stays in application code.
+
+**Realized vs unrealized.** The trading-account method reports them together. Splitting them requires knowing the carrying value of what was settled, i.e. open-item matching (section 14.2). Build that only if your reporting framework requires the split.
 
 ---
 
@@ -380,7 +410,7 @@ Post them against an "opening balance equity" (suspense) account. That account m
 - Back every number with a **unique index** `(ledger_id, number)`. `max(seq)+1` under an advisory lock is not enough: any writer that skips the lock can duplicate a number undetected.
 - **Assign once and store.** Numbers derived on read with `row_number()` shift whenever history changes.
 - **Cost:** gapless numbering serializes all writers of one counter until commit. Keep those transactions short, scope counters narrowly (per tenant and year, not global), and do not hold the counter lock while calling external services.
-- **Offline devices** cannot share a gapless counter. Give each device a code and a per-device sequence (`<tenant, device_code, seq>` unique), and accept that the tenant-wide sequence is not gapless. If the law requires a tenant-wide gapless number, assign it on the server at sync time.
+- **Offline devices** (an application concern, section 18) cannot share a gapless counter. Give each device a code and a per-device sequence (`<tenant, device_code, seq>` unique) for its documents, and accept that the tenant-wide document sequence is not gapless. If the law requires a tenant-wide gapless number, assign it on the server when the document arrives.
 - **Date-ordered numbering.** Some statutory journals (France's FEC, Germany's GoBD and other daily-book rules) require entry numbers in **date order**. Numbers assigned at posting are out of date order whenever an entry is backdated. A common practice is a **temporary** number at posting and a **permanent**, date-ordered number assigned when the period is finalized. Store both if your jurisdiction needs it.
 - **Voids.** An invoice that was never delivered or transmitted may be voided: it keeps its number, gets status `void` and a reversing entry. Once an invoice has been issued (and always under e-invoicing regimes), corrections are **separate documents with their own numbers**: credit notes, sales returns, corrective invoices or cancellation submissions referencing the original. Never delete or renumber.
 
@@ -569,13 +599,14 @@ Inventory is a subledger with quantities. Its value MUST reconcile with the inve
 
 ---
 
-## 18. Offline clients, sync and devices
+## 18. Offline clients and sync: keep them out of the ledger
 
-- **The server is the authority on the journal.** Devices may record source documents offline (sales, counts, expenses), but entries SHOULD be produced by the server from those documents, so posting rules live in one place. Where devices do write entries, treat them as **permanent records**: an identical replay is a no-op, a different version of the same id is refused, and a deletion (tombstone) is refused. The studied system implemented exactly these semantics.
-- **Never apply last-writer-wins to journal rows.** LWW is fine for master data (account names, party phone numbers) and never for amounts.
-- **Do not trust device totals.** Recompute expected cash on the server from the recorded sales and cash moves, and post the difference from that.
-- **Device identity:** each install gets a server-issued code (never reused within the tenant), used in device-local document numbers (section 9).
-- **Device clocks lie.** Take the accounting date from the business day the user selected, bounded by server rules. Never use the device's timestamp to date a tax document without bounds.
+The accounting module SHOULD know nothing about devices, clocks, sync envelopes or conflict resolution. That complexity belongs to the application's sync layer. Mixing it into the ledger couples the most correctness-critical code to the most change-prone code.
+
+- **Clients send source documents** (a sale, a stock count, an expense) through the sync layer. The **server** turns documents into entries, through the one posting API. Posting rules then live in one place.
+- **Idempotency bridges the two.** The document's id (minted on the client) is the entry's source key, so a re-synced document cannot post twice.
+- **Validate at the boundary.** Do not trust device-computed totals (expected cash, day totals) or device clocks. Recompute from the documents, and take the accounting date from the business day the user chose, bounded by server rules.
+- **Device-local document numbering** (section 9) is an application concern too. The ledger's own entry numbers are assigned on the server.
 
 ---
 
@@ -625,12 +656,44 @@ Most jurisdictions require books to be kept for 5 to 10 years. Erasure requests 
 | One transaction-scoped purge flag | Erasure possible without weakening permanence |
 | Exports fail rather than truncate | No silently partial data |
 
+### The widely cited StackOverflow model
+
+Two StackOverflow threads are often used as a blueprint: [Relational Data Model for Double-Entry Accounting](https://stackoverflow.com/questions/59432964) (accepted answer by PerformanceDBA, 2019) and its follow-up [Report from Double Entry Accounting](https://stackoverflow.com/questions/59521817). The model covers a small "House" (a community bank, cooperative or casino) with a General Ledger plus one external Account per customer:
+
+- `LedgerTransaction (LedgerNo = credit leg, LedgerNo_Dr = debit leg, Amount)` for internal moves;
+- `AccountTransaction (LedgerNo, XactTypeCode Cr/Dr, XactTypeCode_Ext, AccountNo, Amount)`, where the Cr/Dr code applies to the ledger leg and the customer account takes the other side;
+- monthly `AccountStatement` and weekly `LedgerStatement` rows with stored closing balances;
+- all writes through stored procedures.
+
+**Worth taking:**
+
+- **One business transaction is one atomic article.** The answer's argument against "two independent rows that must both exist" is sound. This guide's header + lines entry, balanced at commit, keeps the atomicity while allowing compound entries.
+- **Validate before the verb, and write only through one API.** This guide's single writer (section 7).
+- **Stable, meaningful ledger numbers** and **posting only to leaf accounts** (section 3).
+- **Stored statements are published figures.** A statement sent to a customer, or a closed month, is audited, so what it said must be kept. That is this guide's period certificate (section 8.4).
+- **Month end is a back-end batch job,** never a button in the UI. A "batch" table is acceptable only as job utility (restart points, parallelism), never as accounting data.
+
+**Where it falls short:**
+
+- **Compound events do not fit one pair.** Withdrawal plus fee becomes several separate business transactions, and so does any sale with tax or discount. Nothing ties them together atomically.
+- **Credit or debit is decided by a list of transaction types** (`IN ('AC','Dp')`). A new type silently counts as a debit. Derive the side from the Cr/Dr code instead.
+- **Statements cut by timestamp, with no lock.** Rows are stamped with the transaction's *start* time (`NOW()` in PostgreSQL, `GETDATE()` at statement start elsewhere). A transaction that starts before the cut-off and commits after the statement was computed is missing from that statement. It is also excluded from every later total, which only counts rows after the cut-off, so it is lost. Stored balances are safe only with a close lock (section 8.2) and nothing writable behind the close (section 8.3).
+- **Classification slips.** The example ledger labels `HouseCash` a liability. Cash the business holds is an asset; what it owes customers is the customer accounts.
+- **Out of scope for the answer, but needed in production:** idempotency keys for external events (a retried payment callback must not credit twice), append-only enforcement, period locks, tenancy, and a representation of currency exchange (rows that merely carry a currency cannot express a conversion; section 4.5).
+- **Porting the procedures to PostgreSQL has traps:**
+  - `COMMIT` is illegal inside a PL/pgSQL block that has an `EXCEPTION` handler;
+  - an explicitly opened cursor is closed by `COMMIT` (only `FOR`-loop cursors survive);
+  - `SELECT ... INTO` without `ORDER BY ... LIMIT 1` takes an arbitrary row, for example an arbitrary old statement as the opening balance;
+  - procedures are not `SECURITY DEFINER` by default, so with "only SELECT granted" the procedures themselves cannot write;
+  - `BEFORE INSERT OR UPDATE` validation triggers allow updates. Append-only needs triggers that refuse `UPDATE` and `DELETE`.
+- The thread's second answer (two rows per transaction, `REAL` amounts) stores money as floating point: do not use it.
+
 ---
 
 ## 21. Checklist
 
 **Model**
-- [ ] Header + lines with signed integer amounts in minor units; currency and scale on the ledger
+- [ ] Header + lines with signed integer amounts in smallest units; functional currency on the ledger; currency + units + value on each line (section 4.5)
 - [ ] Accounting date (`DATE`) and recorded time stored separately; period FK with `[start, end)` bounds
 - [ ] Party dimension on lines; control accounts require it
 - [ ] Group vs postable accounts; code, type and ledger immutable; archive instead of delete

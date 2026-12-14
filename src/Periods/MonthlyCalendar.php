@@ -38,6 +38,16 @@ final class MonthlyCalendar implements PeriodCalendar
         return (string) ($m >= $this->fiscalYearStartMonth ? $y : $y - 1);
     }
 
+    public function fiscalYearBounds(string $fiscalYear): array
+    {
+        if (! preg_match('/^\d{4}$/', $fiscalYear)) {
+            throw new InvalidArgumentException("Not a fiscal year: {$fiscalYear}");
+        }
+        $start = CarbonImmutable::create((int) $fiscalYear, $this->fiscalYearStartMonth, 1, 0, 0, 0, 'UTC');
+
+        return [$start, $start->addMonthsNoOverflow(12)];
+    }
+
     /** @return array{0: int, 1: int} */
     private function parse(string $key): array
     {

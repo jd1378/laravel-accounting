@@ -42,10 +42,11 @@ final class PeriodManager
     }
 
     /**
-     * The open period of $date for a ledger already locked by lockForPosting().
-     * Refuses a date before the books start or behind any close.
+     * The period of $date for a ledger already locked by lockForPosting().
+     * Refuses a date before the books start or behind a hard close; behind a
+     * soft close, only an adjustment passes.
      */
-    public function periodForPosting(Ledger $locked, CarbonImmutable $date): Period
+    public function periodForPosting(Ledger $locked, CarbonImmutable $date, bool $adjustment = false): Period
     {
         $day = $date->toDateString();
         // Accounting dates are calendar dates: compare Y-m-d strings, never
@@ -56,13 +57,22 @@ final class PeriodManager
         if ($this->closedThrough($locked) > $day) {
             throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }
+        if (! $adjustment && $this->lockedThrough($locked) > $day) {
+            throw new PeriodClosed("{$day} is inside a soft-closed period; only adjustments may post there.");
+        }
 
         $period = $this->ensure($locked, $this->calendar->key($date));
-        if ($period->isClosed()) {
+        if ($period->isClosed() || ($period->isSoftClosed() && ! $adjustment)) {
             throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }
 
         return $period;
+    }
+
+    /** Whether an ordinary (non-adjustment) entry may be dated $day. */
+    public function isOpenOn(Ledger $ledger, string $day): bool
+    {
+        return $this->lockedThrough($ledger) <= $day;
     }
 
     /**
@@ -113,15 +123,99 @@ final class PeriodManager
             ->firstOrFail();
     }
 
-    /** The exclusive end date of the latest closed period, or '' if none. */
+    /** The exclusive end date of the latest hard-closed period, or '' if none. */
     public function closedThrough(Ledger $ledger): string
+    {
+        return $this->endOfLatest($ledger, [PeriodStatus::Closed]);
+    }
+
+    /** The exclusive end date of the latest soft- or hard-closed period, or ''. */
+    public function lockedThrough(Ledger $ledger): string
+    {
+        return $this->endOfLatest($ledger, [PeriodStatus::SoftClosed, PeriodStatus::Closed]);
+    }
+
+    /** @param  list<PeriodStatus>  $statuses */
+    private function endOfLatest(Ledger $ledger, array $statuses): string
     {
         $end = Period::query()
             ->where('ledger_id', $ledger->getKey())
-            ->where('status', PeriodStatus::Closed->value)
+            ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $statuses))
             ->max('ends_on');
 
         return $end === null ? '' : substr((string) $end, 0, 10);
+    }
+
+    /**
+     * Soft close: ordinary postings are refused, adjustments (accruals,
+     * revaluation, audit adjustments, the year-end close) still post.
+     * Reversible with reopen(). Idempotent.
+     */
+    public function softClose(Ledger $ledger, string $key): Period
+    {
+        return AccountingDb::connection()->transaction(function () use ($ledger, $key) {
+            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $period = $this->ensure($ledger, $key);
+            if ($period->status !== PeriodStatus::Open) {
+                return $period;
+            }
+            $this->assertEnded($ledger, $period);
+            $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open], 'Soft-close');
+
+            $period->forceFill(['status' => PeriodStatus::SoftClosed, 'soft_closed_at' => CarbonImmutable::now()])->save();
+
+            return $period;
+        });
+    }
+
+    /** Reopen a soft-closed period (refused once it, or a later one, is hard-closed). */
+    public function reopen(Ledger $ledger, string $key): Period
+    {
+        return AccountingDb::connection()->transaction(function () use ($ledger, $key) {
+            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $period = $this->ensure($ledger, $key);
+            if ($period->status === PeriodStatus::Open) {
+                return $period;
+            }
+            if ($period->isClosed() || $this->closedThrough($ledger) > $period->starts_on->toDateString()) {
+                throw new PeriodNotClosable("Period {$key} is behind a hard close and cannot reopen.");
+            }
+            // Later soft-closed periods reopen too: a soft close never sits
+            // after an open period.
+            Period::query()
+                ->where('ledger_id', $ledger->getKey())
+                ->where('status', PeriodStatus::SoftClosed->value)
+                ->where('starts_on', '>=', $period->starts_on->toDateString())
+                ->get()
+                ->each(fn (Period $p) => $p->forceFill(['status' => PeriodStatus::Open, 'soft_closed_at' => null])->save());
+
+            return $period->refresh();
+        });
+    }
+
+    private function assertEnded(Ledger $ledger, Period $period): void
+    {
+        if (! config('accounting.periods.allow_early_close', false)
+            && $ledger->today()->toDateString() < $period->ends_on->toDateString()) {
+            throw new PeriodNotClosable("Period {$period->key} has not ended yet.");
+        }
+    }
+
+    /** @param  list<PeriodStatus>  $blocking */
+    private function assertNoEarlier(Ledger $ledger, Period $period, array $blocking, string $verb): void
+    {
+        if (! config('accounting.periods.sequential_close', true)) {
+            return;
+        }
+        $earlier = Period::query()
+            ->where('ledger_id', $ledger->getKey())
+            ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $blocking))
+            ->where('starts_on', '<', $period->starts_on->toDateString())
+            ->orderBy('starts_on')
+            ->value('key');
+        if ($earlier !== null) {
+            throw new PeriodNotClosable("{$verb} {$earlier} before {$period->key}.");
+        }
     }
 
     /**
@@ -139,31 +233,20 @@ final class PeriodManager
                 return $period;
             }
 
-            if (! config('accounting.periods.allow_early_close', false)
-                && $ledger->today()->toDateString() < $period->ends_on->toDateString()) {
-                throw new PeriodNotClosable("Period {$key} has not ended yet.");
-            }
-
-            if (config('accounting.periods.sequential_close', true)) {
-                $earlierOpen = Period::query()
-                    ->where('ledger_id', $ledger->getKey())
-                    ->where('status', PeriodStatus::Open->value)
-                    ->where('starts_on', '<', $period->starts_on->toDateString())
-                    ->orderBy('starts_on')
-                    ->value('key');
-                if ($earlierOpen !== null) {
-                    throw new PeriodNotClosable("Close {$earlierOpen} before {$key}.");
-                }
-            }
+            $this->assertEnded($ledger, $period);
+            $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open, PeriodStatus::SoftClosed], 'Close');
 
             $certificate = $this->certify($period);
 
-            foreach ($certificate->totals as $accountId => [$debit, $credit]) {
+            foreach ($certificate->totals as $key2 => [$debit, $credit, $fxNet]) {
+                [$accountId, $currency] = explode('|', $key2, 2);
                 PeriodBalance::query()->insert([
                     'period_id' => $period->getKey(),
                     'account_id' => $accountId,
+                    'currency' => $currency,
                     'debit_total' => $debit,
                     'credit_total' => $credit,
+                    'fx_net' => $fxNet,
                 ]);
             }
 
@@ -189,16 +272,16 @@ final class PeriodManager
         $rows = AccountingDb::connection()->table('accounting_lines as l')
             ->join('accounting_entries as e', 'e.id', '=', 'l.entry_id')
             ->where('e.period_id', $period->getKey())
-            ->groupBy('l.account_id')
-            ->orderBy('l.account_id')
-            ->selectRaw('l.account_id as account_id')
+            ->groupBy('l.account_id', 'l.currency')
+            ->selectRaw('l.account_id as account_id, l.currency as currency')
             ->selectRaw('coalesce(sum(case when l.amount > 0 then l.amount else 0 end), 0) as debit')
             ->selectRaw('coalesce(sum(case when l.amount < 0 then -l.amount else 0 end), 0) as credit')
+            ->selectRaw('coalesce(sum(l.amount_fx), 0) as fx_net')
             ->get();
 
         $totals = [];
         foreach ($rows as $r) {
-            $totals[(string) $r->account_id] = [Ints::fromDb($r->debit), Ints::fromDb($r->credit)];
+            $totals["{$r->account_id}|{$r->currency}"] = [Ints::fromDb($r->debit), Ints::fromDb($r->credit), Ints::fromDb($r->fx_net)];
         }
 
         $entryCount = AccountingDb::connection()->table('accounting_entries')
