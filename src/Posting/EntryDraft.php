@@ -204,6 +204,10 @@ final class EntryDraft
         if ($party !== null && ! $party->exists) {
             throw new InvalidArgumentException('A party must be a saved model.');
         }
+        if ($party !== null && str_contains($party->getMorphClass(), ':')) {
+            // Party balances are keyed "type:id"; a colon in the type would make two parties share a key.
+            throw new InvalidArgumentException("A party's morph type cannot contain ':' (got {$party->getMorphClass()}).");
+        }
 
         $this->lines[] = new DraftLine(
             $account instanceof Account ? $account->code : $account,

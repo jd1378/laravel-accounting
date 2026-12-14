@@ -28,13 +28,21 @@ use Jd1378\Accounting\Posting\Poster;
  * "Withdrawals pending"): a hold is money the business owes someone. Mark
  * `from` never_negative so a hold can never exceed what the user has. Settle and release share one
  * idempotency key, so a hold ends exactly once: the database refuses the
- * second outcome, even when two requests race.
+ * second outcome, even when two requests race. If that outcome is later
+ * reversed, the hold is open again and can end once more. A reversed hold
+ * cannot end at all.
  */
 final class Holds
 {
     public const PLACE = 'hold';
 
     public const END = 'hold_end';
+
+    public const HELD = 'held';
+
+    public const ENDED = 'ended';
+
+    public const REVERSED = 'reversed';
 
     public function __construct(private readonly Poster $poster, private readonly Ledger $ledger)
     {
@@ -68,7 +76,7 @@ final class Holds
         [$hold, $line] = $this->held($source);
         $paid = $paidFrom instanceof Account ? $paidFrom : $this->ledger->account($paidFrom);
 
-        return $this->end($source, EntryDraft::for($source, self::END, $this->ledger->today(), $description ?? 'Hold settled')
+        return $this->end($source, EntryDraft::for($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold settled')
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
             ->decrease($paid, $line['amount'], null, $line['currency'], $line['base'], 'Settled'), 'released');
     }
@@ -78,19 +86,52 @@ final class Holds
     {
         [, $line] = $this->held($source);
 
-        return $this->end($source, EntryDraft::for($source, self::END, $this->ledger->today(), $description ?? 'Hold released')
+        return $this->end($source, EntryDraft::for($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold released')
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released')
             ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'), 'settled');
     }
 
-    /** 'held', 'ended' (settled or released) or null when no hold was placed. */
+    /** HELD, ENDED (settled or released), REVERSED (the hold itself was reversed), or null when none was placed. */
     public function status(Model $source): ?string
     {
-        if ($this->entry($source, self::END) !== null) {
-            return 'ended';
+        $hold = $this->entry($source, self::PLACE);
+        if ($hold === null) {
+            return null;
+        }
+        if ($hold->reversal()->exists()) {
+            return self::REVERSED;
         }
 
-        return $this->entry($source, self::PLACE) === null ? null : 'held';
+        return $this->ends($source)->contains(fn (Entry $e) => ! $e->reversal()->exists()) ? self::ENDED : self::HELD;
+    }
+
+    /**
+     * 'hold_end' for the first outcome; after an outcome was reversed,
+     * 'hold_end:2', ':3'... Two racing outcomes compute the same purpose, so
+     * the idempotency key still lets only one of them through.
+     */
+    private function endPurpose(Model $source): string
+    {
+        $ends = $this->ends($source);
+        $open = $ends->first(fn (Entry $e) => ! $e->reversal()->exists());
+        if ($open !== null) {
+            return $open->purpose; // a retry of the outcome that stands
+        }
+
+        return $ends->isEmpty() ? self::END : self::END.':'.($ends->count() + 1);
+    }
+
+    /** @return \Illuminate\Support\Collection<int, Entry> */
+    private function ends(Model $source)
+    {
+        return Entry::query()
+            ->where('ledger_id', $this->ledger->getKey())
+            ->where('source_type', $source->getMorphClass())
+            ->where('source_id', (string) $source->getKey())
+            ->orderBy('created_at')->orderBy('id')
+            ->get()
+            ->filter(fn (Entry $e) => $e->purpose === self::END || str_starts_with($e->purpose, self::END.':'))
+            ->values();
     }
 
     private function end(Model $source, EntryDraft $draft, string $other): Entry
@@ -106,6 +147,9 @@ final class Holds
     private function held(Model $source): array
     {
         $hold = $this->entry($source, self::PLACE) ?? throw new InvalidEntry('No hold was placed for this document.');
+        if ($hold->reversal()->exists()) {
+            throw new InvalidEntry('This hold was reversed; there is nothing held to settle or release.');
+        }
         $t = $hold->transfers()->firstOrFail();
         // Liabilities: placing the hold debited `from` and credited `heldIn`.
         $from = Account::query()->findOrFail($t->debit_account_id);

@@ -61,6 +61,6 @@ final class Allocation
             $parts[$key] = $parts[$key]->plus(1);
         }
 
-        return array_map(fn (BigInteger $p) => $sign * $p->toInt(), $parts);
+        return array_map(fn (BigInteger $p) => $p->multipliedBy($sign)->toInt(), $parts);
     }
 }

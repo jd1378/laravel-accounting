@@ -147,6 +147,71 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete());
     }
 
+    public function test_a_closed_period_certificate_cannot_be_forged(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 500, '2026-01-10'));
+        $closed = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $cash = $this->ledger->account('1100')->getKey();
+
+        // An extra certificate row would roll forward into every balance.
+        $this->assertRefused(fn () => DB::table('accounting_period_balances')->insert([
+            'period_id' => $closed->getKey(), 'account_id' => $cash, 'currency' => 'USD', 'party_key' => 'x:1',
+            'net_amount' => 1_000_000, 'base_debit' => 1_000_000, 'base_credit' => 0,
+        ]), 'certificate row added to a closed period');
+
+        // Closing by hand without a matching certificate would drop the period's rows from balances.
+        $this->accounting->post($this->ledger, $this->sale('S2', 300, '2026-02-10'));
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $feb)
+            ->update(['status' => 'closed', 'checksum' => str_repeat('0', 64), 'entry_count' => 1, 'closed_at' => now()]),
+            'closed without a certificate');
+        $this->assertRefused(fn () => DB::table('accounting_periods')->insert([
+            'id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(), 'key' => '2026-09', 'fiscal_year' => '2026',
+            'starts_on' => '2026-09-01', 'ends_before' => '2026-10-01', 'status' => 'closed',
+        ]), 'period created closed');
+
+        $this->assertSame(800, $this->bal('1100'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+        $this->assertSame(800, $this->bal('1100'));
+    }
+
+    public function test_a_stale_snapshot_cannot_overdraw_a_wallet(): void
+    {
+        config(['accounting.numbering.enabled' => false]);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('2150', 100, $this->customer));
+        $withdraw = fn (string $ref) => EntryDraft::forRef('wd', $ref, 'withdraw', '2026-03-11', 'Withdraw')
+            ->decrease('2150', 100, $this->customer)->decrease('1100', 100);
+        $this->accounting->post($this->ledger, $withdraw('warm'));     // creates the lock row
+        $this->accounting->reverse(\Jd1378\Accounting\Models\Entry::query()->where('source_id', 'warm')->firstOrFail(), 'warm-up');
+
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        DB::select('select 1 from accounting_ledgers limit 1');          // the snapshot starts here
+
+        // Another session withdraws the whole balance and commits.
+        $cfg = config('database.connections.pgsql');
+        $other = new \PDO("pgsql:host={$cfg['host']};port={$cfg['port']};dbname={$cfg['database']}", $cfg['username'], $cfg['password'],
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+        $account = $this->ledger->account('2150')->getKey();
+        $key = $this->customer->getMorphClass().':'.$this->customer->getKey();
+        $other->exec("update accounting_balance_locks set version = version + 1
+            where account_id = '{$account}' and currency = 'USD' and party_key = '{$key}'");
+
+        try {
+            $this->accounting->post($this->ledger, $withdraw('late'));
+            $this->fail('posted from a stale snapshot');
+        } catch (\Illuminate\Database\DeadlockException $e) {
+            // SQLSTATE 40001: the caller retries the transaction, as for a deadlock.
+            $this->assertStringContainsString('40001', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
     public function test_identities_are_frozen(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1'));

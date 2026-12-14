@@ -68,6 +68,7 @@ final class PeriodEnd
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('s.ledger_id', $ledger->getKey())
             ->where('a.revaluable', true)
+            ->where('a.code', '<>', $exchange)
             ->where('s.currency', '<>', $ledger->base_currency)
             ->where('s.entry_date', '<=', $day)
             ->groupBy('s.account_id', 'a.code', 's.currency', 's.party_type', 's.party_id')
@@ -124,17 +125,21 @@ final class PeriodEnd
         [$start, $end] = $this->calendar->fiscalYearBounds($fiscalYear);
         $endDay = $end->toDateString();
 
-        $earlier = AccountingDb::connection()->table('accounting_transfer_sides as s')
+        // Years close in order: anything still on revenue or expense accounts
+        // from before this year belongs to an earlier, unclosed year. (A year
+        // with nothing to close, e.g. an idle one, needs no closing entry.)
+        $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('s.ledger_id', $ledger->getKey())
             ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
             ->where('s.entry_date', '<', $start->toDateString())
+            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
+            ->havingRaw('sum(s.base_amount) <> 0')
+            ->selectRaw('1')
             ->exists();
-        $previous = (string) ((int) $fiscalYear - 1);
-        if ($earlier && ! Entry::query()->where('ledger_id', $ledger->getKey())
-            ->where('source_type', Poster::FISCAL_YEAR_SOURCE)
-            ->where('source_id', "{$ledger->getKey()}:{$previous}")->exists()) {
-            throw new InvalidEntry("Close fiscal year {$previous} before {$fiscalYear}.");
+        if ($unclosed) {
+            $previous = (string) ((int) $fiscalYear - 1);
+            throw new InvalidEntry("Close fiscal year {$previous} (and any earlier year) before {$fiscalYear}.");
         }
         $lastDay = $end->subDay()->toDateString();
 

@@ -170,6 +170,14 @@ class MultiCurrencyTest extends TestCase
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
     }
 
+    public function test_a_revaluable_exchange_account_is_refused(): void
+    {
+        $this->ledger->account('7900')->update(['revaluable' => true]);
+
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+    }
+
     public function test_mixed_currencies_need_an_exchange_account(): void
     {
         config(['accounting.exchange.account' => null]);

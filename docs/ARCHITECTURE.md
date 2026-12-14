@@ -61,7 +61,7 @@ The fingerprint is taken over the lines as written (direction, account, currency
 
 **One vocabulary everywhere.** `amount` always means "how much of this row's `currency`"; `base_amount` always means "its effect on the books in the ledger's base currency". The draft API uses the same pair (`increase($code, $amount, currency:, baseAmount:)`), and `Balance` returns both.
 
-Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.
+Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Party balances are keyed `type:id`, so a party's morph type may not contain `:`. Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.
 
 ## Rule -> implementation
 
@@ -83,7 +83,7 @@ Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Polymo
 | Close lock protocol (8.2) | ledger `FOR SHARE` in `lockForPosting`, `FOR UPDATE` in `close` | entry guard takes ledger `FOR SHARE` | n/a |
 | Nothing behind the last close (8.3) | `periodForPosting` | entry and transfer guards | `ClosedPeriodsUnchanged` |
 | Close readiness (8.5) | ended + sequential (config) | closed period frozen | n/a |
-| Certificate (8.4) | `PeriodManager::certify` (one function) | `period_balances` append-only | `ClosedPeriodsUnchanged` |
+| Certificate (8.4) | `PeriodManager::certify` (one function) | `period_balances` append-only, no rows added to a closed period; closing (open -> closed) is refused unless the entry count and certificate rows equal what the period's transfers sum to; periods are created open | `ClosedPeriodsUnchanged` |
 | Gapless numbering (9) | `SequenceAllocator` row lock, in-transaction only | unique `(ledger_id, number)` | `NumbersAreGapless` |
 | Dates are dates (5.2) | `Y-m-d` strings; entries written via query builder | `date` columns; transfer date = entry date by FK | `TransfersMatchTheirAccounts` |
 | Books start, future cap (5.4) | `periodForPosting`, `Poster::validate` | entry guard (start) | n/a |
@@ -96,9 +96,9 @@ Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Polymo
 
 **An account cannot go both up and down in one entry** (per currency and party). Otherwise the pairing could produce a transfer from an account to itself, and "up 100, down 40" is almost always a mistake for "up 60". Net it, or post two entries.
 
-**Never-negative, without a stored balance.** A posting that decreases a `never_negative` balance claims and locks one `accounting_balance_locks` row per (account, currency, party), in sorted order, after the ledger, counter and period locks. It writes, then derives the balance (which now includes itself and every committed entry) and throws `InsufficientBalance` if it is below zero; the transaction rolls back. Different users never wait for each other. Reversals and internal entries skip the limit on purpose (BEST_PRACTICES 12); `NeverNegativeBalances` reports the result.
+**Never-negative, without a stored balance.** A posting that decreases a `never_negative` balance claims and locks one `accounting_balance_locks` row per (account, currency, party), in sorted order, after the ledger, counter and period locks. It writes, then derives the balance (which now includes itself and every committed entry) and throws `InsufficientBalance` if it is below zero; the transaction rolls back. Different users never wait for each other. The lock is an `UPDATE` of the row (a version bump), not `SELECT ... FOR UPDATE`: under REPEATABLE READ a withdrawal that committed after this transaction's snapshot then raises a serialization failure (Laravel: `DeadlockException`, retry) instead of letting the check read a stale balance. Rows without a party are their own balance, separate from each party's. Reversals and internal entries skip the limit on purpose (BEST_PRACTICES 12); `NeverNegativeBalances` reports the result.
 
-**Holds are entries.** `Holds` is a thin helper: place = liability to liability (user balance to pending), settle = pending and the paying asset both down, release = back. Settle and release share the purpose `hold_end`, so the unique idempotency key makes them mutually exclusive; the loser gets `InvalidEntry`. Only liability accounts take holds (money owed to someone).
+**Holds are entries.** `Holds` is a thin helper: place = liability to liability (user balance to pending), settle = pending and the paying asset both down, release = back. Settle and release share the purpose `hold_end`, so the unique idempotency key makes them mutually exclusive; the loser gets `InvalidEntry`. Only liability accounts take holds (money owed to someone). A reversed hold cannot end (`status()` says `reversed`). If an outcome is reversed (the chain transaction failed), the hold is open again and its next outcome takes the purpose `hold_end:2`, `:3`...; racing outcomes still compute the same key, so only one wins.
 
 **Row locks, not advisory locks.** Posting share-locks the ledger row; closing locks it for update. This is portable across drivers (MySQL `LOCK IN SHARE MODE`; SQLite serializes writers anyway), visible in `pg_locks`, and free of hash collisions. The cost: a close waits for in-flight postings of that ledger, and a ledger row cannot be updated (renamed) while postings run. Both are acceptable.
 
@@ -110,7 +110,7 @@ Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Polymo
 
 **Lock order: ledger, counter, period, balance locks.** Posting share-locks the ledger, then takes the number counter, then reads or creates the period row, then the balance locks. Pre-create period rows with `Accounting::preparePeriods()` from a scheduled job. Then postings only read period rows, and two transactions that each post into several new periods cannot deadlock on each other's uncommitted period rows. Two transactions that post into two fiscal years in opposite orders can still deadlock on the counters; Laravel raises `DeadlockException`, and the caller retries.
 
-**READ COMMITTED is required** for the idempotency race path. After a unique violation the poster re-reads the winning entry. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction) the winner is invisible to the snapshot, so the original `UniqueConstraintViolationException` is rethrown and the caller must retry the transaction.
+**READ COMMITTED is recommended.** Under REPEATABLE READ the never-negative check stays correct but turns concurrent withdrawals into serialization failures to retry. And READ COMMITTED is required for the idempotency race path. After a unique violation the poster re-reads the winning entry. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction) the winner is invisible to the snapshot, so the original `UniqueConstraintViolationException` is rethrown and the caller must retry the transaction.
 
 **Soft close, then hard close.** `softClosePeriod()` stops ordinary postings while drafts marked `->asAdjustingEntry()` (accruals, audit adjustments, revaluation, the year-end close) still post. `reopenPeriod()` undoes a soft close; it also reopens later soft-closed periods, so a soft close never sits after an open period. `hardClosePeriod()` is final and certifies. `postYearEndClose()` only posts the closing entry; it locks no period. The usual cadence: soft-close each month a few days after it ends, revalue, then hard-close once the year's audit is done. Who may post adjustments is your application's authorization decision.
 
@@ -121,7 +121,7 @@ Ids are ULIDs (sortable, safe to expose); transfers use a big integer id. Polymo
 **Typos never become exchange results.** Before any exchange line is added, the caller's lines must balance in base amounts (within 1 per foreign line), and unbalanced amounts must span at least two currencies (an exchange). A realized difference at settlement goes on an explicit `->exchangeGain()` / `->exchangeLoss()`. The exchange account must be postable, take every currency, need no party and allow negative balances; that is checked when it is first used.
 
 **Revaluation and year-end close are re-runnable and locked.** Each run reads balances and posts under the ledger's exclusive lock, so nothing lands in between. It posts only what is still left (a supplementary entry with purpose `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left. A retry or a late adjustment is therefore handled without conflicts. Further rules:
-- years close in order;
+- years close in order: a year is refused while revenue or expense rows dated before it still sum to non-zero (a year with nothing to close needs no closing entry);
 - a year-end close is never reversed (post the adjustment and re-run `postYearEndClose()`);
 - a revaluation cannot be dated before an existing one;
 - the income statement leaves out entries whose source is a fiscal-year close;

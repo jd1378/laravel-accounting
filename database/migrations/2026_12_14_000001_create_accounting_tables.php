@@ -283,6 +283,7 @@ SQL);
             $t->ulid('account_id');
             $t->string('currency', 10);
             $t->string('party_key', 170)->default('');
+            $t->unsignedBigInteger('version')->default(0);
 
             $t->primary(['account_id', 'currency', 'party_key']);
             $t->foreign('account_id')->references('id')->on('accounting_accounts')->restrictOnDelete();

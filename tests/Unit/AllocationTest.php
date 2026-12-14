@@ -29,6 +29,7 @@ class AllocationTest extends TestCase
     {
         $parts = Allocation::split(PHP_INT_MAX, [PHP_INT_MAX, 1]);
         $this->assertSame(PHP_INT_MAX, array_sum($parts));
+        $this->assertSame([PHP_INT_MIN], Allocation::split(PHP_INT_MIN, [1]));
     }
 
     public function test_weights_must_be_usable(): void

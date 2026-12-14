@@ -137,6 +137,17 @@ class PostingTest extends TestCase
         $this->accounting->post($this->ledger->fresh(), $this->sale('S3', 100, '2026-02-28'));
     }
 
+    public function test_a_party_type_with_a_colon_is_refused(): void
+    {
+        \Illuminate\Database\Eloquent\Relations\Relation::morphMap(['crm:customer' => \Jd1378\Accounting\Tests\Fixtures\Customer::class]);
+        try {
+            $this->expectException(InvalidArgumentException::class);
+            EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'x')->increase('1200', 5, $this->customer);
+        } finally {
+            \Illuminate\Database\Eloquent\Relations\Relation::morphMap([], false);
+        }
+    }
+
     public function test_amounts_are_positive(): void
     {
         $this->expectException(InvalidArgumentException::class);

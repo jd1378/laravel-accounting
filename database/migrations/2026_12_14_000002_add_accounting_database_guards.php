@@ -120,7 +120,9 @@ CREATE OR REPLACE FUNCTION accounting_transfer_side_ok(acct text, ledger text, c
 DECLARE
   a record;
 BEGIN
-  SELECT is_postable, parties, fixed_currency INTO a FROM accounting_accounts WHERE id = acct AND ledger_id = ledger;
+  -- FOR SHARE: a concurrent change of the account's rules (allowed only
+  -- while it has no transfers) waits for this insert, and vice versa.
+  SELECT is_postable, parties, fixed_currency INTO a FROM accounting_accounts WHERE id = acct AND ledger_id = ledger FOR SHARE;
   IF NOT a.is_postable THEN
     RAISE EXCEPTION 'accounting: account % is a group account and cannot be posted to', acct;
   END IF;
@@ -262,8 +264,48 @@ BEGIN
     END IF;
     RAISE EXCEPTION 'accounting: closed period % is permanent', OLD.key;
   END IF;
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'open' THEN
+      RAISE EXCEPTION 'accounting: a period is created open';
+    END IF;
+    RETURN NEW;
+  END IF;
   IF OLD.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: period % is closed and final; corrections post into an open period', OLD.key;
+  END IF;
+  IF NEW.status = 'closed' THEN
+    -- The certificate must be exactly what the period holds: balances roll
+    -- forward from it, so a forged one would change every later balance.
+    IF NEW.entry_count IS DISTINCT FROM (SELECT count(*) FROM accounting_entries WHERE period_id = NEW.id) THEN
+      RAISE EXCEPTION 'accounting: period % closes with a wrong entry count', OLD.key;
+    END IF;
+    IF EXISTS (
+      (SELECT account_id, currency, party_key, net_amount, base_debit, base_credit
+         FROM accounting_period_balances WHERE period_id = NEW.id)
+      EXCEPT ALL
+      (SELECT s.account_id, s.currency,
+              CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END,
+              sum(s.amount),
+              sum(CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END),
+              sum(CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END)
+         FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
+        WHERE e.period_id = NEW.id
+        GROUP BY 1, 2, 3)
+    ) OR EXISTS (
+      (SELECT s.account_id, s.currency,
+              CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END,
+              sum(s.amount),
+              sum(CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END),
+              sum(CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END)
+         FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
+        WHERE e.period_id = NEW.id
+        GROUP BY 1, 2, 3)
+      EXCEPT ALL
+      (SELECT account_id, currency, party_key, net_amount, base_debit, base_credit
+         FROM accounting_period_balances WHERE period_id = NEW.id)
+    ) THEN
+      RAISE EXCEPTION 'accounting: period % closes with a certificate that does not match its entries', OLD.key;
+    END IF;
   END IF;
   IF NEW.status = 'open' AND OLD.status = 'soft_closed' AND EXISTS (
     SELECT 1 FROM accounting_periods
@@ -279,8 +321,22 @@ BEGIN
 END
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER accounting_periods_guard BEFORE UPDATE OR DELETE ON accounting_periods
+CREATE TRIGGER accounting_periods_guard BEFORE INSERT OR UPDATE OR DELETE ON accounting_periods
   FOR EACH ROW EXECUTE FUNCTION accounting_periods_guard();
+
+-- Certificate rows are written only while their period is being closed,
+-- never into a period that is already closed.
+CREATE OR REPLACE FUNCTION accounting_period_balances_insert_guard() RETURNS trigger AS $$
+BEGIN
+  IF (SELECT status FROM accounting_periods WHERE id = NEW.period_id) = 'closed' THEN
+    RAISE EXCEPTION 'accounting: the certificate of a closed period is final';
+  END IF;
+  RETURN NEW;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER accounting_period_balances_insert_guard BEFORE INSERT ON accounting_period_balances
+  FOR EACH ROW EXECUTE FUNCTION accounting_period_balances_insert_guard();
 SQL);
     }
 
@@ -292,6 +348,8 @@ SQL);
         }
 
         $db->unprepared(<<<'SQL'
+DROP TRIGGER IF EXISTS accounting_period_balances_insert_guard ON accounting_period_balances;
+DROP FUNCTION IF EXISTS accounting_period_balances_insert_guard();
 DROP TRIGGER IF EXISTS accounting_periods_guard ON accounting_periods;
 DROP TRIGGER IF EXISTS accounting_currencies_guard ON accounting_currencies;
 DROP TRIGGER IF EXISTS accounting_ledgers_guard ON accounting_ledgers;

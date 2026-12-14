@@ -114,6 +114,19 @@ class YearEndTest extends TestCase
         $this->accounting->reverse($close, 'oops');
     }
 
+    public function test_a_year_with_nothing_to_close_does_not_block_the_next(): void
+    {
+        $this->freezeAt('2027-01-15 10:00:00');
+        $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-02'));
+        $this->accounting->reverse($sale, 'cancelled');
+        $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-06-10'));
+
+        $this->assertNull($this->accounting->postYearEndClose($this->ledger, '2025', '3900'));
+        $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+
+        $this->assertSame(2_000, $this->bal('3900'));
+    }
+
     public function test_retained_earnings_must_be_a_plain_equity_account(): void
     {
         $this->expectException(InvalidEntry::class);

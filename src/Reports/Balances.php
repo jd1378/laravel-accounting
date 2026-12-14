@@ -34,10 +34,10 @@ final class Balances
     {
         $currency ??= $account->fixed_currency ?? $account->ledger->base_currency;
         $day = $asOf === null ? null : self::day($asOf);
-        [$type, $id] = self::party($party);
+        $only = self::party($party);
 
-        $units = $this->net($account->ledger_id, $day, [$account->getKey()], $type, $id, $currency, true)[$account->getKey()] ?? 0;
-        $base = $this->net($account->ledger_id, $day, [$account->getKey()], $type, $id, $currency, false)[$account->getKey()] ?? 0;
+        $units = $this->net($account->ledger_id, $day, [$account->getKey()], $only, $currency, true)[$account->getKey()] ?? 0;
+        $base = $this->net($account->ledger_id, $day, [$account->getKey()], $only, $currency, false)[$account->getKey()] ?? 0;
 
         return new Balance($currency, $account->natural($units), $account->natural($base));
     }
@@ -45,21 +45,24 @@ final class Balances
     /** The account's value in the base currency, across every currency it holds. */
     public function base(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
     {
-        [$type, $id] = self::party($party);
-        $net = $this->net($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], $type, $id, null, false);
+        $net = $this->net($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], self::party($party), null, false);
 
         return $account->natural($net[$account->getKey()] ?? 0);
     }
 
-    /** All-time units of one (account, currency, party): the never_negative check. @internal */
+    /**
+     * All-time units of exactly one (account, currency, party) balance, where
+     * a null party means the rows without a party (not "every party"): the
+     * never_negative check. @internal
+     */
     public function units(Account $account, string $currency, ?string $partyType, ?string $partyId): int
     {
-        return $account->natural($this->net($account->ledger_id, null, [$account->getKey()], $partyType, $partyId ?? '', $currency, true)[$account->getKey()] ?? 0);
+        return $account->natural($this->net($account->ledger_id, null, [$account->getKey()], [$partyType, $partyId], $currency, true)[$account->getKey()] ?? 0);
     }
 
     public function trialBalance(Ledger $ledger, DateTimeInterface|string|null $asOf = null): TrialBalance
     {
-        $net = $this->net($ledger->getKey(), $asOf === null ? null : self::day($asOf), null, null, null, null, false);
+        $net = $this->net($ledger->getKey(), $asOf === null ? null : self::day($asOf), null, null, null, false);
 
         $rows = [];
         foreach (Account::query()->where('ledger_id', $ledger->getKey())->orderBy('code')->get() as $a) {
@@ -125,7 +128,8 @@ final class Balances
         $before = CarbonImmutable::parse($fromDay, 'UTC')->subDay()->toDateString();
         $opening = $currency === null ? $this->base($account, $before, $party) : $this->of($account, $before, $party, $currency)->amount;
         $column = $currency === null ? 's.base_amount' : 's.amount';
-        [$partyType, $partyId] = self::party($party);
+        $partyType = $party?->getMorphClass();
+        $partyId = $party === null ? null : (string) $party->getKey();
 
         $query = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
@@ -209,20 +213,20 @@ final class Balances
 
     /**
      * Signed (debit-positive) sums per account id: base amounts, or the
-     * units of $currency ($units). $partyId null = every party; '' = rows
-     * without a party is not distinguished from "every" here, so pass a real
-     * party to filter.
+     * units of $currency ($units).
      *
      * @param  list<string>|null  $accountIds
+     * @param  array{0: ?string, 1: ?string}|null  $party  null = every party; [type, id] = that
+     *                                                      party; [null, null] = rows without a party
      * @return array<string, int>
      */
-    public function net(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?string $partyType, ?string $partyId, ?string $currency, bool $units): array
+    public function net(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency, bool $units): array
     {
         if ($units && $currency === null) {
             throw new InvalidArgumentException('Units are only meaningful in one currency.');
         }
         $db = AccountingDb::connection();
-        $partyId = $partyId === '' ? null : $partyId;
+        [$partyType, $partyId] = $party ?? [null, null];
         $net = [];
 
         $q = $db->table('accounting_periods')->where('ledger_id', $ledgerId)->where('status', PeriodStatus::Closed->value);
@@ -258,8 +262,8 @@ final class Balances
             if ($currency !== null) {
                 $closed->where('b.currency', $currency);
             }
-            if ($partyId !== null) {
-                $closed->where('b.party_key', "{$partyType}:{$partyId}");
+            if ($party !== null) {
+                $closed->where('b.party_key', $partyId === null ? '' : "{$partyType}:{$partyId}");
             }
             if ($accountIds !== null) {
                 $closed->whereIn('b.account_id', $accountIds);
@@ -286,7 +290,9 @@ final class Balances
         if ($currency !== null) {
             $open->where('s.currency', $currency);
         }
-        if ($partyId !== null) {
+        if ($party !== null && $partyId === null) {
+            $open->whereNull('s.party_id');
+        } elseif ($party !== null) {
             $open->where('s.party_type', $partyType)->where('s.party_id', $partyId);
         }
         foreach ($open->get() as $r) {
@@ -297,10 +303,10 @@ final class Balances
         return $net;
     }
 
-    /** @return array{0: ?string, 1: ?string} */
-    private static function party(?Model $party): array
+    /** @return array{0: string, 1: string}|null null = every party */
+    private static function party(?Model $party): ?array
     {
-        return $party === null ? [null, null] : [$party->getMorphClass(), (string) $party->getKey()];
+        return $party === null ? null : [$party->getMorphClass(), (string) $party->getKey()];
     }
 
     private static function day(DateTimeInterface|string $d): string

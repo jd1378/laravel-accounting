@@ -72,6 +72,61 @@ class WalletTest extends TestCase
         $this->assertSame(-60_000000, $breaches[0]->context['balance']);
     }
 
+    public function test_rows_without_a_party_are_their_own_balance(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2200', 'name' => 'Deposits', 'type' => 'liability', 'parties' => 'optional', 'never_negative' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('d', '1', 'in', '2026-03-10', 'in')
+            ->increase('1100', 100)->increase('2200', 100, $this->customer));
+
+        // The customer's 100 must not cover a withdrawal from the no-party balance.
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('d', '2', 'out', '2026-03-10', 'out')
+                ->decrease('2200', 100)->decrease('1100', 100));
+            $this->fail('the no-party balance went negative');
+        } catch (InsufficientBalance) {
+        }
+        $this->accounting->post($this->ledger, EntryDraft::forRef('d', '3', 'out', '2026-03-10', 'out')
+            ->decrease('2200', 100, $this->customer)->decrease('1100', 100));
+
+        $this->assertSame(0, $this->accounting->baseBalance($this->ledger->account('2200')));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_reversed_hold_cannot_end(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+
+        $hold = $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+        $this->accounting->reverse($hold, 'requested by mistake');
+
+        $this->assertSame('reversed', $holds->status($withdrawal));
+        $this->expectException(InvalidEntry::class);
+        $holds->release($withdrawal);
+    }
+
+    public function test_a_reversed_outcome_opens_the_hold_again(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+
+        $sent = $holds->settle($withdrawal, paidFrom: '1150');
+        $this->accounting->reverse($sent, 'transaction failed on chain');
+        $this->assertSame('held', $holds->status($withdrawal));
+
+        $back = $holds->release($withdrawal);
+        $this->assertSame('hold_end:2', $back->purpose);
+        $this->assertSame('ended', $holds->status($withdrawal));
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame($back->getKey(), $holds->release($withdrawal)->getKey());
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
     public function test_a_hold_is_placed_then_settled(): void
     {
         $this->deposit('1', 100_000000);

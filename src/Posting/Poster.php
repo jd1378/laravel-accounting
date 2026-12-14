@@ -64,7 +64,7 @@ final class Poster
             $draft->sourceType, $draft->sourceId, $draft->purpose,
             $draft->fingerprint($ledger->base_currency),
             null,
-            fn (Ledger $locked) => [Pairer::pair($this->resolve($locked, $draft)), true],
+            fn (Ledger $locked) => [self::pairOrRefuse($this->resolve($locked, $draft)), true],
             $draft->date, $draft->description, $draft->isAdjustingEntry(), $draft->actor(), $draft->metaData(),
         );
     }
@@ -75,7 +75,7 @@ final class Poster
         $this->validate($ledger, $draft);
         $lines = $this->resolve($ledger, $draft);
 
-        return new EntryPreview($lines, Pairer::pair($lines));
+        return new EntryPreview($lines, self::pairOrRefuse($lines));
     }
 
     /** @internal for reversal, revaluation and the year-end close */
@@ -335,7 +335,11 @@ final class Poster
         foreach ($keys as [$account, $currency, $partyType, $partyId]) {
             $key = ['account_id' => $account->getKey(), 'currency' => $currency, 'party_key' => $partyId === null ? '' : "{$partyType}:{$partyId}"];
             $db->table('accounting_balance_locks')->insertOrIgnore($key);
-            $db->table('accounting_balance_locks')->where($key)->lockForUpdate()->first();
+            // An UPDATE, not SELECT ... FOR UPDATE: under REPEATABLE READ a
+            // concurrent withdrawal that committed after this snapshot makes it
+            // fail with a serialization error (retry) instead of letting the
+            // balance check below read a stale snapshot.
+            $db->table('accounting_balance_locks')->where($key)->increment('version');
         }
 
         return array_values($keys);
@@ -495,6 +499,22 @@ final class Poster
         return $out;
     }
 
+    /**
+     * @param  list<ResolvedLine>  $lines
+     * @return list<PairedTransfer>
+     */
+    private static function pairOrRefuse(array $lines): array
+    {
+        try {
+            return Pairer::pair($lines);
+        } catch (\LogicException $e) {
+            // A currency whose units and base amounts point opposite ways
+            // (e.g. units in, value out) cannot be stored as transfers.
+            throw new InvalidEntry('These lines cannot be stored as balanced transfers: '.$e->getMessage().' '
+                .implode('; ', (new EntryPreview($lines, []))->journal()), 0, $e);
+        }
+    }
+
     /** @param  list<ResolvedLine>  $lines */
     private function assertBalanced(array $lines): void
     {
@@ -536,8 +556,8 @@ final class Poster
             ?: throw new InvalidEntry('This entry needs accounting.exchange.account configured.'));
         $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->first();
         if ($account === null || ! $account->is_postable || $account->fixed_currency !== null
-            || $account->parties === PartyRule::Required || $account->isArchived() || $account->never_negative) {
-            throw new InvalidEntry("Exchange account {$code} must exist in this ledger, be postable, take every currency, need no party, allow negative balances and not be archived.");
+            || $account->parties === PartyRule::Required || $account->isArchived() || $account->never_negative || $account->revaluable) {
+            throw new InvalidEntry("Exchange account {$code} must exist in this ledger, be postable, take every currency, need no party, allow negative balances, not be revaluable and not be archived.");
         }
 
         return $account;
