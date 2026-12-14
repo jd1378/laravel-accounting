@@ -26,19 +26,19 @@ return [
     'calendar' => MonthlyCalendar::class,
     'fiscal_year_start_month' => 1,
 
-    'fx' => [
-        // Code of the currency trading account. Every entry that mixes
+    'exchange' => [
+        // Code of the currency trading account. Every entry that exchanges
         // currencies, and every revaluation, nets each currency through it.
         // Its balance per currency is your open position in that currency;
-        // its functional balance is your FX result (realized + unrealized).
-        // A revenue-type "FX gains and losses" account puts that result in
-        // P&L. Must accept every currency and need no party. null = only
-        // single-currency entries are allowed.
+        // its base-currency balance is your exchange result (realized and
+        // unrealized). A revenue-type "Exchange gains and losses" account
+        // puts that result in P&L. Must accept every currency and need no
+        // party. null = entries cannot mix currencies.
         'trading_account' => null,
     ],
 
     'posting' => [
-        // Hard cap per line in functional minor units: a typo with six extra zeros
+        // Hard cap per line, on its base amount in minor units: a typo with six extra zeros
         // becomes a validation error, not a row. null disables the cap.
         'max_line_amount' => 100_000_000_000_000,
 

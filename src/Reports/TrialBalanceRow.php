@@ -11,7 +11,7 @@ final class TrialBalanceRow
         public readonly string $code,
         public readonly string $name,
         public readonly AccountType $type,
-        /** Signed sum, debit positive. */
+        /** Signed base-currency sum, debit positive. */
         public readonly int $net,
     ) {
     }

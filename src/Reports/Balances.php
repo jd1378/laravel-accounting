@@ -25,11 +25,15 @@ final class Balances
     /**
      * Natural-sign balance of an account at the end of $asOf (default: all
      * time), optionally for one party of a control account.
+     *
+     * $currency null: the base-currency balance (what everything is worth in
+     * the books). A currency code: the amount held in that currency, e.g. the
+     * USDT in a wallet.
      */
-    public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
+    public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): int
     {
         $asOfDay = $asOf === null ? null : self::day($asOf);
-        $net = $this->netByAccount($account->ledger_id, $asOfDay, [$account->getKey()], $party)[$account->getKey()] ?? 0;
+        $net = $this->netByAccount($account->ledger_id, $asOfDay, [$account->getKey()], $party, $currency)[$account->getKey()] ?? 0;
 
         return $account->type->naturalBalance($net);
     }
@@ -51,11 +55,11 @@ final class Balances
     }
 
     /**
-     * Revenue and expense accounts over [$from, $to] (inclusive), in
-     * functional value, leaving out the year-end closing entries (otherwise
-     * a closed year would show zero).
+     * Revenue and expense accounts over [$from, $to] (inclusive), in the
+     * base currency, leaving out the year-end closing entries (otherwise a
+     * closed year would show zero).
      */
-    public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): TrialBalance
+    public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): IncomeStatement
     {
         $rows = AccountingDb::connection()->table('accounting_lines as l')
             ->join('accounting_entries as e', 'e.id', '=', 'l.entry_id')
@@ -66,7 +70,7 @@ final class Balances
             ->where('l.entry_date', '<=', self::day($to))
             ->where('e.source_type', '<>', Poster::FISCAL_YEAR_SOURCE)
             ->groupBy('l.account_id')
-            ->selectRaw('l.account_id as account_id, sum(l.amount) as net')
+            ->selectRaw('l.account_id as account_id, sum(l.base_amount) as net')
             ->pluck('net', 'account_id');
 
         $out = [];
@@ -77,10 +81,10 @@ final class Balances
             }
         }
 
-        return new TrialBalance($out);
+        return new IncomeStatement($out);
     }
 
-    public const YEAR_END_ROLE = 'year_end_close';
+    public const YEAR_END_PURPOSE = 'year_end_close';
 
     /**
      * Lines of an account between two dates (inclusive) with a running
@@ -93,9 +97,7 @@ final class Balances
         $fromDay = self::day($from);
         $toDay = self::day($to);
         $before = CarbonImmutable::parse($fromDay, 'UTC')->subDay()->toDateString();
-        $opening = $currency === null
-            ? $this->of($account, $before, $party)
-            : $this->inCurrency($account, $currency, $before, $party);
+        $opening = $this->of($account, $before, $party, $currency);
         $type = $account->type;
 
         $query = AccountingDb::connection()->table('accounting_lines as l')
@@ -104,7 +106,7 @@ final class Balances
             ->where('l.entry_date', '>=', $fromDay)
             ->where('l.entry_date', '<=', $toDay)
             ->orderBy('l.entry_date')->orderBy('l.entry_id')->orderBy('l.line_no')
-            ->select(['l.entry_date', 'l.entry_id', 'e.number', 'e.description', 'l.memo', $currency === null ? 'l.amount' : 'l.amount_fx as amount']);
+            ->select(['l.entry_date', 'l.entry_id', 'e.number', 'e.description', 'l.memo', $currency === null ? 'l.base_amount as amount' : 'l.amount']);
         $this->whereParty($query, $party);
         if ($currency !== null) {
             $query->where('l.currency', $currency);
@@ -130,27 +132,15 @@ final class Balances
     }
 
     /**
-     * Balance of an account in one currency's own units (signed, debit
-     * positive, natural sign applied), e.g. the USDT held in a wallet.
-     */
-    public function inCurrency(Account $account, string $currency, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
-    {
-        $asOfDay = $asOf === null ? null : self::day($asOf);
-        $net = $this->netByAccount($account->ledger_id, $asOfDay, [$account->getKey()], $party, $currency)[$account->getKey()] ?? 0;
-
-        return $account->type->naturalBalance($net);
-    }
-
-    /**
-     * Signed (debit-positive) sums per account id: functional value, or the
-     * units of $currency when given.
+     * Signed (debit-positive) sums per account id: base amounts, or the
+     * amounts in $currency when given.
      *
      * @param  list<string>|null  $accountIds
      * @return array<string, int>
      */
     public function netByAccount(string $ledgerId, ?string $asOfDay = null, ?array $accountIds = null, ?Model $party = null, ?string $currency = null): array
     {
-        $column = $currency === null ? 'amount' : 'amount_fx';
+        $column = $currency === null ? 'base_amount' : 'amount';
         $db = AccountingDb::connection();
         $net = [];
 
@@ -162,11 +152,10 @@ final class Balances
                 ->where('ledger_id', $ledgerId)
                 ->where('status', PeriodStatus::Closed->value);
             if ($asOfDay !== null) {
-                // ends_on is exclusive: a period is fully covered when it ends
-                // by the day after $asOf.
-                $q->where('ends_on', '<=', CarbonImmutable::parse($asOfDay, 'UTC')->addDay()->toDateString());
+                // A period is fully covered when it ends before the day after $asOf.
+                $q->where('ends_before', '<=', CarbonImmutable::parse($asOfDay, 'UTC')->addDay()->toDateString());
             }
-            $end = $q->max('ends_on');
+            $end = $q->max('ends_before');
             $cutoff = $end === null ? null : substr((string) $end, 0, 10);
 
             // Roll forward only over a contiguous closed history: if any
@@ -187,11 +176,11 @@ final class Balances
                 ->join('accounting_periods as p', 'p.id', '=', 'b.period_id')
                 ->where('p.ledger_id', $ledgerId)
                 ->where('p.status', PeriodStatus::Closed->value)
-                ->where('p.ends_on', '<=', $cutoff)
+                ->where('p.ends_before', '<=', $cutoff)
                 ->groupBy('b.account_id')
                 ->selectRaw($currency === null
-                    ? 'b.account_id as account_id, sum(b.debit_total) - sum(b.credit_total) as net'
-                    : 'b.account_id as account_id, sum(b.fx_net) as net');
+                    ? 'b.account_id as account_id, sum(b.base_debit) - sum(b.base_credit) as net'
+                    : 'b.account_id as account_id, sum(b.net_amount) as net');
             if ($currency !== null) {
                 $closed->where('b.currency', $currency);
             }

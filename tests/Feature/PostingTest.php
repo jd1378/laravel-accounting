@@ -175,7 +175,7 @@ class PostingTest extends TestCase
 
     public function test_open_periods_creates_rows_ahead(): void
     {
-        $this->accounting->openPeriods($this->ledger, new \DateTimeImmutable('2026-03-01'), new \DateTimeImmutable('2026-06-30'));
+        $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2026-03-01'), new \DateTimeImmutable('2026-06-30'));
 
         $this->assertSame(['2026-03', '2026-04', '2026-05', '2026-06'],
             $this->ledger->periods()->orderBy('starts_on')->pluck('key')->all());

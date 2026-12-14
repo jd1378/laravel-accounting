@@ -10,10 +10,10 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 /**
  * @property string $period_id
  * @property string $account_id
- * @property int $debit_total
- * @property int $credit_total
  * @property string $currency
- * @property int $fx_net
+ * @property int $net_amount net in `currency`
+ * @property int $base_debit base-currency debit turnover
+ * @property int $base_credit base-currency credit turnover
  */
 class PeriodBalance extends Model
 {
@@ -33,9 +33,9 @@ class PeriodBalance extends Model
     protected function casts(): array
     {
         return [
-            'debit_total' => 'integer',
-            'credit_total' => 'integer',
-            'fx_net' => 'integer',
+            'net_amount' => 'integer',
+            'base_debit' => 'integer',
+            'base_credit' => 'integer',
         ];
     }
 

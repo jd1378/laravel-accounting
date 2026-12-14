@@ -17,7 +17,7 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string $key
  * @property string $fiscal_year
  * @property \Carbon\CarbonImmutable $starts_on inclusive
- * @property \Carbon\CarbonImmutable $ends_on exclusive
+ * @property \Carbon\CarbonImmutable $ends_before exclusive: the next period's first day
  * @property PeriodStatus $status
  * @property int|null $entry_count
  * @property string|null $checksum
@@ -37,9 +37,10 @@ class Period extends Model
     {
         return [
             'starts_on' => 'immutable_date',
-            'ends_on' => 'immutable_date',
+            'ends_before' => 'immutable_date',
             'status' => PeriodStatus::class,
             'soft_closed_at' => 'immutable_datetime',
+            'reopened_at' => 'immutable_datetime',
             'closed_at' => 'immutable_datetime',
             'entry_count' => 'integer',
         ];

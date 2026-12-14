@@ -31,9 +31,9 @@ final class EntriesWithinTheirPeriod implements Invariant
 
         foreach (Period::query()->where('ledger_id', $ledger->getKey())->get() as $p) {
             [$start, $end] = $this->calendar->bounds($p->key);
-            if ($start->toDateString() !== $p->starts_on->toDateString() || $end->toDateString() !== $p->ends_on->toDateString()) {
+            if ($start->toDateString() !== $p->starts_on->toDateString() || $end->toDateString() !== $p->ends_before->toDateString()) {
                 yield new Breach($this->name(), $ledger->getKey(), "period {$p->key} bounds disagree with the calendar", [
-                    'period' => $p->key, 'stored' => [$p->starts_on->toDateString(), $p->ends_on->toDateString()],
+                    'period' => $p->key, 'stored' => [$p->starts_on->toDateString(), $p->ends_before->toDateString()],
                     'calendar' => [$start->toDateString(), $end->toDateString()],
                 ]);
             }
@@ -45,7 +45,7 @@ final class EntriesWithinTheirPeriod implements Invariant
             ->where(fn ($q) => $q
                 ->whereColumn('p.ledger_id', '<>', 'e.ledger_id')
                 ->orWhereColumn('e.entry_date', '<', 'p.starts_on')
-                ->orWhereColumn('e.entry_date', '>=', 'p.ends_on'))
+                ->orWhereColumn('e.entry_date', '>=', 'p.ends_before'))
             ->limit(1000)
             ->pluck('e.id');
         foreach ($outside as $id) {

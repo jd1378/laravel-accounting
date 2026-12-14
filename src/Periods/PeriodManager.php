@@ -112,7 +112,7 @@ final class PeriodManager
             'key' => $key,
             'fiscal_year' => $this->calendar->fiscalYear($key),
             'starts_on' => $start->toDateString(),
-            'ends_on' => $end->toDateString(),
+            'ends_before' => $end->toDateString(),
             'status' => PeriodStatus::Open->value,
             'created_at' => CarbonImmutable::now(),
         ]);
@@ -141,7 +141,7 @@ final class PeriodManager
         $end = Period::query()
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $statuses))
-            ->max('ends_on');
+            ->max('ends_before');
 
         return $end === null ? '' : substr((string) $end, 0, 10);
     }
@@ -151,9 +151,9 @@ final class PeriodManager
      * revaluation, audit adjustments, the year-end close) still post.
      * Reversible with reopen(). Idempotent.
      */
-    public function softClose(Ledger $ledger, string $key): Period
+    public function softClose(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
-        return AccountingDb::connection()->transaction(function () use ($ledger, $key) {
+        return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             $period = $this->ensure($ledger, $key);
             if ($period->status !== PeriodStatus::Open) {
@@ -162,16 +162,21 @@ final class PeriodManager
             $this->assertEnded($ledger, $period);
             $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open], 'Soft-close');
 
-            $period->forceFill(['status' => PeriodStatus::SoftClosed, 'soft_closed_at' => CarbonImmutable::now()])->save();
+            $period->forceFill([
+                'status' => PeriodStatus::SoftClosed,
+                'soft_closed_at' => CarbonImmutable::now(),
+                'soft_closed_by_type' => $actor?->getMorphClass(),
+                'soft_closed_by_id' => $actor === null ? null : (string) $actor->getKey(),
+            ])->save();
 
             return $period;
         });
     }
 
     /** Reopen a soft-closed period (refused once it, or a later one, is hard-closed). */
-    public function reopen(Ledger $ledger, string $key): Period
+    public function reopen(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
-        return AccountingDb::connection()->transaction(function () use ($ledger, $key) {
+        return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             $period = $this->ensure($ledger, $key);
             if ($period->status === PeriodStatus::Open) {
@@ -187,7 +192,15 @@ final class PeriodManager
                 ->where('status', PeriodStatus::SoftClosed->value)
                 ->where('starts_on', '>=', $period->starts_on->toDateString())
                 ->get()
-                ->each(fn (Period $p) => $p->forceFill(['status' => PeriodStatus::Open, 'soft_closed_at' => null])->save());
+                ->each(fn (Period $p) => $p->forceFill([
+                    'status' => PeriodStatus::Open,
+                    'soft_closed_at' => null,
+                    'soft_closed_by_type' => null,
+                    'soft_closed_by_id' => null,
+                    'reopened_at' => CarbonImmutable::now(),
+                    'reopened_by_type' => $actor?->getMorphClass(),
+                    'reopened_by_id' => $actor === null ? null : (string) $actor->getKey(),
+                ])->save());
 
             return $period->refresh();
         });
@@ -196,7 +209,7 @@ final class PeriodManager
     private function assertEnded(Ledger $ledger, Period $period): void
     {
         if (! config('accounting.periods.allow_early_close', false)
-            && $ledger->today()->toDateString() < $period->ends_on->toDateString()) {
+            && $ledger->today()->toDateString() < $period->ends_before->toDateString()) {
             throw new PeriodNotClosable("Period {$period->key} has not ended yet.");
         }
     }
@@ -223,9 +236,9 @@ final class PeriodManager
      * entry count, checksum) and refuse every later write dated inside it.
      * Idempotent: closing a closed period returns it unchanged.
      */
-    public function close(Ledger $ledger, string $key, ?Model $closedBy = null): Period
+    public function hardClose(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
-        return AccountingDb::connection()->transaction(function () use ($ledger, $key, $closedBy) {
+        return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
 
             $period = $this->ensure($ledger, $key);
@@ -238,23 +251,23 @@ final class PeriodManager
 
             $certificate = $this->certify($period);
 
-            foreach ($certificate->totals as $key2 => [$debit, $credit, $fxNet]) {
+            foreach ($certificate->totals as $key2 => [$net, $baseDebit, $baseCredit]) {
                 [$accountId, $currency] = explode('|', $key2, 2);
                 PeriodBalance::query()->insert([
                     'period_id' => $period->getKey(),
                     'account_id' => $accountId,
                     'currency' => $currency,
-                    'debit_total' => $debit,
-                    'credit_total' => $credit,
-                    'fx_net' => $fxNet,
+                    'net_amount' => $net,
+                    'base_debit' => $baseDebit,
+                    'base_credit' => $baseCredit,
                 ]);
             }
 
             $period->forceFill([
                 'status' => PeriodStatus::Closed,
                 'closed_at' => CarbonImmutable::now(),
-                'closed_by_type' => $closedBy?->getMorphClass(),
-                'closed_by_id' => $closedBy === null ? null : (string) $closedBy->getKey(),
+                'closed_by_type' => $actor?->getMorphClass(),
+                'closed_by_id' => $actor === null ? null : (string) $actor->getKey(),
                 'entry_count' => $certificate->entryCount,
                 'checksum' => $certificate->checksum,
             ])->save();
@@ -264,7 +277,7 @@ final class PeriodManager
     }
 
     /**
-     * The ONE computation of a period's certificate: close() writes it and the
+     * The ONE computation of a period's certificate: hardClose() writes it and the
      * ClosedPeriodsUnchanged invariant recomputes it, so the two cannot drift.
      */
     public function certify(Period $period): PeriodCertificate
@@ -274,14 +287,14 @@ final class PeriodManager
             ->where('e.period_id', $period->getKey())
             ->groupBy('l.account_id', 'l.currency')
             ->selectRaw('l.account_id as account_id, l.currency as currency')
-            ->selectRaw('coalesce(sum(case when l.amount > 0 then l.amount else 0 end), 0) as debit')
-            ->selectRaw('coalesce(sum(case when l.amount < 0 then -l.amount else 0 end), 0) as credit')
-            ->selectRaw('coalesce(sum(l.amount_fx), 0) as fx_net')
+            ->selectRaw('coalesce(sum(l.amount), 0) as net_amount')
+            ->selectRaw('coalesce(sum(case when l.base_amount > 0 then l.base_amount else 0 end), 0) as base_debit')
+            ->selectRaw('coalesce(sum(case when l.base_amount < 0 then -l.base_amount else 0 end), 0) as base_credit')
             ->get();
 
         $totals = [];
         foreach ($rows as $r) {
-            $totals["{$r->account_id}|{$r->currency}"] = [Ints::fromDb($r->debit), Ints::fromDb($r->credit), Ints::fromDb($r->fx_net)];
+            $totals["{$r->account_id}|{$r->currency}"] = [Ints::fromDb($r->net_amount), Ints::fromDb($r->base_debit), Ints::fromDb($r->base_credit)];
         }
 
         $entryCount = AccountingDb::connection()->table('accounting_entries')

@@ -42,7 +42,7 @@ final class Poster
     }
 
     /**
-     * Post a draft. Idempotent on (ledger, source, role): posting the same
+     * Post a draft. Idempotent on (ledger, source, purpose): posting the same
      * draft again returns the entry already written; posting different lines
      * under the same key throws IdempotencyConflict.
      *
@@ -52,7 +52,7 @@ final class Poster
     public function post(Ledger $ledger, EntryDraft $draft): Entry
     {
         $this->validate($ledger, $draft);
-        $fingerprint = $draft->fingerprint($ledger->currency);
+        $fingerprint = $draft->fingerprint($ledger->base_currency);
 
         if ($existing = $this->find($ledger, $draft)) {
             return $this->replay($existing, $fingerprint);
@@ -118,7 +118,7 @@ final class Poster
         )->reversing((string) $original->getKey())->by($actor);
         if ($original->is_adjustment) {
             // An adjustment in a soft-closed period is undone the same way.
-            $draft->asAdjustment();
+            $draft->asAdjustingEntry();
         }
 
         foreach (self::mirror($original) as $line) {
@@ -136,12 +136,12 @@ final class Poster
         // Both amounts are fixed, so a mirror never depends on today's rate.
         return $original->lines->map(fn ($line) => new DraftLine(
             $line->account->code,
-            -$line->amount_fx,
+            -$line->amount,
             $line->party_type,
             $line->party_id,
             $line->memo,
             $line->currency,
-            -$line->amount,
+            -$line->base_amount,
         ))->all();
     }
 
@@ -164,7 +164,7 @@ final class Poster
         foreach (self::mirror($target) as $line) {
             $expected->signedLine($line);
         }
-        if (! hash_equals($expected->fingerprint($ledger->currency), $draft->fingerprint($ledger->currency))) {
+        if (! hash_equals($expected->fingerprint($ledger->base_currency), $draft->fingerprint($ledger->base_currency))) {
             throw new CannotReverse('A reversal must mirror every line of the entry it reverses.');
         }
     }
@@ -204,7 +204,7 @@ final class Poster
             'description' => trim($draft->description),
             'source_type' => $draft->sourceType,
             'source_id' => $draft->sourceId,
-            'posting_role' => $draft->role,
+            'purpose' => $draft->purpose,
             'fingerprint' => $fingerprint,
             'line_count' => count($lines),
             'is_adjustment' => $draft->isAdjustment(),
@@ -223,9 +223,9 @@ final class Poster
                 'entry_date' => $draft->date->toDateString(),
                 'line_no' => $i + 1,
                 'account_id' => $accounts[$line['code']]->getKey(),
-                'amount' => $line['amount'],
                 'currency' => $line['currency'],
-                'amount_fx' => $line['fx'],
+                'amount' => $line['amount'],
+                'base_amount' => $line['base'],
                 'party_type' => $line['partyType'],
                 'party_id' => $line['partyId'],
                 'memo' => $line['memo'],
@@ -257,8 +257,8 @@ final class Poster
             if ($account === null) {
                 throw new InvalidEntry("Unknown account {$line['code']}.");
             }
-            if ($account->currency !== null && $account->currency !== $line['currency']) {
-                throw new InvalidEntry("Account {$account->code} only takes {$account->currency} lines (got {$line['currency']}).");
+            if ($account->fixed_currency !== null && $account->fixed_currency !== $line['currency']) {
+                throw new InvalidEntry("Account {$account->code} only takes {$account->fixed_currency} lines (got {$line['currency']}).");
             }
             if (! $account->is_postable) {
                 throw new InvalidEntry("Account {$account->code} is a group account; post to one of its children.");
@@ -291,7 +291,7 @@ final class Poster
         }
 
         foreach ($lines as $line) {
-            if ($line->amount === PHP_INT_MIN || $line->functional === PHP_INT_MIN || ($line->amount === 0 && ! $line->functional)) {
+            if ($line->amount === PHP_INT_MIN || $line->baseAmount === PHP_INT_MIN || ($line->amount === 0 && ! $line->baseAmount)) {
                 throw new InvalidEntry('A line amount must be a non-zero integer.');
             }
             if ($line->memo !== null && mb_strlen($line->memo) > 500) {
@@ -310,22 +310,22 @@ final class Poster
 
     /**
      * Turn draft lines into stored lines (integers only; the caller converts).
-     *   1. A functional-currency line's value is its amount. A foreign line
-     *      must carry its functional value.
-     *   2. A functional-only entry must balance exactly.
-     *   3. In an entry with foreign currencies, each currency is netted by a
-     *      line on the trading account (accounting.fx.trading_account):
+     *   1. A base-currency line's base amount is its amount. A line in another
+     *      currency must carry its base amount.
+     *   2. A base-currency-only entry must balance exactly.
+     *   3. In an entry with other currencies, each currency is netted by a
+     *      line on the trading account (accounting.exchange.trading_account):
      *      - where the currency's amounts do not net to zero, that is an
      *        exchange, and the trading line takes both its units and value;
-     *      - where the units net to zero but the values do not, that is the
-     *        caller's conversion rounding: at most 1 unit per line, else the
-     *        entry is refused (a typo must not become an FX result).
+     *      - where the amounts net to zero but the base amounts do not, that
+     *        is the caller's conversion rounding: at most 1 per line, else
+     *        the entry is refused (a typo must not become an exchange result).
      *
-     * @return list<array{code: string, currency: string, fx: int, amount: int, partyType: ?string, partyId: ?string, memo: ?string}>
+     * @return list<array{code: string, currency: string, amount: int, base: int, partyType: ?string, partyId: ?string, memo: ?string}>
      */
     private function resolve(Ledger $ledger, EntryDraft $draft): array
     {
-        $functional = $ledger->currency;
+        $baseCurrency = $ledger->base_currency;
 
         $trading = null;
         $tradingCode = function () use ($ledger, &$trading): string {
@@ -334,68 +334,68 @@ final class Poster
 
         $out = [];
         foreach ($draft->lines() as $l) {
-            $currency = $l->currency ?? $functional;
-            if ($currency === $functional) {
-                if ($l->functional !== null && $l->functional !== $l->amount) {
-                    throw new InvalidEntry('A functional-currency line cannot carry a different functional amount.');
+            $currency = $l->currency ?? $baseCurrency;
+            if ($currency === $baseCurrency) {
+                if ($l->baseAmount !== null && $l->baseAmount !== $l->amount) {
+                    throw new InvalidEntry('A base-currency line cannot carry a different base amount.');
                 }
-                $amount = $l->amount;
+                $base = $l->amount;
             } else {
                 $this->currencies->scale($currency); // must be defined
-                $amount = $l->functional
-                    ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its functional value (functional: ...).");
+                $base = $l->baseAmount
+                    ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its base amount (baseAmount: ...).");
             }
             $out[] = [
                 'code' => $l->accountCode === EntryDraft::TRADING ? $tradingCode() : $l->accountCode,
-                'currency' => $currency, 'fx' => $l->amount, 'amount' => $amount,
+                'currency' => $currency, 'amount' => $l->amount, 'base' => $base,
                 'partyType' => $l->partyType, 'partyId' => $l->partyId, 'memo' => $l->memo,
             ];
         }
 
         $groups = [];
-        $value = 0;
+        $baseTotal = 0;
         $foreignLines = 0;
         foreach ($out as $line) {
             $g = &$groups[$line['currency']];
-            $g['fx'] = self::add($g['fx'] ?? 0, $line['fx']);
             $g['amount'] = self::add($g['amount'] ?? 0, $line['amount']);
+            $g['base'] = self::add($g['base'] ?? 0, $line['base']);
             $g['lines'] = ($g['lines'] ?? 0) + 1;
             unset($g);
-            $value = self::add($value, $line['amount']);
-            $foreignLines += $line['currency'] === $functional ? 0 : 1;
+            $baseTotal = self::add($baseTotal, $line['base']);
+            $foreignLines += $line['currency'] === $baseCurrency ? 0 : 1;
         }
 
-        $unbalancedUnits = array_keys(array_filter($groups, fn ($g) => $g['fx'] !== 0));
+        $unbalancedUnits = array_keys(array_filter($groups, fn ($g) => $g['amount'] !== 0));
         if (count($unbalancedUnits) === 1) {
             // Units moving in one currency only is not an exchange: an error.
             $c = $unbalancedUnits[0];
-            throw new InvalidEntry("Debits and credits in {$c} differ by {$groups[$c]['fx']}; an entry must balance.");
+            throw new InvalidEntry("Debits and credits in {$c} differ by {$groups[$c]['amount']}; an entry must balance.");
         }
         // The caller's own lines must balance in value; only conversion
         // rounding (1 per foreign line) is tolerated. Otherwise a mistyped
         // value would be absorbed by the trading account as FX profit.
-        if (abs($value) > $foreignLines) {
+        if (abs($baseTotal) > $foreignLines) {
             throw new InvalidEntry(
-                "Functional values differ by {$value}; an entry must balance in value "
-                .'(an exchange gain or loss goes on an explicit ->fxResult() line).',
+                "Base amounts differ by {$baseTotal}; an entry must balance in the base currency "
+                .'(a realized exchange difference goes on ->exchangeGain() / ->exchangeLoss()).',
             );
         }
 
         foreach ($groups as $currency => $g) {
-            if ($g['fx'] === 0 && $g['amount'] === 0) {
+            if ($g['amount'] === 0 && $g['base'] === 0) {
                 continue;
             }
-            if ($g['fx'] === 0 && abs($g['amount']) > $g['lines']) {
+            if ($g['amount'] === 0 && abs($g['base']) > $g['lines']) {
                 throw new InvalidEntry(
-                    "The {$currency} lines net to zero but their functional values differ by {$g['amount']}; "
-                    .'allocate the conversion so values balance (rounding of 1 per line is absorbed), '
-                    .'or record a realized difference with ->fxResult().',
+                    "The {$currency} lines net to zero but their base amounts differ by {$g['base']}; "
+                    .'allocate the conversion so base amounts balance (rounding of 1 per line is absorbed), '
+                    .'or record a realized difference with ->exchangeGain() / ->exchangeLoss().',
                 );
             }
             $out[] = [
-                'code' => $tradingCode(), 'currency' => $currency, 'fx' => -$g['fx'], 'amount' => -$g['amount'],
+                'code' => $tradingCode(), 'currency' => $currency, 'amount' => -$g['amount'], 'base' => -$g['base'],
                 'partyType' => null, 'partyId' => null,
-                'memo' => $g['fx'] === 0 ? 'Currency rounding' : 'Currency trading',
+                'memo' => $g['amount'] === 0 ? 'Currency rounding' : 'Currency trading',
             ];
         }
 
@@ -404,11 +404,11 @@ final class Poster
         }
         $max = config('accounting.posting.max_line_amount');
         foreach ($out as $line) {
-            if ($line['amount'] === 0 && $line['fx'] === 0) {
+            if ($line['base'] === 0 && $line['amount'] === 0) {
                 throw new InvalidEntry('A line needs a non-zero amount.');
             }
-            if ($max !== null && abs($line['amount']) > (int) $max) {
-                throw new InvalidEntry("Line amount {$line['amount']} exceeds the configured maximum ({$max}).");
+            if ($max !== null && abs($line['base']) > (int) $max) {
+                throw new InvalidEntry("Line amount {$line['base']} exceeds the configured maximum ({$max}).");
             }
         }
 
@@ -418,10 +418,10 @@ final class Poster
     /** The configured trading account, checked to be usable for every currency. */
     private function tradingAccount(Ledger $ledger): string
     {
-        $code = (string) (config('accounting.fx.trading_account')
-            ?: throw new InvalidEntry('This entry needs accounting.fx.trading_account configured.'));
+        $code = (string) (config('accounting.exchange.trading_account')
+            ?: throw new InvalidEntry('This entry needs accounting.exchange.trading_account configured.'));
         $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->first();
-        if ($account === null || ! $account->is_postable || $account->currency !== null
+        if ($account === null || ! $account->is_postable || $account->fixed_currency !== null
             || $account->requires_party || $account->isArchived()) {
             throw new InvalidEntry("Trading account {$code} must exist in this ledger, be postable, take every currency, need no party and not be archived.");
         }
@@ -445,7 +445,7 @@ final class Poster
             ->where('ledger_id', $ledger->getKey())
             ->where('source_type', $draft->sourceType)
             ->where('source_id', $draft->sourceId)
-            ->where('posting_role', $draft->role)
+            ->where('purpose', $draft->purpose)
             ->first();
     }
 
@@ -453,7 +453,7 @@ final class Poster
     {
         if (! hash_equals($existing->fingerprint, $fingerprint)) {
             throw new IdempotencyConflict(
-                "{$existing->source_type}#{$existing->source_id} ({$existing->posting_role}) was already posted "
+                "{$existing->source_type}#{$existing->source_id} ({$existing->purpose}) was already posted "
                 ."as entry {$existing->getKey()} with different lines.",
             );
         }

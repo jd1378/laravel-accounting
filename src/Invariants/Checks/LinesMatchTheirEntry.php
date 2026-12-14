@@ -32,8 +32,8 @@ final class LinesMatchTheirEntry implements Invariant
                 ->orWhereColumn('a.ledger_id', '<>', 'l.ledger_id')
                 ->orWhere('a.is_postable', false)
                 ->orWhere(fn ($q) => $q->where('a.requires_party', true)->where(fn ($q) => $q->whereNull('l.party_id')->orWhereNull('l.party_type')))
-                ->orWhere(fn ($q) => $q->whereNotNull('a.currency')->whereColumn('a.currency', '<>', 'l.currency'))
-                ->orWhere(fn ($q) => $q->whereColumn('l.currency', 'g.currency')->whereColumn('l.amount', '<>', 'l.amount_fx')))
+                ->orWhere(fn ($q) => $q->whereNotNull('a.fixed_currency')->whereColumn('a.fixed_currency', '<>', 'l.currency'))
+                ->orWhere(fn ($q) => $q->whereColumn('l.currency', 'g.base_currency')->whereColumn('l.amount', '<>', 'l.base_amount')))
             ->select(['l.id', 'l.entry_id', 'l.account_id'])
             ->limit(1000)
             ->get();

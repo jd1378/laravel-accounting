@@ -15,9 +15,9 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property \Carbon\CarbonImmutable $entry_date
  * @property int $line_no
  * @property string $account_id
- * @property int $amount signed functional minor units: debit > 0, credit < 0
  * @property string $currency
- * @property int $amount_fx signed minor units of `currency`
+ * @property int $amount signed minor units of `currency`: debit > 0, credit < 0
+ * @property int $base_amount signed: its value in the ledger's base currency
  */
 class Line extends Model
 {
@@ -36,7 +36,7 @@ class Line extends Model
             'entry_date' => 'immutable_date',
             'line_no' => 'integer',
             'amount' => 'integer',
-            'amount_fx' => 'integer',
+            'base_amount' => 'integer',
         ];
     }
 
@@ -55,13 +55,15 @@ class Line extends Model
         return $this->morphTo();
     }
 
-    public function debit(): int
+    /** Base-currency debit (0 for a credit line). */
+    public function baseDebit(): int
     {
-        return max($this->amount, 0);
+        return max($this->base_amount, 0);
     }
 
-    public function credit(): int
+    /** Base-currency credit (0 for a debit line). */
+    public function baseCredit(): int
     {
-        return max(-$this->amount, 0);
+        return max(-$this->base_amount, 0);
     }
 }

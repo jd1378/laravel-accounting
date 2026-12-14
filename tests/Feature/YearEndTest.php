@@ -20,7 +20,7 @@ class YearEndTest extends TestCase
         }
 
         $accrual = $this->accounting->post($this->ledger, EntryDraft::forRef('accrual', 'feb-rent', 'accrue', '2026-02-28', 'Accrued rent')
-            ->debit('5000', 900)->credit('2300', 900)->asAdjustment());
+            ->debit('5000', 900)->credit('2300', 900)->asAdjustingEntry());
 
         $this->assertTrue($accrual->is_adjustment);
         $this->assertSame('2026-02', $accrual->period->key);
@@ -35,7 +35,7 @@ class YearEndTest extends TestCase
         $this->assertSame('open', $this->ledger->periods()->where('key', '2026-02')->first()->status->value);
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-20'));
 
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
         $this->expectException(PeriodNotClosable::class);
         $this->accounting->reopenPeriod($this->ledger, '2026-01');
     }
@@ -45,7 +45,7 @@ class YearEndTest extends TestCase
         $this->accounting->softClosePeriod($this->ledger, '2026-01');
 
         $this->expectException(PeriodNotClosable::class);
-        $this->accounting->closePeriod($this->ledger, '2026-02');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
     }
 
     public function test_a_reversal_of_a_soft_closed_period_is_dated_today(): void
@@ -68,9 +68,9 @@ class YearEndTest extends TestCase
         }
         // An audit adjustment after the soft close still lands in December.
         $this->accounting->post($this->ledger, EntryDraft::forRef('audit', '1', 'adj', '2025-12-31', 'audit')
-            ->debit('5000', 500)->credit('2300', 500)->asAdjustment());
+            ->debit('5000', 500)->credit('2300', 500)->asAdjustingEntry());
 
-        $close = $this->accounting->closeYear($this->ledger, '2025', '3900');
+        $close = $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
 
         $this->assertSame('2025-12-31', $close->entry_date->toDateString());
         $this->assertSame(0, $this->accounting->balance($this->ledger->account('4000')));
@@ -82,21 +82,21 @@ class YearEndTest extends TestCase
 
         // A late adjustment, then a re-run: only the remainder is closed.
         $this->accounting->post($this->ledger, EntryDraft::forRef('audit', '2', 'adj', '2025-12-31', 'audit 2')
-            ->debit('5000', 100)->credit('2300', 100)->asAdjustment());
-        $second = $this->accounting->closeYear($this->ledger, '2025', '3900');
-        $this->assertSame('year_end_close:2', $second->posting_role);
+            ->debit('5000', 100)->credit('2300', 100)->asAdjustingEntry());
+        $second = $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->assertSame('year_end_close:2', $second->purpose);
         $this->assertSame(6_400, $this->accounting->balance($this->ledger->account('3900')));
         $this->assertSame(6_400, $this->accounting->incomeStatement($this->ledger, '2025-01-01', '2025-12-31')->netIncome());
 
         // Nothing left: no third entry.
-        $this->assertSame($second->getKey(), $this->accounting->closeYear($this->ledger, '2025', '3900')->getKey());
+        $this->assertSame($second->getKey(), $this->accounting->postYearEndClose($this->ledger, '2025', '3900')->getKey());
         $this->assertTrue($this->accounting->verify()->ok());
     }
 
     public function test_retained_earnings_must_be_a_plain_equity_account(): void
     {
         $this->expectException(\Jd1378\Accounting\Exceptions\InvalidEntry::class);
-        $this->accounting->closeYear($this->ledger, '2025', '4000');
+        $this->accounting->postYearEndClose($this->ledger, '2025', '4000');
     }
 
     public function test_years_close_in_order(): void
@@ -106,13 +106,13 @@ class YearEndTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-06-10'));
 
         try {
-            $this->accounting->closeYear($this->ledger, '2026', '3900');
+            $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
             $this->fail('Closed 2026 before 2025.');
         } catch (\Jd1378\Accounting\Exceptions\InvalidEntry) {
         }
 
-        $this->accounting->closeYear($this->ledger, '2025', '3900');
-        $this->accounting->closeYear($this->ledger, '2026', '3900');
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
         $this->assertSame(3_000, $this->accounting->balance($this->ledger->account('3900')));
         $this->assertSame(0, $this->accounting->balance($this->ledger->account('4000')));
     }
@@ -121,7 +121,7 @@ class YearEndTest extends TestCase
     {
         $this->freezeAt('2026-01-15 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-10'));
-        $close = $this->accounting->closeYear($this->ledger, '2025', '3900');
+        $close = $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
 
         $this->expectException(\Jd1378\Accounting\Exceptions\CannotReverse::class);
         $this->accounting->reverse($close, 'oops');
@@ -131,11 +131,24 @@ class YearEndTest extends TestCase
     {
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
         $accrual = $this->accounting->post($this->ledger, EntryDraft::forRef('accrual', 'x', 'accrue', '2026-02-28', 'Accrual')
-            ->debit('5000', 900)->credit('2300', 900)->asAdjustment());
+            ->debit('5000', 900)->credit('2300', 900)->asAdjustingEntry());
 
         $reversal = $this->accounting->reverse($accrual, 'wrong amount', null, '2026-02-28');
 
         $this->assertTrue($reversal->is_adjustment);
         $this->assertSame('2026-02', $reversal->period->key);
+    }
+
+    public function test_soft_close_and_reopen_record_who_did_them(): void
+    {
+        $this->accounting->softClosePeriod($this->ledger, '2026-02', $this->customer);
+        $period = $this->ledger->periods()->where('key', '2026-02')->first();
+        $this->assertSame((string) $this->customer->getKey(), $period->soft_closed_by_id);
+
+        $this->accounting->reopenPeriod($this->ledger, '2026-02', $this->customer);
+        $period->refresh();
+        $this->assertNull($period->soft_closed_by_id);
+        $this->assertSame((string) $this->customer->getKey(), $period->reopened_by_id);
+        $this->assertNotNull($period->reopened_at);
     }
 }

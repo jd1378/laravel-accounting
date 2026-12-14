@@ -171,10 +171,36 @@ Two different questions hide behind "gross vs net":
 
 Decide early. Lines are immutable, so adding currency columns after go-live means rewriting rows your own triggers forbid touching. If the business will ever hold more than one currency (a USDT wallet next to a rial bank account is enough), build the columns in from the start, even if only one currency is used at first.
 
-**Storage.** Each ledger has a **functional currency**; the books balance in it. Every line stores:
+**Vocabulary.**
 
-- `currency` and `amount_fx`: the signed amount in **that currency's smallest booked unit**;
-- `amount`: its signed value in functional smallest units (equal to `amount_fx` for a functional-currency line).
+- **FX** is short for *foreign exchange*: converting between currencies, and the rates used for it.
+- An **FX gain or loss** is profit or loss that comes only from a rate changing.
+- An **amount** is how much of a currency something is: 1 BTC, 60,000 USD. This section also calls it *units*.
+- A **base amount** is what an amount is worth in the books' one measuring currency, the **base currency**. This section also calls it *value*.
+
+**Why everything is measured in one currency.** 1 BTC and 1 USD cannot be added, and accounting never adds them. Every company picks one currency to measure itself in. IAS 21 (IFRS) and ASC 830 (US GAAP) call it the **functional currency**; other systems call it the company, local or base currency. This guide and the companion package say **base currency**. The rules are:
+
+- A foreign-currency transaction is recorded at the rate on its date.
+- At each period end, monetary items (cash, wallets, receivables, payables) are re-measured at the closing rate. The difference goes to P&L as an FX gain or loss.
+- The balance sheet, the P&L and the tax return are all in that one currency. "Total assets: 1 BTC + 1 USD" cannot be compared, audited or taxed.
+
+**The units are never thrown away.** The bank statement is in USD and the wallet shows BTC; those facts are kept as they are. Every multi-currency accounting system stores both on each journal line: Odoo has `amount_currency` + `currency_id` next to `debit`/`credit` in company currency, NetSuite has `fxamount` next to `amount`, and SAP keeps document-currency and local-currency amounts. Units are the facts. Value is a measurement that is re-done when rates move.
+
+**Why an entry must balance in value.** Double entry's core check is debits = credits. Buying 1 BTC for 60,000 USD has 1 unit on one side and 60,000 on the other, so units can never be equal across currencies. The only way to verify that the entry is complete is to compare value in the one measuring currency: 60,000 USD of BTC in, 60,000 USD of cash out. Units are checked too, but **per currency**: the BTC lines net to zero in BTC and the USD lines net to zero in USD. That needs the trading account described below. Nothing is ever summed across currencies; units are only ever summed within their own currency.
+
+**Crypto is an asset, not a currency, for the standards.** Neither IFRS nor US GAAP treats BTC or USDT as a currency:
+
+- IFRS usually treats them as intangible assets (IAS 38), carried at cost, or revalued only under strict conditions;
+- US GAAP (ASU 2023-08) measures them at fair value each period.
+
+The base (functional) currency is a fact about the business: the local currency for most companies; possibly USD, or even a stablecoin, for a crypto-native one. Whether a crypto holding is re-measured each period or kept at cost is an accounting policy. Have an accountant set it once, because it decides when gains appear in P&L. The ledger supports both: mark the account for revaluation, or don't.
+
+**Storage.** Each ledger has a **base currency**; the books balance in it. Every line stores two numbers next to its currency:
+
+- `currency` and `amount`: the signed amount in **that currency's minor units** (100 USDT = 100000000);
+- `base_amount`: what it was worth in the base currency's minor units when posted (equal to `amount` for a base-currency line).
+
+Name the columns so that "amount" always means the line's own currency. A schema whose `amount` silently means the *base* value invites exactly the wrong reading ("is this USDT amount in USDT or in the base currency?"), and a `SUM(amount)` that means different things in different tables.
 
 All of them are integers. The ledger never does decimal arithmetic. A currency registry records each currency's **scale** (USD 2, IRR 0, USDT 6) for display and exports only.
 
@@ -183,7 +209,7 @@ All of them are integers. The ledger never does decimal arithmetic. A currency r
 
 **Who converts.** The application, with whatever rate source it trusts (the exchange's fill price, a central-bank rate, a price feed). It posts both amounts. The ledger stays a ledger: no rate table, no rate parsing, no rounding mode. If you want the rate on record for audit, it is derivable from the two amounts, or it goes in the entry's meta.
 
-**Balancing (the trading-account method).** Every entry balances in functional value, **and** in each currency's own units. A conversion cannot balance per currency by itself (100 USDT in, 10,000 cents out), so it nets each currency through a **currency trading account**:
+**Balancing (the trading-account method).** Every entry balances in base amounts, **and** in each currency's own amounts. A conversion cannot balance per currency by itself (100 USDT in, 10,000 cents out), so it nets each currency through a **currency trading account**:
 
 | Line | Currency | Units | Value |
 |---|---|---|---|
@@ -195,11 +221,11 @@ All of them are integers. The ledger never does decimal arithmetic. A currency r
 The trading lines can be added automatically: the ledger sees which currencies do not net to zero and adds the netting lines. The trading account then gives you two things for free:
 
 - its balance **per currency** is your open position in that currency;
-- its **functional** balance is your FX result, realized and unrealized together. Make it a revenue-type "FX gains and losses" account and the result appears in P&L.
+- its **base** balance is your FX (exchange) result, realized and unrealized together. Make it a revenue-type "Exchange gains and losses" account and the result appears in P&L.
 
 **Checks that keep typos out of the FX result.** The trading account absorbs whatever does not net, so the ledger MUST check the caller's own lines first:
 
-- **Value.** The caller's lines balance in functional value, within conversion rounding of one unit per foreign line. Otherwise "100 USDT worth $1,000" typed instead of $100 becomes a $900 FX gain.
+- **Value.** The caller's lines balance in base amounts, within conversion rounding of one unit per foreign line. Otherwise "100 USDT worth $1,000" typed instead of $100 becomes a $900 FX gain.
 - **Units.** Units are unbalanced in either zero currencies or at least two (an exchange). Unbalanced units in exactly one currency (100 USDT in, 90 USDT out) are an error, not an exchange.
 - **Rounding.** In a currency whose units net to zero, values may differ by at most one unit per line. The caller should allocate with largest remainder.
 
@@ -702,7 +728,7 @@ Two StackOverflow threads are often used as a blueprint: [Relational Data Model 
 ## 21. Checklist
 
 **Model**
-- [ ] Header + lines with signed integer amounts in smallest units; functional currency on the ledger; currency + units + value on each line (section 4.5)
+- [ ] Header + lines with signed integer amounts in minor units; base currency on the ledger; `currency` + `amount` + `base_amount` on each line (section 4.5)
 - [ ] Accounting date (`DATE`) and recorded time stored separately; period FK with `[start, end)` bounds
 - [ ] Party dimension on lines; control accounts require it
 - [ ] Group vs postable accounts; code, type and ledger immutable; archive instead of delete

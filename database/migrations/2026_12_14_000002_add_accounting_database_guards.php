@@ -40,7 +40,7 @@ ALTER TABLE accounting_accounts
 
 ALTER TABLE accounting_periods
   ADD CONSTRAINT accounting_periods_status_check CHECK (status IN ('open', 'soft_closed', 'closed')),
-  ADD CONSTRAINT accounting_periods_range_check CHECK (ends_on > starts_on),
+  ADD CONSTRAINT accounting_periods_range_check CHECK (ends_before > starts_on),
   ADD CONSTRAINT accounting_periods_closed_check CHECK (
     (status IN ('open', 'soft_closed') AND closed_at IS NULL AND checksum IS NULL)
     OR (status = 'closed' AND closed_at IS NOT NULL AND checksum IS NOT NULL AND entry_count IS NOT NULL)
@@ -51,9 +51,9 @@ ALTER TABLE accounting_entries
   ADD CONSTRAINT accounting_entries_not_self_reversal CHECK (reverses_entry_id IS DISTINCT FROM id);
 
 ALTER TABLE accounting_lines
-  -- A revaluation line moves value without moving foreign units (amount_fx 0);
-  -- a tiny conversion can round to 0 functional. Never both zero.
-  ADD CONSTRAINT accounting_lines_amount_check CHECK (amount <> 0 OR amount_fx <> 0);
+  -- A revaluation line moves base value without moving units (amount 0); a
+  -- tiny foreign amount can be worth 0 in base. Never both zero.
+  ADD CONSTRAINT accounting_lines_amount_check CHECK (amount <> 0 OR base_amount <> 0);
 
 -- ---- Append-only ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_purging(ledger text) RETURNS boolean AS $$
@@ -101,19 +101,19 @@ BEGIN
     RAISE EXCEPTION 'accounting: entry date % is before the books start (%)', NEW.entry_date, l.starts_on;
   END IF;
 
-  SELECT ledger_id, starts_on, ends_on INTO p FROM accounting_periods WHERE id = NEW.period_id;
+  SELECT ledger_id, starts_on, ends_before INTO p FROM accounting_periods WHERE id = NEW.period_id;
   IF p.ledger_id IS DISTINCT FROM NEW.ledger_id THEN
     RAISE EXCEPTION 'accounting: period % does not belong to ledger %', NEW.period_id, NEW.ledger_id;
   END IF;
-  IF NEW.entry_date < p.starts_on OR NEW.entry_date >= p.ends_on THEN
-    RAISE EXCEPTION 'accounting: entry date % is outside its period [%, %)', NEW.entry_date, p.starts_on, p.ends_on;
+  IF NEW.entry_date < p.starts_on OR NEW.entry_date >= p.ends_before THEN
+    RAISE EXCEPTION 'accounting: entry date % is outside its period [%, %)', NEW.entry_date, p.starts_on, p.ends_before;
   END IF;
   -- Covers both "its own period is closed" and "a later period is closed":
   -- nothing is ever written behind the last close. Behind a soft close only
   -- adjustments may be written.
   IF EXISTS (
     SELECT 1 FROM accounting_periods
-    WHERE ledger_id = NEW.ledger_id AND ends_on > NEW.entry_date
+    WHERE ledger_id = NEW.ledger_id AND ends_before > NEW.entry_date
       AND (status = 'closed' OR (status = 'soft_closed' AND NOT NEW.is_adjustment))
   ) THEN
     RAISE EXCEPTION 'accounting: % is inside a closed period; post the correction in an open period', NEW.entry_date;
@@ -149,9 +149,9 @@ BEGIN
   IF e.ledger_id IS DISTINCT FROM NEW.ledger_id OR e.entry_date IS DISTINCT FROM NEW.entry_date THEN
     RAISE EXCEPTION 'accounting: line ledger/date must equal its entry''s';
   END IF;
-  IF NEW.currency = (SELECT currency FROM accounting_ledgers WHERE id = NEW.ledger_id)
-     AND NEW.amount <> NEW.amount_fx THEN
-    RAISE EXCEPTION 'accounting: a functional-currency line must have amount = amount_fx';
+  IF NEW.currency = (SELECT base_currency FROM accounting_ledgers WHERE id = NEW.ledger_id)
+     AND NEW.amount <> NEW.base_amount THEN
+    RAISE EXCEPTION 'accounting: a base-currency line must have amount = base_amount';
   END IF;
   -- An entry's lines are written once, with it. Rows of the same statement
   -- processed earlier are visible here, so a bulk insert counts correctly.
@@ -161,14 +161,14 @@ BEGIN
   END IF;
   IF EXISTS (
     SELECT 1 FROM accounting_periods
-    WHERE ledger_id = NEW.ledger_id AND status = 'closed' AND ends_on > NEW.entry_date
+    WHERE ledger_id = NEW.ledger_id AND status = 'closed' AND ends_before > NEW.entry_date
   ) THEN
     RAISE EXCEPTION 'accounting: % is inside a closed period', NEW.entry_date;
   END IF;
 
-  SELECT ledger_id, is_postable, requires_party, currency INTO a FROM accounting_accounts WHERE id = NEW.account_id;
-  IF a.currency IS NOT NULL AND a.currency <> NEW.currency THEN
-    RAISE EXCEPTION 'accounting: account % only takes % lines', NEW.account_id, a.currency;
+  SELECT ledger_id, is_postable, requires_party, fixed_currency INTO a FROM accounting_accounts WHERE id = NEW.account_id;
+  IF a.fixed_currency IS NOT NULL AND a.fixed_currency <> NEW.currency THEN
+    RAISE EXCEPTION 'accounting: account % only takes % lines', NEW.account_id, a.fixed_currency;
   END IF;
   IF a.ledger_id IS DISTINCT FROM NEW.ledger_id THEN
     RAISE EXCEPTION 'accounting: account % belongs to another ledger', NEW.account_id;
@@ -194,12 +194,12 @@ DECLARE
   n integer;
   s numeric;
 BEGIN
-  SELECT count(*), coalesce(sum(amount), 0) INTO n, s FROM accounting_lines WHERE entry_id = NEW.id;
+  SELECT count(*), coalesce(sum(base_amount), 0) INTO n, s FROM accounting_lines WHERE entry_id = NEW.id;
   IF n <> NEW.line_count OR s <> 0 THEN
     RAISE EXCEPTION 'accounting: entry % is not balanced (% of % lines, sum %)', NEW.id, n, NEW.line_count, s;
   END IF;
   IF EXISTS (
-    SELECT 1 FROM accounting_lines WHERE entry_id = NEW.id GROUP BY currency HAVING sum(amount_fx) <> 0
+    SELECT 1 FROM accounting_lines WHERE entry_id = NEW.id GROUP BY currency HAVING sum(amount) <> 0
   ) THEN
     RAISE EXCEPTION 'accounting: entry % does not balance in every currency', NEW.id;
   END IF;
@@ -221,7 +221,7 @@ BEGIN
       RAISE EXCEPTION 'accounting: an account''s ledger, code and type never change; open a new account';
     END IF;
     IF (NEW.is_postable IS DISTINCT FROM OLD.is_postable OR NEW.requires_party IS DISTINCT FROM OLD.requires_party
-        OR NEW.currency IS DISTINCT FROM OLD.currency)
+        OR NEW.fixed_currency IS DISTINCT FROM OLD.fixed_currency)
        AND EXISTS (SELECT 1 FROM accounting_lines WHERE account_id = OLD.id) THEN
       RAISE EXCEPTION 'accounting: account % has lines; its posting rules are fixed', OLD.id;
     END IF;
@@ -253,10 +253,10 @@ CREATE TRIGGER accounting_accounts_guard BEFORE INSERT OR UPDATE ON accounting_a
 -- ---- Ledgers -------------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_ledgers_guard() RETURNS trigger AS $$
 BEGIN
-  IF (NEW.currency, NEW.timezone, NEW.starts_on)
-       IS DISTINCT FROM (OLD.currency, OLD.timezone, OLD.starts_on)
+  IF (NEW.base_currency, NEW.timezone, NEW.starts_on)
+       IS DISTINCT FROM (OLD.base_currency, OLD.timezone, OLD.starts_on)
      AND EXISTS (SELECT 1 FROM accounting_entries WHERE ledger_id = OLD.id) THEN
-    RAISE EXCEPTION 'accounting: a ledger with entries keeps its currency, timezone and start date';
+    RAISE EXCEPTION 'accounting: a ledger with entries keeps its base currency, timezone and start date';
   END IF;
   RETURN NEW;
 END
@@ -300,7 +300,7 @@ BEGIN
     RAISE EXCEPTION 'accounting: period % cannot reopen behind a closed period', OLD.key;
   END IF;
   IF NEW.ledger_id <> OLD.ledger_id OR NEW.key <> OLD.key OR NEW.fiscal_year <> OLD.fiscal_year
-     OR NEW.starts_on <> OLD.starts_on OR NEW.ends_on <> OLD.ends_on THEN
+     OR NEW.starts_on <> OLD.starts_on OR NEW.ends_before <> OLD.ends_before THEN
     RAISE EXCEPTION 'accounting: a period''s identity and bounds never change';
   END IF;
   RETURN NEW;

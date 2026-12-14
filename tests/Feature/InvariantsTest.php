@@ -12,7 +12,7 @@ class InvariantsTest extends TestCase
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
         $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2', 500, '2026-01-11')), 'dup');
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
         $this->accounting->post($this->ledger, $this->sale('S3', 700));
 
         $report = $this->accounting->verify();
@@ -24,7 +24,7 @@ class InvariantsTest extends TestCase
     public function test_a_raw_write_that_bypasses_the_app_is_caught(): void
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $tamper = fn () => DB::table('accounting_lines')->insert([
             'entry_id' => $entry->getKey(),
@@ -32,9 +32,9 @@ class InvariantsTest extends TestCase
             'entry_date' => '2026-01-10',
             'line_no' => 3,
             'account_id' => $this->ledger->account('5000')->getKey(),
-            'amount' => 999,
             'currency' => 'USD',
-            'amount_fx' => 999,
+            'amount' => 999,
+            'base_amount' => 999,
         ]);
 
         if (self::usingPgsql()) {

@@ -22,7 +22,7 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
  * @property string $description
  * @property string $source_type
  * @property string $source_id
- * @property string $posting_role
+ * @property string $purpose with the source, the idempotency key ('issue', 'payment'...)
  * @property string $fingerprint
  * @property int $line_count
  * @property string|null $reverses_entry_id

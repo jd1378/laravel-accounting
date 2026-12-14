@@ -21,6 +21,7 @@ use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Reports\Balances;
+use Jd1378\Accounting\Reports\IncomeStatement;
 use Jd1378\Accounting\Reports\StatementLine;
 use Jd1378\Accounting\Reports\TrialBalance;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
@@ -41,31 +42,34 @@ final class Accounting
     }
 
     /**
-     * Declare a currency and how many decimals its booked smallest unit has
-     * (USD 2, IRR 0, USDT 6; at most 8). Idempotent; the scale never changes.
-     * The ledger never converts: scale is for display and exports.
+     * Declare a currency and the decimals of its minor unit, the unit amounts
+     * are stored in (USD 2, IRR 0, USDT 6; at most 8). Idempotent; the scale
+     * never changes. The ledger never converts: scale is for display and exports.
      */
     public function defineCurrency(string $code, int $scale, ?string $name = null): Currency
     {
         return $this->currencies->define($code, $scale, $name);
     }
 
-    /** @param  string  $currency  the functional currency (define it first) */
+    /**
+     * @param  string  $baseCurrency  the currency the books balance and report in
+     *                                (IAS 21 "functional currency"); define it first
+     */
     public function createLedger(
         string $name,
-        string $currency,
+        string $baseCurrency,
         string $timezone = 'UTC',
         ?Model $owner = null,
         DateTimeInterface|string|null $startsOn = null,
     ): Ledger {
-        $this->currencies->scale($currency);
+        $this->currencies->scale($baseCurrency);
         if (! in_array($timezone, timezone_identifiers_list(), true)) {
             throw new InvalidArgumentException("Unknown timezone {$timezone}.");
         }
 
         return Ledger::query()->create([
             'name' => $name,
-            'currency' => $currency,
+            'base_currency' => $baseCurrency,
             'timezone' => $timezone,
             'owner_type' => $owner?->getMorphClass(),
             'owner_id' => $owner === null ? null : (string) $owner->getKey(),
@@ -79,7 +83,7 @@ final class Accounting
      *
      * Parents must come before their children.
      *
-     * @param  list<array{code: string, name: string, type: AccountType|string, parent?: string|null, postable?: bool, requires_party?: bool, currency?: string|null, revalue?: bool}>  $chart
+     * @param  list<array{code: string, name: string, type: AccountType|string, parent?: string|null, postable?: bool, requires_party?: bool, fixed_currency?: string|null, revaluable?: bool}>  $chart
      */
     public function seedChart(Ledger $ledger, array $chart): void
     {
@@ -96,8 +100,8 @@ final class Accounting
                         'parent_id' => $parentId,
                         'is_postable' => $row['postable'] ?? true,
                         'requires_party' => $row['requires_party'] ?? false,
-                        'currency' => $row['currency'] ?? null,
-                        'revalue' => $row['revalue'] ?? false,
+                        'fixed_currency' => $row['fixed_currency'] ?? null,
+                        'revaluable' => $row['revaluable'] ?? false,
                     ],
                 );
             }
@@ -114,36 +118,41 @@ final class Accounting
         return $this->poster->reverse($entry, $reason, $actor, $date);
     }
 
-    /** Hard close: final; certifies the period. */
-    public function closePeriod(Ledger $ledger, string $key, ?Model $closedBy = null): Period
+    /** Soft close: only adjusting entries post; reversible with reopenPeriod(). */
+    public function softClosePeriod(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
-        return $this->periods->close($ledger, $key, $closedBy);
+        return $this->periods->softClose($ledger, $key, $actor);
     }
 
-    /** Soft close: only adjustments post; reversible with reopenPeriod(). */
-    public function softClosePeriod(Ledger $ledger, string $key): Period
+    /** Undo a soft close (never a hard one). Records who reopened it. */
+    public function reopenPeriod(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
-        return $this->periods->softClose($ledger, $key);
+        return $this->periods->reopen($ledger, $key, $actor);
     }
 
-    public function reopenPeriod(Ledger $ledger, string $key): Period
+    /** Hard close: final and irreversible; certifies what the period holds. */
+    public function hardClosePeriod(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
-        return $this->periods->reopen($ledger, $key);
+        return $this->periods->hardClose($ledger, $key, $actor);
     }
 
     /**
-     * Revalue foreign-currency monetary accounts on $date. $valueOf gives the
-     * functional value of a foreign balance: fn (Account, string $currency, int $units): int
+     * Re-measure revaluable accounts on $date. $toBaseAmount says what an
+     * amount in another currency is worth in the base currency:
+     * fn (Account $account, string $currency, int $amount): int
      */
-    public function revalue(Ledger $ledger, DateTimeInterface|string $date, callable $valueOf, ?Model $actor = null): ?Entry
+    public function revalue(Ledger $ledger, DateTimeInterface|string $date, callable $toBaseAmount, ?Model $actor = null): ?Entry
     {
-        return $this->periodEnd->revalue($ledger, $date, $valueOf, $actor);
+        return $this->periodEnd->revalue($ledger, $date, $toBaseAmount, $actor);
     }
 
-    /** Close revenue and expenses of a fiscal year into retained earnings. */
-    public function closeYear(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor = null): ?Entry
+    /**
+     * Post the closing entry of a fiscal year: revenue and expenses into the
+     * retained earnings account. It closes no period (see hardClosePeriod).
+     */
+    public function postYearEndClose(Ledger $ledger, string $fiscalYear, string $retainedEarnings, ?Model $actor = null): ?Entry
     {
-        return $this->periodEnd->closeYear($ledger, $fiscalYear, $retainedEarningsCode, $actor);
+        return $this->periodEnd->postYearEndClose($ledger, $fiscalYear, $retainedEarnings, $actor);
     }
 
     /**
@@ -151,7 +160,7 @@ final class Accounting
      * transactions, e.g. from a monthly scheduled job). Recommended when one
      * transaction may post into several periods: see PeriodManager::ensureRange.
      */
-    public function openPeriods(Ledger $ledger, DateTimeInterface $from, DateTimeInterface $to): void
+    public function preparePeriods(Ledger $ledger, DateTimeInterface $from, DateTimeInterface $to): void
     {
         $this->periods->ensureRange(
             $ledger,
@@ -165,15 +174,14 @@ final class Accounting
         return $this->periods->calendar()->key(CarbonImmutable::parse($date->format('Y-m-d'), 'UTC'));
     }
 
-    public function balance(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
+    /**
+     * Natural-sign balance. $currency null: in the base currency (what it is
+     * worth in the books). A code: the amount held in that currency, e.g.
+     * balance($wallet, currency: 'USDT').
+     */
+    public function balance(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): int
     {
-        return $this->balances->of($account, $asOf, $party);
-    }
-
-    /** Balance in a currency's own units (e.g. USDT held), natural sign. */
-    public function balanceIn(Account $account, string $currency, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
-    {
-        return $this->balances->inCurrency($account, $currency, $asOf, $party);
+        return $this->balances->of($account, $asOf, $party, $currency);
     }
 
     public function trialBalance(Ledger $ledger, DateTimeInterface|string|null $asOf = null): TrialBalance
@@ -182,13 +190,13 @@ final class Accounting
     }
 
     /** Revenue and expenses over a date range, without year-end closing entries. */
-    public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): TrialBalance
+    public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): IncomeStatement
     {
         return $this->balances->incomeStatement($ledger, $from, $to);
     }
 
     /**
-     * @param  string|null  $currency  null = functional value; a code = that currency's units
+     * @param  string|null  $currency  null = base amounts; a code = amounts in that currency
      * @return LazyCollection<int, StatementLine>
      */
     public function statement(Account $account, DateTimeInterface|string $from, DateTimeInterface|string $to, ?Model $party = null, ?string $currency = null): LazyCollection

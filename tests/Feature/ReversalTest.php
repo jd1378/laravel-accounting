@@ -64,7 +64,7 @@ class ReversalTest extends TestCase
     public function test_a_reversal_of_a_closed_period_is_dated_today(): void
     {
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->assertSame('2026-03-15', $this->accounting->reverse($original, 'late find')->entry_date->toDateString());
     }

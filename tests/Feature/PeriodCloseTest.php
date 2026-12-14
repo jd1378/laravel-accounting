@@ -16,7 +16,7 @@ class PeriodCloseTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
         $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-01-20'));
 
-        $period = $this->accounting->closePeriod($this->ledger, '2026-01', $this->customer);
+        $period = $this->accounting->hardClosePeriod($this->ledger, '2026-01', $this->customer);
 
         $this->assertTrue($period->isClosed());
         $this->assertSame(2, $period->entry_count);
@@ -28,15 +28,15 @@ class PeriodCloseTest extends TestCase
 
     public function test_closing_twice_is_a_no_op(): void
     {
-        $a = $this->accounting->closePeriod($this->ledger, '2026-01');
-        $b = $this->accounting->closePeriod($this->ledger, '2026-01');
+        $a = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $b = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->assertSame($a->checksum, $b->checksum);
     }
 
     public function test_nothing_posts_into_a_closed_period(): void
     {
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->expectException(PeriodClosed::class);
         $this->accounting->post($this->ledger, $this->sale('late', 100, '2026-01-31'));
@@ -44,8 +44,8 @@ class PeriodCloseTest extends TestCase
 
     public function test_nothing_posts_behind_the_last_close_even_into_an_unused_period(): void
     {
-        $this->accounting->closePeriod($this->ledger, '2026-01');
-        $this->accounting->closePeriod($this->ledger, '2026-02');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
 
         // 2025-11 has no period row yet; it is still behind the close.
         $this->expectException(PeriodClosed::class);
@@ -55,7 +55,7 @@ class PeriodCloseTest extends TestCase
     public function test_a_period_cannot_close_before_it_ends(): void
     {
         $this->expectException(PeriodNotClosable::class);
-        $this->accounting->closePeriod($this->ledger, '2026-03');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-03');
     }
 
     public function test_periods_close_in_order(): void
@@ -63,7 +63,7 @@ class PeriodCloseTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
 
         $this->expectException(PeriodNotClosable::class);
-        $this->accounting->closePeriod($this->ledger, '2026-02');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
     }
 
     public function test_balances_roll_forward_from_closed_periods_exactly(): void
@@ -83,8 +83,8 @@ class PeriodCloseTest extends TestCase
         ];
         $tbBefore = $this->accounting->trialBalance($this->ledger);
 
-        $this->accounting->closePeriod($this->ledger, '2026-01');
-        $this->accounting->closePeriod($this->ledger, '2026-02');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
 
         $after = [
             $this->accounting->balance($cash),
@@ -115,7 +115,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_a_closed_period_model_is_final(): void
     {
-        $period = $this->accounting->closePeriod($this->ledger, '2026-01');
+        $period = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->expectException(ImmutableRecord::class);
         $period->update(['status' => 'open']);
@@ -124,7 +124,7 @@ class PeriodCloseTest extends TestCase
     public function test_corrections_of_a_closed_period_post_in_the_open_one(): void
     {
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $reversal = $this->accounting->reverse($sale, 'customer never paid');
 
@@ -138,7 +138,7 @@ class PeriodCloseTest extends TestCase
         config(['accounting.periods.sequential_close' => false]);
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
         $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-02-10'));
-        $this->accounting->closePeriod($this->ledger, '2026-02');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
         config(['accounting.periods.sequential_close' => true]);
 
         $this->assertSame(3_000, $this->accounting->balance($this->ledger->account('1100')));

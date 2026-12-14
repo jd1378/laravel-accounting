@@ -2,16 +2,14 @@
 
 A double-entry accounting core for Laravel. It is designed so that the books cannot silently go wrong:
 
-- **Append-only journal**: entries with signed integer lines in minor units. Corrections are reversals.
+- **Append-only journal**: entries with signed integer lines in minor units. Corrections are reversals, never edits.
 - **Balanced by the database**: a deferred PostgreSQL constraint checks every entry at commit.
-- **Idempotent posting**: one entry per `(source document, posting role)`. A retry returns the existing entry; a conflicting replay is refused.
-- **Soft and hard period close**: a soft close lets only adjustments in and can be reopened. A hard close is final and stores a certificate. A lock protocol prevents posting into a period that is closing, and nothing can be dated behind the last close.
-- **Multi-currency on integers**: each line holds its units in its own currency and its value in the ledger's functional currency. Exchanges are netted through a currency trading account automatically, and there is a revaluation operation. Your code does the converting; the ledger never sees a decimal.
-- **Year-end close** into retained earnings, plus an income statement that leaves the closing entries out.
-- **Derived balances**: balances roll forward from certified closed-period totals.
-- **Invariant checker** (`php artisan accounting:verify`), extensible with your own domain checks.
-- **Gapless numbering** for entries and for your own documents.
-- **Pluggable fiscal calendars**: Gregorian months with any fiscal-year start, or Jalali (Persian).
+- **Idempotent posting**: one entry per `(source document, purpose)`. A retry returns the existing entry; a conflicting replay is refused.
+- **Soft and hard period close**: a soft close lets only adjusting entries in and can be reopened. A hard close is final and stores a certificate. A lock protocol keeps postings and closes from racing, and nothing can be dated behind the last close.
+- **Several currencies, integers only**: each line records how much of its currency it moves and what that is worth in the ledger's base currency. Exchanges are netted through a currency trading account automatically. Your code converts; the ledger never sees a decimal or a rate.
+- **Period-end operations**: revaluation, and the year-end close into retained earnings. Both can be re-run safely.
+- **Reports and checks**: derived balances (rolled forward from closed periods), trial balance, income statement, statements, and an invariant checker (`php artisan accounting:verify`).
+- **Gapless numbering** and **pluggable fiscal calendars** (Gregorian with any fiscal-year start, or Jalali).
 
 Read [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) for the reasoning behind every rule, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the package implements them.
 
@@ -37,21 +35,22 @@ To customize the migrations, set `run_migrations` to `false` and publish them wi
 use Jd1378\Accounting\Facades\Accounting;
 use Jd1378\Accounting\Posting\EntryDraft;
 
-// Currencies: code + decimals of the smallest booked unit (at most 8).
+// Currencies: code + decimals of the minor unit amounts are stored in (at most 8).
 Accounting::defineCurrency('USD', 2);
 
-// One ledger per set of books (tenant, company...), in its functional currency.
+// One ledger per set of books (tenant, company...). Its base currency is the
+// one it balances and reports in.
 $ledger = Accounting::createLedger('Acme Ltd', 'USD', 'America/Toronto', owner: $team);
 
 Accounting::seedChart($ledger, [
-    ['code' => '1000', 'name' => 'Assets',       'type' => 'asset', 'postable' => false],
-    ['code' => '1100', 'name' => 'Bank',         'type' => 'asset', 'parent' => '1000'],
-    ['code' => '1200', 'name' => 'Receivables',  'type' => 'asset', 'parent' => '1000', 'requires_party' => true],
-    ['code' => '2100', 'name' => 'Accrued expenses', 'type' => 'liability'],
+    ['code' => '1000', 'name' => 'Assets',            'type' => 'asset', 'postable' => false],
+    ['code' => '1100', 'name' => 'Bank',              'type' => 'asset', 'parent' => '1000'],
+    ['code' => '1200', 'name' => 'Receivables',       'type' => 'asset', 'parent' => '1000', 'requires_party' => true],
+    ['code' => '2100', 'name' => 'Accrued expenses',  'type' => 'liability'],
     ['code' => '2300', 'name' => 'Sales tax payable', 'type' => 'liability'],
     ['code' => '3900', 'name' => 'Retained earnings', 'type' => 'equity'],
-    ['code' => '4000', 'name' => 'Sales',        'type' => 'revenue'],
-    ['code' => '5000', 'name' => 'Rent',         'type' => 'expense'],
+    ['code' => '4000', 'name' => 'Sales',             'type' => 'revenue'],
+    ['code' => '5000', 'name' => 'Rent',              'type' => 'expense'],
 ]);
 
 // Post inside the transaction that saves the document.
@@ -66,7 +65,7 @@ DB::transaction(function () use ($ledger, $invoice) {
             ->by(auth()->user()));
 });
 
-// Payment: same document, another role.
+// Payment: same document, another purpose.
 Accounting::post($ledger, EntryDraft::for($invoice, 'payment', today(), "Payment {$invoice->number}")
     ->debit('1100', $invoice->total)
     ->credit('1200', $invoice->total, party: $invoice->customer));
@@ -75,72 +74,88 @@ Accounting::post($ledger, EntryDraft::for($invoice, 'payment', today(), "Payment
 // date while its period is open, else today.
 Accounting::reverse($entry, 'Wrong customer', auth()->user());
 
-// Pre-create period rows from a monthly scheduled job (avoids lock contention).
-Accounting::openPeriods($ledger, now(), now()->addMonths(2));
-
-// Month end: soft close (only ->asAdjustment() drafts post), then hard close when final.
-Accounting::softClosePeriod($ledger, '2026-11');
-Accounting::post($ledger, EntryDraft::forRef('accrual', 'nov-rent', 'accrue', '2026-11-30', 'Accrued rent')
-    ->debit('5000', 90_000)->credit('2100', 90_000)->asAdjustment());
-Accounting::closePeriod($ledger, '2026-11', auth()->user());   // final
-
-// Year end: revenue and expenses into retained earnings (re-runnable).
-Accounting::closeYear($ledger, '2026', '3900', auth()->user());
-Accounting::incomeStatement($ledger, '2026-01-01', '2026-12-31')->netIncome();
-
 // Read
-Accounting::balance($ledger->account('1200'));                       // all time
-Accounting::balance($ledger->account('1200'), '2026-11-30', $customer); // one customer, as of a date
+Accounting::balance($ledger->account('1200'));                                // all time
+Accounting::balance($ledger->account('1200'), '2026-11-30', $customer);        // one customer, as of a date
 Accounting::trialBalance($ledger)->isBalanced();
+Accounting::incomeStatement($ledger, '2026-01-01', '2026-12-31')->netIncome();
 foreach (Accounting::statement($ledger->account('1100'), '2026-11-01', '2026-11-30') as $line) { /* ... */ }
 
 // Gapless numbers for your own documents (inside the saving transaction)
 $seq = Accounting::nextNumber($ledger, 'INV', '2026');
 ```
 
-Amounts are **integers in the currency's smallest booked unit** (cents for USD, rials for IRR). `debit()` and `credit()` take positive amounts. Lines are stored signed: debit positive, credit negative.
+Amounts are **integers in minor units** (cents for USD, rials for IRR). `debit()` and `credit()` take positive amounts. Lines are stored signed: debit positive, credit negative.
 
-### Multiple currencies
+Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException`, or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. See ARCHITECTURE.md.
+
+### Closing periods and years
 
 ```php
-// config/accounting.php: 'fx' => ['trading_account' => '7900'],   // revenue-type "FX gains and losses"
+// Create period rows ahead of time, from a monthly scheduled job (avoids lock contention).
+Accounting::preparePeriods($ledger, now(), now()->addMonths(2));
+
+// Month end: soft close. Only adjusting entries post now; reopenPeriod() undoes it.
+Accounting::softClosePeriod($ledger, '2026-11', auth()->user());
+Accounting::post($ledger, EntryDraft::forRef('accrual', 'nov-rent', 'accrue', '2026-11-30', 'Accrued rent')
+    ->debit('5000', 90_000)->credit('2100', 90_000)
+    ->asAdjustingEntry());                       // authorize who may do this
+
+// Year end: move revenue and expenses into retained earnings (re-runnable).
+Accounting::postYearEndClose($ledger, '2026', retainedEarnings: '3900', actor: auth()->user());
+
+// When final (e.g. after the audit): hard close, irreversible.
+Accounting::hardClosePeriod($ledger, '2026-11', auth()->user());
+```
+
+Years close in order (`postYearEndClose` refuses a year whose predecessor is unclosed), and a year-end close is never reversed: post the adjustment and run `postYearEndClose` again.
+
+### Several currencies
+
+Every line records **two numbers**:
+
+- `amount`: how much of the line's own currency it moves, e.g. 100 USDT;
+- `base_amount`: what that was worth in the ledger's base currency when posted, e.g. $100.00.
+
+The USDT stays USDT. `balance($wallet, currency: 'USDT')` returns exactly the USDT held, whatever the rate does. `balance($wallet)` without a currency returns what it is worth in the books. The base amount exists because double entry, P&L, the balance sheet and tax all need one measuring currency (see BEST_PRACTICES 4.5).
+
+```php
+// config/accounting.php:
+//   'exchange' => ['trading_account' => '7900'],   // a revenue-type "Exchange gains and losses" account
 Accounting::defineCurrency('USDT', 6);
 Accounting::seedChart($ledger, [
-    ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'currency' => 'USDT', 'revalue' => true],
-    ['code' => '2150', 'name' => 'User USDT balances', 'type' => 'liability', 'currency' => 'USDT',
-     'requires_party' => true, 'revalue' => true],
-    ['code' => '7900', 'name' => 'FX gains and losses', 'type' => 'revenue'],
+    ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
+    ['code' => '2150', 'name' => 'User USDT balances', 'type' => 'liability', 'fixed_currency' => 'USDT',
+     'requires_party' => true, 'revaluable' => true],
+    ['code' => '1250', 'name' => 'USDT receivables', 'type' => 'asset', 'fixed_currency' => 'USDT', 'requires_party' => true],
+    ['code' => '7900', 'name' => 'Exchange gains and losses', 'type' => 'revenue'],
 ]);
 
-// You convert (with the rate source you trust) and post units + value.
+// You convert (with the rate source you trust) and post both numbers.
 Accounting::post($ledger, EntryDraft::for($deposit, 'deposit', $deposit->date, 'USDT deposit')
-    ->debit('1150', 100_000000, currency: 'USDT', functional: 10_000)              // 100 USDT = $100.00
-    ->credit('2150', 100_000000, $user, currency: 'USDT', functional: 10_000));
+    ->debit('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)          // 100 USDT, worth $100.00
+    ->credit('2150', 100_000000, $user, currency: 'USDT', baseAmount: 10_000));
 
 // An exchange: the trading lines are added for you.
 Accounting::post($ledger, EntryDraft::for($swap, 'convert', $swap->date, 'Buy USDT')
-    ->debit('1150', 100_000000, currency: 'USDT', functional: 10_000)
+    ->debit('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
     ->credit('1100', 10_000));
 
-// Month end: bring foreign monetary balances to the closing rate (your rate, your rounding).
-Accounting::revalue($ledger, '2026-11-30', fn (Account $a, string $currency, int $units): int
-    => $rates->toUsdCents($currency, $units, '2026-11-30'));
+// A realized difference at settlement is explicit. Invoiced 100 USDT at $100, paid when worth $110:
+Accounting::post($ledger, EntryDraft::for($payment, 'payment', $payment->date, 'USDT payment')
+    ->debit('1150', 100_000000, currency: 'USDT', baseAmount: 11_000)
+    ->credit('1250', 100_000000, $customer, currency: 'USDT', baseAmount: 10_000)
+    ->exchangeGain('USDT', 1_000));
 
-Accounting::balanceIn($ledger->account('2150'), 'USDT', party: $user);   // units
-Accounting::balance($ledger->account('7900'));                           // FX result
+// Period end: re-measure revaluable balances (your rate, your rounding).
+Accounting::revalue($ledger, '2026-11-30', fn (Account $account, string $currency, int $amount): int
+    => $rates->toUsdCents($currency, $amount, '2026-11-30'));
+
+Accounting::balance($ledger->account('2150'), party: $user, currency: 'USDT');   // USDT owed to the user
+Accounting::balance($ledger->account('7900'));                                     // exchange result in USD
 ```
 
-Every entry balances in value and in each currency's units. Your own lines must balance in value (conversion rounding of 1 unit per foreign line is absorbed onto the trading account); a mistyped value is refused rather than booked as FX profit. A realized difference at settlement is explicit:
-
-```php
-// Invoiced 100 USDT at $100, paid when worth $110:
-EntryDraft::for($payment, 'payment', $payment->date, 'USDT payment')
-    ->debit('1150', 100_000000, currency: 'USDT', functional: 11_000)
-    ->credit('1250', 100_000000, $customer, currency: 'USDT', functional: 10_000)
-    ->fxResult('USDT', 1_000);   // realized gain, on the trading account
-```
-
-Years close in order (`closeYear` refuses a year whose predecessor is unclosed), and a year-end close is never reversed: post the adjustment and run `closeYear` again.
+Every entry balances in the base currency and in each currency on its own. Your lines must balance in base amounts (conversion rounding of 1 per foreign line is absorbed onto the trading account), so a mistyped base amount is refused rather than booked as exchange profit.
 
 ### Errors
 
@@ -148,16 +163,14 @@ Every refusal extends `Jd1378\Accounting\Exceptions\AccountingException`:
 
 | Exception | When |
 |---|---|
-| `InvalidEntry` | Unbalanced (in value or units), fewer than 2 lines, unknown/group/archived account, wrong currency for the account, undefined currency, foreign line without its value, missing party on a control account, amount over the cap, date too far ahead |
-| `PeriodClosed` | Date inside or behind a closed period (or a soft-closed one, unless an adjustment), or before the books start |
+| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, wrong currency for the account, undefined currency, foreign line without its base amount, missing party on a control account, amount over the cap, date too far ahead |
+| `PeriodClosed` | Date inside or behind a hard-closed period (or a soft-closed one, unless an adjusting entry), or before the books start |
 | `PeriodNotClosable` | Period not ended yet, an earlier period still open, or reopening behind a hard close |
-| `IdempotencyConflict` | Same source and role already posted with different lines |
-| `CannotReverse` | Reversing a reversal, no reason given, already reversed, or a hand-built "reversal" that does not mirror its original |
-| `ImmutableRecord` | Updating or deleting an entry, line or closed period; changing an account's identity, a currency's scale, or a used ledger's currency, timezone or start date |
+| `IdempotencyConflict` | Same source and purpose already posted with different lines |
+| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, already reversed, or a hand-built "reversal" that does not mirror its original |
+| `ImmutableRecord` | Updating or deleting an entry, line or hard-closed period; changing an account's identity, a currency's scale, or a used ledger's base currency, timezone or start date |
 
 On PostgreSQL, a write that bypasses the package and breaks a rule fails with a `QueryException`. The deferred balance check fails at COMMIT, which Laravel raises as a bare `PDOException`.
-
-Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException`, or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. See ARCHITECTURE.md.
 
 ### Fiscal calendar
 

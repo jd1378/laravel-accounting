@@ -13,7 +13,7 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 /**
  * @property string $id
  * @property string $name
- * @property string $currency functional currency
+ * @property string $base_currency the currency the books balance in (IAS 21 "functional currency")
  * @property string $timezone
  * @property CarbonImmutable|null $starts_on
  */
@@ -38,9 +38,9 @@ class Ledger extends Model
         // Currency and timezone give every stored amount and date its meaning;
         // moving the books start would strand history. Fixed once posted to.
         static::updating(function (Ledger $ledger) {
-            if ($ledger->isDirty(['currency', 'timezone', 'starts_on'])
+            if ($ledger->isDirty(['base_currency', 'timezone', 'starts_on'])
                 && $ledger->entries()->exists()) {
-                throw new ImmutableRecord('A ledger with entries keeps its currency, timezone and start date.');
+                throw new ImmutableRecord('A ledger with entries keeps its base currency, timezone and start date.');
             }
         });
     }
@@ -71,9 +71,9 @@ class Ledger extends Model
         return CarbonImmutable::now($this->timezone)->startOfDay();
     }
 
-    public function functionalCurrency(): Currency
+    public function baseCurrency(): Currency
     {
-        return Currency::query()->findOrFail($this->currency);
+        return Currency::query()->findOrFail($this->base_currency);
     }
 
     public function account(string $code): Account

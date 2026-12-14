@@ -18,7 +18,7 @@ src/
   Currencies/CurrencyBook          currency registry (code + scale)
   Periods/*Calendar                PeriodCalendar implementations
   Sequences/SequenceAllocator      gapless counters
-  Reports/Balances                 balance (value or units), trial balance, income statement, statement
+  Reports/Balances                 balance (base or a currency), trial balance, income statement, statement
   Invariants/                      Invariant interface, checker, built-in checks
   Models/                          Eloquent models (read side; writes go through Poster)
   Console/VerifyCommand            accounting:verify
@@ -31,12 +31,14 @@ Dependency direction: `Accounting` → `Poster`, `PeriodManager`, `PeriodEnd`, `
 | Table | Mutability | Notes |
 |---|---|---|
 | `accounting_currencies` | name mutable | code and scale (0..8) never change; scale is metadata, never used in arithmetic |
-| `accounting_ledgers` | name and owner mutable | functional currency, timezone and start date frozen once entries exist |
-| `accounting_accounts` | name, parent, archived_at, revalue mutable | code, type and ledger immutable; posting rules and fixed currency frozen once used; parent is a group of the same ledger and type, no cycles |
-| `accounting_periods` | open ⇄ soft_closed → closed | bounds and identity immutable; closed is final |
-| `accounting_entries` | append-only | idempotency key, `line_count`, `fingerprint`, `reverses_entry_id`, `is_adjustment` |
-| `accounting_lines` | append-only | signed `amount` (functional value), `currency` + signed `amount_fx` (units), denormalized `ledger_id` + `entry_date`, party |
-| `accounting_period_balances` | append-only | per account and currency: functional debit/credit turnover and net units, written at close |
+| `accounting_ledgers` | name and owner mutable | `base_currency` (IAS 21 functional currency), timezone and start date frozen once entries exist |
+| `accounting_accounts` | name, parent, archived_at, `revaluable` mutable | code, type and ledger immutable; `is_postable`, `requires_party`, `fixed_currency` frozen once used; parent is a group of the same ledger and type, no cycles |
+| `accounting_periods` | open ⇄ soft_closed → closed | `[starts_on, ends_before)` and identity immutable; records who soft-closed, reopened and hard-closed; closed is final |
+| `accounting_entries` | append-only | idempotency key `(source_type, source_id, purpose)`, `line_count`, `fingerprint`, `reverses_entry_id`, `is_adjustment` |
+| `accounting_lines` | append-only | `currency` + signed `amount` (how much of it) + signed `base_amount` (worth in the base currency), denormalized `ledger_id` + `entry_date`, party |
+| `accounting_period_balances` | append-only | per account and currency: `net_amount`, `base_debit`, `base_credit`, written at hard close |
+
+**One vocabulary everywhere.** `amount` always means "how much of this line's `currency`"; `base_amount` always means "what it is worth in the ledger's base currency". The draft API uses the same pair (`debit($code, $amount, currency:, baseAmount:)`), and `balance(..., currency:)` reads either.
 | `accounting_sequences` | counter | `(ledger, series, scope)` |
 
 Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source, actor, party, closed_by) are `(type, id)` string pairs, so integer, UUID and ULID keys all work.
@@ -45,8 +47,8 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 | Rule (BEST_PRACTICES §) | Application | Database (pgsql) | Invariant |
 |---|---|---|---|
-| Balanced entries, in value and per currency (2, 4.5, 10.2) | `Poster::resolve` | deferred `accounting_entries_balanced` | `EntriesBalance`, `LedgerBalances` |
-| Currency rules: units = value in functional currency, fixed-currency accounts (4.5) | `Poster::resolve`, `Poster::accounts` | line guard; `accounting_currencies_guard` | `LinesMatchTheirEntry` |
+| Balanced entries, in base amounts and per currency (2, 4.5, 10.2) | `Poster::resolve` | deferred `accounting_entries_balanced` | `EntriesBalance`, `LedgerBalances` |
+| Currency rules: `amount` = `base_amount` on base-currency lines, fixed-currency accounts (4.5) | `Poster::resolve`, `Poster::accounts` | line guard; `accounting_currencies_guard` | `LinesMatchTheirEntry` |
 | Exchanges net through the trading account (4.5) | `Poster::resolve` adds the lines | per-currency balance at commit | `EntriesBalance` |
 | Soft close: adjustments only (8.1) | `periodForPosting(…, adjustment)` | entry guard | n/a |
 | No lines added later (10.2) | lines written once in `Poster::write` | `accounting_lines_insert_guard` count check | `EntriesBalance` |
@@ -73,27 +75,27 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 **Row locks, not advisory locks.** Posting share-locks the ledger row; closing locks it for update. This is portable across drivers (MySQL `LOCK IN SHARE MODE`; SQLite serializes writers anyway), visible in `pg_locks`, and free of hash collisions. The cost: a close waits for in-flight postings of that ledger, and a ledger row cannot be updated (renamed) while postings run. Both are acceptable.
 
-**Fingerprint excludes date and text.** A retry across midnight or with a reworded description is still a retry. Two genuinely different postings of the same source and role with identical lines but different dates would be treated as one. That is correct: give them different roles.
+**Fingerprint excludes date and text.** A retry across midnight or with a reworded description is still a retry. Two genuinely different postings of the same source and purpose with identical lines but different dates would be treated as one. That is correct: give them different purposes.
 
 **Reversal is idempotent per original.** The reversal's idempotency key is `('accounting_entry', original id, 'reversal')`, so reversing twice returns the first reversal (with its original reason). The source type is a fixed string, so apps that enforce a morph map need no entry for `Entry`.
 
 **Reversal dating.** By default a reversal is dated on the original's date while that period is open (the period then shows the truth), otherwise today in the ledger's timezone. Pass `$date` to override, for example to book a material prior-period correction your own way (BEST_PRACTICES 6.2).
 
-**Lock order: ledger, counter, period.** Posting share-locks the ledger, then takes the number counter, then reads or creates the period row. Pre-create period rows with `Accounting::openPeriods()` from a scheduled job. Then postings only read period rows, and two transactions that each post into several new periods cannot deadlock on each other's uncommitted period rows. Two transactions that post into two fiscal years in opposite orders can still deadlock on the counters; Laravel raises `DeadlockException`, and the caller retries.
+**Lock order: ledger, counter, period.** Posting share-locks the ledger, then takes the number counter, then reads or creates the period row. Pre-create period rows with `Accounting::preparePeriods()` from a scheduled job. Then postings only read period rows, and two transactions that each post into several new periods cannot deadlock on each other's uncommitted period rows. Two transactions that post into two fiscal years in opposite orders can still deadlock on the counters; Laravel raises `DeadlockException`, and the caller retries.
 
 **READ COMMITTED is required** for the idempotency race path. After a unique violation the poster re-reads the winning entry. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction) the winner is invisible to the snapshot, so the original `UniqueConstraintViolationException` is rethrown and the caller must retry the transaction.
 
-**Soft close, then hard close.** `softClosePeriod()` stops ordinary postings while drafts marked `->asAdjustment()` (accruals, audit adjustments, revaluation, the year-end close) still post. `reopenPeriod()` undoes a soft close; it also reopens later soft-closed periods, so a soft close never sits after an open period. `closePeriod()` is final and certifies. The usual cadence: soft-close each month a few days after it ends, revalue, then hard-close once the year's audit is done. Who may post adjustments is your application's authorization decision.
+**Soft close, then hard close.** `softClosePeriod()` stops ordinary postings while drafts marked `->asAdjustingEntry()` (accruals, audit adjustments, revaluation, the year-end close) still post. `reopenPeriod()` undoes a soft close; it also reopens later soft-closed periods, so a soft close never sits after an open period. `hardClosePeriod()` is final and certifies. `postYearEndClose()` only posts the closing entry; it locks no period. The usual cadence: soft-close each month a few days after it ends, revalue, then hard-close once the year's audit is done. Who may post adjustments is your application's authorization decision.
 
-**The application converts currencies; the ledger stores integers.** A foreign line carries its units (`amount_fx`, smallest booked unit of its currency) and its functional value (`amount`). The ledger never sees a rate. This keeps decimal arithmetic, rate sources and rounding policy in one place: yours. The ledger still enforces balance in value and per currency, adds the trading lines for exchanges, and absorbs at most 1 unit per line of conversion rounding where no exchange took place; anything more is refused.
+**The application converts currencies; the ledger stores integers.** A line in another currency carries its `amount` (minor units of that currency) and its `base_amount`. The ledger never sees a rate. This keeps decimal arithmetic, rate sources and rounding policy in one place: yours. The ledger still enforces balance in base amounts and per currency, adds the trading lines for exchanges, and absorbs at most 1 per line of conversion rounding where no exchange took place; anything more is refused.
 
-**One trading account, two jobs.** `accounting.fx.trading_account` nets every exchange and is the counter-account of every revaluation. Its balance per currency is the open position; its functional balance is the FX result (realized and unrealized together). Separate realized from unrealized only if you need it: that requires open-item matching.
+**One trading account, two jobs.** `accounting.exchange.trading_account` nets every exchange and is the counter-account of every revaluation. Its balance per currency is the open position; its base balance is the exchange result (realized and unrealized together). Separate realized from unrealized only if you need it: that requires open-item matching.
 
-**Typos never become FX results.** Before any trading line is added, the caller's lines must balance in value (within 1 per foreign line), and unbalanced units must span at least two currencies (an exchange). A realized difference at settlement goes on an explicit `->fxResult($currency, $gain)` line. The trading account must be postable, take every currency and need no party; that is checked when it is first used.
+**Typos never become exchange results.** Before any trading line is added, the caller's lines must balance in base amounts (within 1 per foreign line), and unbalanced amounts must span at least two currencies (an exchange). A realized difference at settlement goes on an explicit `->exchangeGain()` / `->exchangeLoss()` line. The trading account must be postable, take every currency and need no party; that is checked when it is first used.
 
-**Revaluation and year-end close are re-runnable and locked.** Each run reads balances and posts under the ledger's exclusive lock, so nothing lands in between. It posts only what is still left (a supplementary entry with role `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left. A retry or a late adjustment is therefore handled without conflicts. Further rules:
+**Revaluation and year-end close are re-runnable and locked.** Each run reads balances and posts under the ledger's exclusive lock, so nothing lands in between. It posts only what is still left (a supplementary entry with purpose `revaluation:2`, `year_end_close:2`, ...), and nothing when nothing is left. A retry or a late adjustment is therefore handled without conflicts. Further rules:
 - years close in order;
-- a year-end close is never reversed (post the adjustment and re-run `closeYear()`);
+- a year-end close is never reversed (post the adjustment and re-run `postYearEndClose()`);
 - a revaluation cannot be dated before an existing one;
 - the income statement leaves out entries whose source is a fiscal-year close;
 - a reversal of an adjustment is itself an adjustment.
@@ -138,8 +140,8 @@ The core holds everything that shapes **immutable** data, because changing it af
 ## Known limits (v0.1)
 
 - No reopening of a hard-closed period (by design; BEST_PRACTICES 8.5).
-- FX result is not split into realized and unrealized (needs open-item matching).
+- The exchange result is not split into realized and unrealized (needs open-item matching).
 - No accrual schedules, open-item allocation, manual-journal approval workflow, bank reconciliation or tax engine. These only add tables on top of `post()`, so they can come later without touching posted data; BEST_PRACTICES 14, 16 and 17 give the designs.
-- No balance sheet report (trial balance + income statement + `closeYear` cover the data; presentation is yours).
+- No balance sheet report (trial balance + income statement + `postYearEndClose` cover the data; presentation is yours).
 - MySQL is untested.
 - Amounts and sums are PHP ints; a sum beyond 2^63 throws `OverflowException` rather than saturating.

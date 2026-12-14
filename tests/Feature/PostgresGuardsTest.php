@@ -60,7 +60,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_a_raw_entry_behind_a_close_is_refused(): void
     {
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
         $march = $this->accounting->post($this->ledger, $this->sale('S1'))->period_id;
 
         // Even pointing at an open period row, a date behind the close is refused.
@@ -73,7 +73,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_a_closed_period_never_reopens(): void
     {
-        $period = $this->accounting->closePeriod($this->ledger, '2026-01');
+        $period = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->update(['status' => 'open']));
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete());
@@ -89,7 +89,7 @@ class PostgresGuardsTest extends TestCase
             DB::table('accounting_lines')->insert([
                 'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'line_no' => 1,
                 'account_id' => $other->account('1100')->getKey(), 'amount' => 100,
-                'currency' => 'USD', 'amount_fx' => 100,
+                'currency' => 'USD', 'base_amount' => 100,
             ]);
             $this->rawLine($id, 2, '4000', -100, '2026-03-10');
         }));
@@ -123,7 +123,7 @@ class PostgresGuardsTest extends TestCase
         // The entry trigger takes the ledger FOR SHARE, so even a raw writer waits.
         $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-02');
         $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
-            "insert into accounting_entries (id, ledger_id, period_id, entry_date, description, source_type, source_id, posting_role, fingerprint, line_count, created_at)
+            "insert into accounting_entries (id, ledger_id, period_id, entry_date, description, source_type, source_id, purpose, fingerprint, line_count, created_at)
              values ('".Str::ulid()."', '{$this->ledger->getKey()}', '{$period->getKey()}', '2026-02-10', 'raw', 'raw', 'r1', 'raw', '".str_repeat('0', 64)."', 2, now())",
         )));
 
@@ -153,7 +153,7 @@ class PostgresGuardsTest extends TestCase
     public function test_purge_erases_a_whole_ledger(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
         $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2')), 'dup');
 
         $this->accounting->purgeLedger($this->ledger);
@@ -165,7 +165,7 @@ class PostgresGuardsTest extends TestCase
     public function test_purge_cannot_rewrite_history(): void
     {
         $entry = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
-        $this->accounting->closePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->assertRefused(fn () => DB::transaction(function () use ($entry) {
             DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
@@ -221,7 +221,7 @@ class PostgresGuardsTest extends TestCase
     public function test_currency_rules_are_enforced_by_the_database(): void
     {
         $this->accounting->seedChart($this->ledger, [
-            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'currency' => 'USDT'],
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
         ]);
 
         // Balanced in value but not in USDT units: refused at commit.
@@ -230,7 +230,7 @@ class PostgresGuardsTest extends TestCase
             $this->rawFxLine($id, 1, '1150', 100, 'USDT', 1_000000);
             $this->rawFxLine($id, 2, '1100', -100, 'USDT', -2_000000);
         }));
-        // A functional-currency line whose units differ from its value.
+        // A base-currency line whose amount differs from its base amount.
         $this->assertRefused(fn () => DB::transaction(function () {
             $id = $this->rawEntry('2026-03-10', 2);
             $this->rawFxLine($id, 1, '1100', 100, 'USD', 101);
@@ -263,7 +263,7 @@ class PostgresGuardsTest extends TestCase
         DB::table('accounting_lines')->insert([
             'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10',
             'line_no' => $no, 'account_id' => $this->ledger->account($code)->getKey(),
-            'amount' => $amount, 'currency' => $currency, 'amount_fx' => $fx,
+            'currency' => $currency, 'amount' => $fx, 'base_amount' => $amount,
         ]);
     }
 
@@ -288,7 +288,7 @@ class PostgresGuardsTest extends TestCase
         DB::table('accounting_entries')->insert([
             'id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $periodId,
             'entry_date' => $date, 'description' => 'raw', 'source_type' => 'raw', 'source_id' => $id,
-            'posting_role' => 'raw', 'fingerprint' => str_repeat('0', 64), 'line_count' => $lineCount,
+            'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'line_count' => $lineCount,
             'created_at' => now(),
         ]);
 
@@ -300,7 +300,7 @@ class PostgresGuardsTest extends TestCase
         DB::table('accounting_lines')->insert([
             'entry_id' => $entryId, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => $date,
             'line_no' => $no, 'account_id' => $this->ledger->account($code)->getKey(), 'amount' => $amount,
-            'currency' => 'USD', 'amount_fx' => $amount,
+            'currency' => 'USD', 'base_amount' => $amount,
         ]);
     }
 }
