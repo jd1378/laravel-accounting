@@ -94,7 +94,7 @@ final class Poster
             throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
         }
         if ($original->source_type === self::FISCAL_YEAR_SOURCE) {
-            throw new CannotReverse('A year-end close is not reversed: post the adjustment and run closeYear() again.');
+            throw new CannotReverse('A year-end close is not reversed: post the adjustment and run postYearEndClose() again.');
         }
         if (trim($reason) === '') {
             throw new CannotReverse('A reversal needs a reason.');
