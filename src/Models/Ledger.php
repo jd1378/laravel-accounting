@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 
 /**
@@ -32,6 +33,18 @@ class Ledger extends Model
             'currency_scale' => 'integer',
             'starts_on' => 'immutable_date',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        // Scale and timezone give every stored amount and date its meaning;
+        // moving the books start would strand history. Fixed once posted to.
+        static::updating(function (Ledger $ledger) {
+            if ($ledger->isDirty(['currency', 'currency_scale', 'timezone', 'starts_on'])
+                && $ledger->entries()->exists()) {
+                throw new ImmutableRecord('A ledger with entries keeps its currency, scale, timezone and start date.');
+            }
+        });
     }
 
     public function owner(): MorphTo

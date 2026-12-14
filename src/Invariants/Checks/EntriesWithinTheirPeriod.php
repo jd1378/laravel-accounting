@@ -2,7 +2,6 @@
 
 namespace Jd1378\Accounting\Invariants\Checks;
 
-use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
@@ -11,8 +10,9 @@ use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * Period rows agree with the calendar, every entry's date is inside its
- * period, and nothing was recorded behind a close after that close.
+ * Period rows agree with the calendar and every entry's date is inside its
+ * period. (A write behind a close is caught exactly by ClosedPeriodsUnchanged;
+ * comparing created_at with closed_at would trust two app servers' clocks.)
  */
 final class EntriesWithinTheirPeriod implements Invariant
 {
@@ -50,21 +50,6 @@ final class EntriesWithinTheirPeriod implements Invariant
             ->pluck('e.id');
         foreach ($outside as $id) {
             yield new Breach($this->name(), $ledger->getKey(), "entry {$id} is dated outside its period", ['entry_id' => $id]);
-        }
-
-        $behind = $db->table('accounting_entries as e')
-            ->join('accounting_periods as c', function ($j) {
-                $j->on('c.ledger_id', '=', 'e.ledger_id')
-                    ->where('c.status', '=', PeriodStatus::Closed->value)
-                    ->whereColumn('c.ends_on', '>', 'e.entry_date')
-                    ->whereColumn('e.created_at', '>', 'c.closed_at');
-            })
-            ->where('e.ledger_id', $ledger->getKey())
-            ->distinct()
-            ->limit(1000)
-            ->pluck('e.id');
-        foreach ($behind as $id) {
-            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} was recorded behind a closed period", ['entry_id' => $id]);
         }
     }
 }

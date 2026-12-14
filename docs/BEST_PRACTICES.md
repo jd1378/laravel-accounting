@@ -2,7 +2,7 @@
 
 A field guide for engineers who build the database behind a general ledger: SaaS billing, marketplaces, POS, ERP-lite, tenant bookkeeping. It is distilled from studying a production double-entry system and from standard accounting and database practice. Every rule says **why**, because the why is what lets you decide the cases this guide does not cover.
 
-Conventions: **MUST** means a violation produces wrong books or an exploitable hole. **SHOULD** means the default to deviate from only with a written reason. Section 19 lists patterns worth copying from the studied system.
+Conventions: **MUST** means a violation produces wrong books or an exploitable hole. **SHOULD** means the default to deviate from only with a written reason. Section 20 lists patterns worth copying from the studied system.
 
 The companion Laravel package in this repository implements most of these rules. [ARCHITECTURE.md](ARCHITECTURE.md) maps each rule to code.
 
@@ -23,19 +23,20 @@ The companion Laravel package in this repository implements most of these rules.
 11. [Multi-tenancy](#11-multi-tenancy)
 12. [Concurrency](#12-concurrency)
 13. [Reporting and balances](#13-reporting-and-balances)
-14. [Inventory valuation and COGS](#14-inventory-valuation-and-cogs)
-15. [Tax and e-invoicing](#15-tax-and-e-invoicing)
-16. [Bank reconciliation](#16-bank-reconciliation)
-17. [Offline clients, sync and devices](#17-offline-clients-sync-and-devices)
-18. [Retention, erasure, audit and testing](#18-retention-erasure-audit-and-testing)
-19. [Lessons from the studied system](#19-lessons-from-the-studied-system)
-20. [Checklist](#20-checklist)
+14. [Accruals, open items and other subledgers](#14-accruals-open-items-and-other-subledgers)
+15. [Inventory valuation and COGS](#15-inventory-valuation-and-cogs)
+16. [Tax and e-invoicing](#16-tax-and-e-invoicing)
+17. [Bank reconciliation](#17-bank-reconciliation)
+18. [Offline clients, sync and devices](#18-offline-clients-sync-and-devices)
+19. [Retention, erasure, audit and testing](#19-retention-erasure-audit-and-testing)
+20. [Lessons from the studied system](#20-lessons-from-the-studied-system)
+21. [Checklist](#21-checklist)
 
 ---
 
 ## 1. First principles
 
-1. **The journal is the only source of truth.** Every number a report shows, whether a balance, a P&L line or a customer's debt, MUST be derivable from journal lines alone. Anything else (cached balances, summary tables, document totals) is a projection that can be rebuilt and checked against the journal.
+1. **The journal is the only source of truth for money.** Every monetary balance (an account, a P&L line, a customer's debt) MUST be derivable from journal lines alone. Subledger detail that the journal does not hold, such as due dates, payment-to-invoice allocations, quantities and taxable bases, lives in its own tables and MUST reconcile to the journal. Everything else (cached balances, summary tables, document totals) is a projection that can be rebuilt and checked against the journal.
 2. **The books balance by construction, not by discipline.** The structure of the data MUST make an unbalanced entry impossible to commit, not merely unlikely.
 3. **History is never edited.** A posted entry is a fact about what the business recorded at a time. Corrections are new facts that reference the old ones (section 6).
 4. **Every write is idempotent.** Networks retry, queues redeliver, users double-click, deploys restart workers mid-job. Posting the same business event twice MUST be impossible, not just checked for (section 7).
@@ -109,7 +110,9 @@ Analytic dimensions (cost centre, branch, project, sales channel) SHOULD be **co
 
 Exactly five types: **asset, liability, equity, revenue, expense**. Normal side: assets and expenses are debit-normal; liabilities, equity and revenue are credit-normal. Decide direction in **one exhaustive function** (a `match`/`switch` with no default). A sixth type then becomes a compile or runtime error, not a silently wrong sign.
 
-Contra accounts (sales returns, accumulated depreciation, allowance for doubtful debts) keep their parent's type and simply carry the opposite balance. Do not invent "contra" types.
+Contra accounts (sales returns, accumulated depreciation, allowance for doubtful debts) keep their parent's type and simply carry the opposite balance. Do not invent "contra" types; an `is_contra` display flag is enough.
+
+Five types are enough for the books to balance, but not for statements. Add a **subtype** (current vs non-current asset and liability, cash and cash equivalents, cost of sales vs operating expense, other income) and a **cash-flow category** (operating, investing, financing). Without them you cannot produce a classified balance sheet or a cash-flow statement.
 
 ### 3.2 Codes are identities
 
@@ -138,6 +141,7 @@ Seed the chart from **one declarative list** and make seeding idempotent (`inser
 ### 4.1 Representation
 
 - Store amounts as **integers in the currency's minor unit** (`BIGINT`): cents for USD, rials for IRR. MUST NOT use floats, at any layer, including JSON payloads.
+- Store the **statutory** unit. Where everyday prices use a different unit from the legal one (a colloquial unit worth 10 legal units, or an old unit kept after a redenomination), statutory books, tax returns and e-invoices use the legal unit. A ledger kept in the display unit cannot feed e-invoicing without conversion and invites ×10 errors.
 - `NUMERIC(p, s)` is acceptable in the database, but then every language boundary must use a decimal type. Integers are harder to get wrong.
 - The currency and its scale belong to the **ledger** (single-currency books) or the **line** (multi-currency, section 4.5). Never infer it.
 - Put a **sanity cap** on a line amount (config). A mistyped extra six zeros becomes a validation error instead of a row that needs a reversal and an explanation to an auditor.
@@ -158,13 +162,16 @@ Use `NUMERIC` for quantities and unit costs, and round **once**, at the point wh
 
 ### 4.4 Gross vs net
 
-Decide, and document per account, whether revenue is booked **gross** (with a separate discounts contra-revenue account) or net. The studied POS booked gross sales and a separate discount line, which preserves information. Mixing the two across channels makes margin reports meaningless.
+Two different questions hide behind "gross vs net":
+
+- **Principal vs agent** (the material one, for marketplaces and delivery platforms). If you are the agent, revenue is your **commission**, and the rest is a liability to the merchant. If you are the principal, revenue is the full order value and the platform fee is an expense. This changes reported revenue by an order of magnitude. Decide it per revenue stream, document it, and encode it in the posting rules.
+- **Discount presentation.** Reported revenue is the transaction price, net of discounts. Booking list price to sales plus a separate discounts contra-revenue account is internal detail that preserves information; the studied POS did this. Present the net figure, and do not mix conventions across channels.
 
 ### 4.5 Multi-currency (when you need it)
 
 - Each ledger has a **functional currency**. A foreign-currency line stores `amount` (functional), `fx_amount`, `fx_currency` and `fx_rate`, frozen at posting.
-- The balance check is on the functional amount. Optionally also check that the foreign amounts balance per currency.
-- Unrealized FX gains or losses at period end are **revaluation entries**, not edits.
+- The balance check is on the functional amount. A cross-currency entry (buying USD with EUR) cannot balance per foreign currency unless it goes through a **currency position (clearing) account**. Add one if you want a per-currency balance check.
+- At period end, **monetary** items (cash, receivables, payables in foreign currency) are revalued with **revaluation entries**, not edits. Non-monetary items (inventory, fixed assets, prepayments) stay at the historical rate. **Realized** FX gain or loss is recognized at settlement.
 
 ---
 
@@ -194,7 +201,7 @@ Test the calendar with a **property test**: every day of several years falls in 
 
 ### 5.4 Guard rails
 
-- **Books start date**: refuse entries before it. Opening balances are one explicit entry dated on the start date.
+- **Books start date**: refuse entries before it. Opening balances are posted on the start date (section 8.8).
 - **Future dating cap**: refuse entries more than N days ahead. Future-dated entries are both a fat-finger and a fraud vector.
 
 ---
@@ -210,12 +217,14 @@ Test the calendar with a **property test**: every day of several years falls in 
 - A correction is a **reversing entry**: every line mirrored (same account and party, negated amount), with `reverses_entry_id` pointing at the original. Then post the corrected entry fresh.
 - **At most once:** a unique index on `reverses_entry_id`.
 - **Never reverse a reversal:** "undo the undo" chains make the audit trail unreadable. To restore, post the correct entry again. Enforce this in the trigger and in an invariant.
-- **The reversal is dated in an open period** (usually today), never back into the original's period. A closed period stays closed; an open one shows the correction where it happened.
+- **Dating.** If the original's period is still open, date the reversal in that period, usually on the original date, so the period's figures are right. If the period is closed, date it in the current open period. A **material prior-period error** (IAS 8 / ASC 250) is corrected retrospectively: post the correction against **opening retained earnings** with a distinct posting role (`prior_period_adjustment`), not through current-period P&L, and restate comparatives in the reports.
 - **Verify the mirror.** Checking only that a reversal names an original is not enough: one with a different amount or account, or pointing into another tenant, would pass. Build reversals in one server-side function from the stored original, and check the mirror property in an invariant.
 
 ### 6.3 No soft-deletes on ledger rows
 
 A `deleted_at` column on the journal invites "hide this entry" features that silently change history. If your framework adds such columns everywhere, exclude the journal.
+
+**Keep personal data out of journal text.** Descriptions, memos and meta are append-only, so a customer's name written into them can never be erased. Reference parties by id; render names from the party record, which can be anonymized (section 19.1).
 
 ### 6.4 Source documents freeze what they asserted
 
@@ -225,7 +234,13 @@ The studied system did this well. Pro-formas carry a seller snapshot, and a per-
 
 ### 6.5 The deliberate escape hatch
 
-Some deletes are legitimate: erasing a whole tenant on request, or dropping a test ledger. Provide **one** escape hatch, scoped to a transaction (`SELECT set_config('accounting.purge', 'on', true)` in PostgreSQL), that allows `DELETE` and never `UPDATE`. Make it reachable only from one audited code path. Check retention law first (section 18.1).
+Some deletes are legitimate: erasing a whole tenant on request, or dropping a test ledger. Provide **one** escape hatch with these properties:
+
+- scoped to a transaction and to **one ledger** (`SELECT set_config('accounting.purge_ledger', '<id>', true)` in PostgreSQL);
+- it allows `DELETE` and never `UPDATE`;
+- while it is set, **inserts into that ledger are refused**. Otherwise "delete a line, insert a different one" rewrites a closed period under cover of the purge flag. The reviewer of this package's first version demonstrated exactly that.
+
+A session setting is not access control: any SQL session can set it. The real control is that only the application's database role can write the accounting tables. Make the purge reachable from one audited code path, and check retention law first (section 19.1).
 
 ---
 
@@ -281,7 +296,20 @@ If a rule needs an account the tenant has not set up (VAT payable, a platform cl
 
 ### 8.1 What closing means
 
-Closing a period makes it **read-only forever** (or until an explicit, audited reopen; see 8.5): no entry may be dated inside it. Closing is what lets auditors, tax filings and investors rely on last month's numbers.
+Closing a period makes it read-only: no entry may be dated inside it. Closing is what lets auditors, tax filings and investors rely on last month's numbers.
+
+Distinguish two strengths of close:
+
+- **Soft close** (month-end): operational postings (sales, purchases, automated pipelines) are refused. Privileged **adjusting entries** (accruals, audit adjustments, the inventory count) are still allowed.
+- **Hard close** (after the year-end audit or a tax filing): final, nothing posts.
+
+Year-end work arrives weeks or months after December. With only hard, sequential, never-reopen closes, you must either keep December open until the audit ends (which blocks closing January to March) or push adjustments into the new year (which misstates both years). Common designs:
+
+- an **adjusting period** ("period 13", dated on the last day of the fiscal year, flagged `kind = adjusting`) that stays open after month 12 is soft-closed;
+- a **closing period** for the year-end closing entry;
+- or soft close per month plus hard close per fiscal year.
+
+If your tooling supports only hard close (the companion package does, in v0.1), hard-close a period only once its adjustments are done. Monthly hard close is optional.
 
 ### 8.2 The check must be serialized with the close
 
@@ -327,9 +355,21 @@ There are two legitimate policies; pick one per ledger and document it:
 
 ### 8.7 Year-end
 
-- Revenue and expense accounts are **temporary**. At fiscal year-end, a closing entry moves their balances into **retained earnings**. The entry has `source = the fiscal year` and `role = 'year_end_close'`, so it is idempotent.
-- Alternatively, compute "current-year earnings" virtually in the balance sheet and post the closing entry only at the formal year close.
-- Opening balances of a new ledger (migration from another system) are **one** entry on the books' start date, against an "opening balance equity" account that should be zero once the migration is complete.
+- Revenue and expense accounts are **temporary**, and so are dividends declared and owner drawings (equity accounts that close to retained earnings or capital). Mark closing equity accounts explicitly. At fiscal year-end, a closing entry moves temporary balances into **retained earnings**, with `source = the fiscal year` and `role = 'year_end_close'` so it is idempotent. Record the year's status (open, closed) so the system knows which years have been closed.
+- **Income statements MUST exclude the closing entry** (filter on its posting role); otherwise the annual P&L shows zero.
+- Alternatively, compute earnings virtually in the balance sheet and post the closing entry only at the formal year close (section 13.5).
+
+### 8.8 Opening balances and migration
+
+A single lump "opening balance" entry breaks every subledger: aging, payment matching and costing fail from day one. Load instead:
+
+- receivables and payables **per open document** (party, document number, date, due date, open amount);
+- inventory **per cost layer** (item, quantity, unit cost);
+- fixed assets **per asset** (cost, accumulated depreciation, remaining life);
+- other balance-sheet accounts as balances;
+- for a **mid-year** migration, the year-to-date P&L by account, so the first year's income statement is complete, with prior years in retained earnings.
+
+Post them against an "opening balance equity" (suspense) account. That account must net to zero when the migration is complete, and an invariant should say so.
 
 ---
 
@@ -341,7 +381,8 @@ There are two legitimate policies; pick one per ledger and document it:
 - **Assign once and store.** Numbers derived on read with `row_number()` shift whenever history changes.
 - **Cost:** gapless numbering serializes all writers of one counter until commit. Keep those transactions short, scope counters narrowly (per tenant and year, not global), and do not hold the counter lock while calling external services.
 - **Offline devices** cannot share a gapless counter. Give each device a code and a per-device sequence (`<tenant, device_code, seq>` unique), and accept that the tenant-wide sequence is not gapless. If the law requires a tenant-wide gapless number, assign it on the server at sync time.
-- **Voids keep their number.** A cancelled invoice stays in the sequence with status `void` plus a reversing entry. Never delete or renumber.
+- **Date-ordered numbering.** Some statutory journals (France's FEC, Germany's GoBD and other daily-book rules) require entry numbers in **date order**. Numbers assigned at posting are out of date order whenever an entry is backdated. A common practice is a **temporary** number at posting and a **permanent**, date-ordered number assigned when the period is finalized. Store both if your jurisdiction needs it.
+- **Voids.** An invoice that was never delivered or transmitted may be voided: it keeps its number, gets status `void` and a reversing entry. Once an invoice has been issued (and always under e-invoicing regimes), corrections are **separate documents with their own numbers**: credit notes, sales returns, corrective invoices or cancellation submissions referencing the original. Never delete or renumber.
 
 ---
 
@@ -379,7 +420,7 @@ Run a scheduled job (daily, plus after migrations) that checks narrow truths and
 1. Every entry balances and has its declared line count.
 2. Each ledger's lines sum to zero.
 3. Lines agree with their entry (ledger, date) and their account (same ledger, postable, party where required).
-4. Every entry's date lies within its period, and no entry was **recorded** behind a close after that close (`created_at > closed_at`).
+4. Every entry's date lies within its period, and period rows agree with the calendar. (A write behind a close is caught exactly by the certificate check in 6. Comparing `created_at` with `closed_at` instead would trust two application servers' clocks.)
 5. Every reversal mirrors its original, and no reversal is itself reversed.
 6. Closed periods still match their certificate.
 7. Numbering counters agree with the number of numbered entries (gapless).
@@ -415,6 +456,8 @@ Write each invariant as a **separate** check with a stable name. Make one failin
 - **Advisory lock keys:** `hashtext()` is 32 bits, so collisions are possible. A collision only adds waiting, never incorrectness, but use the two-int form `(class, key)` to namespace lock kinds.
 - **Plan outside, verify inside.** Heavy computation (planning many entries) can run before taking the lock, as long as everything it relied on is re-verified inside the locked transaction: the claim is still free, the cost is still the same. The studied pipeline threw a `StalePrice` error and re-planned on the next pass.
 - **One posting pass per tenant at a time.** If an in-process guard ensures that, every other entry point (a cron catch-up, for example) must go through the same guard. Where one bypasses it, database locks may still prevent double posting, but the guard is no longer a guarantee.
+- **Isolation level matters for idempotency.** "Catch the unique violation, then re-read the winner" only works under READ COMMITTED. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction), the re-read uses the old snapshot and cannot see the winner, so the caller must retry the whole transaction.
+- **Deadlocks between multi-period transactions.** A transaction that posts into several periods takes several counter and period locks. Pre-create period rows outside posting transactions (a monthly job), take locks in one fixed order, and retry the transaction on deadlock (SQLSTATE `40P01`).
 - Test races with **two real database sessions** and a short `lock_timeout`, asserting that the second session blocks (SQLSTATE `55P03`). Unit tests with mocks cannot show this.
 
 ---
@@ -445,27 +488,64 @@ This is exact because closed periods are immutable and nothing can be dated behi
 
 - **Trial balance**: per-account net, rendered in debit and credit columns.
 - **Income statement**: revenue and expense accounts over a date range.
-- **Balance sheet**: assets, liabilities and equity as of a date, **plus current-year earnings** (Σ revenue − Σ expense since fiscal year start) until the year-end close is posted. Without that line the balance sheet does not balance.
+- **Balance sheet**: assets, liabilities and equity as of a date, plus the earnings not yet closed into retained earnings. Retained earnings shown = posted retained earnings + Σ(revenue − expense) of all **prior** years not yet closed. **Current-year earnings** = Σ(revenue − expense) since the fiscal year start. Without these lines the balance sheet does not balance.
 - **Aging**: open items per party by due date. Store `due_on` on the invoice or entry; aging is a query, not a stored bucket.
 - Every report states its **basis** (accounting date vs recorded time) and its **as-of instant**.
 
 ---
 
-## 14. Inventory valuation and COGS
+## 14. Accruals, open items and other subledgers
+
+### 14.1 Accrual basis and revenue recognition
+
+Keep the books on an **accrual** basis: revenue is recognized when it is earned, and expenses when they are incurred, not when cash moves. For SaaS this is the most important rule in this section.
+
+- **Subscriptions billed in advance:** the invoice credits **deferred revenue** (a contract liability), not sales. A recognition schedule then moves one slice per period from deferred revenue to revenue. Each run posts with the key `(contract, 'recognize', period_key)`, so it is idempotent and a re-run cannot double-recognize. Recognizing sales on payment instead is a simplification: make that choice explicitly and revisit it before revenue matters to investors or tax.
+- **Prepaid expenses** (annual hosting paid up front) mirror this: an asset released to expense by schedule.
+- **Accrued expenses** (a bill not yet received for a service already used) post at period end and **auto-reverse** on day one of the next period, with posting role `accrual` and `accrual_reversal`.
+- **Stored value** (gift cards, wallet credit, loyalty points) is a liability until redeemed. Unredeemed balances (breakage) need a written policy and their own posting role.
+
+### 14.2 Open items: receivables and payables
+
+A party dimension (section 3.3) gives each party's **balance**, not their **open invoices**. Aging, partial payments, overpayments, credit notes and "which invoice did this payment settle?" need an **allocation** table: `(payment line, invoice line, amount, date)`. It is append-only, and corrections are reversing allocations. An invoice's open amount = its amount − Σ allocations. An invariant checks that Σ open items per party = the party's control-account balance.
+
+### 14.3 Manual journals: approval, evidence, duties
+
+Automated postings come from documents. Manual journals are where both errors and fraud concentrate.
+
+- **Draft state outside the journal.** A manual entry is a draft (its own table) until approved. Only approval posts it.
+- **Maker-checker.** The approver is not the preparer, with amount thresholds that need a second approver. Record both people on the entry.
+- **Reason and evidence are mandatory.** Attach the supporting documents (hash-stored, append-only) and link them to the entry.
+- **Restricted accounts.** Some accounts (cash, bank, retained earnings, control accounts) should refuse manual lines entirely, or require a senior approver.
+
+### 14.4 Other subledgers worth modelling properly
+
+- **Cheques** (common for large payments in some markets): post-dated cheques received and issued have a lifecycle (received → deposited → cleared or bounced) with their own accounts (notes receivable or payable, cheques in collection). Model the cheque as a document with a state machine; each transition posts an idempotent entry.
+- **Fixed assets:** an asset register with cost, useful life and method, and depreciation posted per period with the key `(asset, 'depreciation', period_key)`. Disposals post the gain or loss.
+- **Intercompany:** when one owner has several ledgers, intercompany entries post paired due-to and due-from lines sharing one key. An invariant checks the pairs match, and consolidation eliminates them.
+
+### 14.5 Auditor support
+
+Provide a read-only auditor role, a standard export of the journal and master data (SAF-T-like: accounts, parties, entries, lines, documents), and the audit trail of who prepared, approved, closed and exported what.
+
+---
+
+## 15. Inventory valuation and COGS
 
 Inventory is a subledger with quantities. Its value MUST reconcile with the inventory GL accounts.
 
-- **Valuation method:** specific identification (per batch), FIFO, or weighted average. Pick one per item class, document it, and never switch silently.
+- **Valuation method:** FIFO or weighted average for fungible goods. **Specific identification** is allowed (IAS 2) only for items that are not ordinarily interchangeable. For fungible stock such as bulk raw materials, letting a user pick which batch was consumed lets them choose the cost of sales, which is a known manipulation route. Pick one method per item class, document it, and never switch silently.
+- **Lower of cost and net realizable value:** write inventory down when its NRV falls below cost (spoilage, obsolescence), as a separate entry with its own role.
 - **Valuation layer table:** per batch, store the cost per unit the books carry, the quantity still held, and quantities moved out to each destination (COGS, waste, staff meals, count variance). Update it **in the same transaction** as the entries that move value.
 - **Late prices:** goods received without a price post at an **estimate**. When the real price arrives, post a **true-up**, (actual − estimate) × quantity, to every place the value went (inventory still held, COGS already consumed, waste, products made from it). Never edit the original entries.
-- **Price corrections hit the right counter-account.** A supplier price correction belongs against **payables or GRNI** (goods received not invoiced), not against the cash or bank account that paid the original receipt. Posting it against the original payment account changes a bank account's book balance without any bank movement and breaks bank reconciliation.
+- **Price corrections hit the right counter-account.** A supplier price correction belongs against **payables or GRNI** (goods received not invoiced), not against the cash or bank account that paid the original receipt. Posted against the account the receipt credited, a correction to a purchase paid at receipt changes a bank account's book balance without any bank movement, and bank reconciliation breaks.
 - **Costing must be date-effective** if the method says so. A signature that promises date-effective cost must deliver it or be removed.
 - **Rebuilds must be deterministic** and reproduce what incremental processing produced, or record that they did not. A rebuild that re-derives "lateness" from today's data can produce different layer values than history did. Run rebuild-vs-incremental comparisons in tests.
 - **Reconcile:** an invariant that Σ(layer quantity × cost) equals the inventory GL balance within an explicit, posted rounding tolerance.
 
 ---
 
-## 15. Tax and e-invoicing
+## 16. Tax and e-invoicing
 
 - **Store the tax as posted:** per document line, the rate, the taxable base and the tax amount, frozen at posting. Refunds and voids use those stored values, never today's rate.
 - **Per line or per invoice, consistently.** Tax law often specifies which. Compute at that level and allocate any residue with largest-remainder.
@@ -476,19 +556,20 @@ Inventory is a subledger with quantities. Its value MUST reconcile with the inve
 
   Generating an upload file and logging the export suits a manual-upload workflow, but it cannot prove what was filed.
 - The **invoice number sent to the authority** is part of the frozen document and is never re-derived from data that can change.
+- **VAT control accounts and settlement.** Keep output VAT and input VAT in separate accounts, and split input VAT into recoverable and non-recoverable (non-recoverable input VAT is capitalized into the cost of what was bought). At each tax period end, a **settlement entry** moves both into VAT payable or receivable. Store a **tax code and taxable base on each line**, so the return is a query that reconciles to the GL.
 
 ---
 
-## 16. Bank reconciliation
+## 17. Bank reconciliation
 
 - **Model:** a reconciliation `(account, statement_date, statement_balance)` and the journal lines ticked as cleared in it. Both are append-only.
 - **Enforce:** a ticked line belongs to the reconciled account; a line is ticked in at most one reconciliation; Σ cleared lines + previous reconciled balance = statement balance.
-- Lines once reconciled are already immutable (section 6). Reversing a reconciled line produces a new, unreconciled line, which is correct.
+- Lines once reconciled are already immutable (section 6). Reversing a reconciled bank line is correct only if the bank also reversed the movement (a bounced cheque, for example). For a booking error where the money really moved (the wrong expense account), **reclassify** instead: post a new entry that moves the amount between the two non-bank accounts and leaves the bank line alone. Warn, or require a reason, when someone reverses a reconciled bank line.
 - Bank feeds: import statement lines into a separate table and **match** them to journal lines. Never post directly from a feed without a rule and a review step.
 
 ---
 
-## 17. Offline clients, sync and devices
+## 18. Offline clients, sync and devices
 
 - **The server is the authority on the journal.** Devices may record source documents offline (sales, counts, expenses), but entries SHOULD be produced by the server from those documents, so posting rules live in one place. Where devices do write entries, treat them as **permanent records**: an identical replay is a no-op, a different version of the same id is refused, and a deletion (tombstone) is refused. The studied system implemented exactly these semantics.
 - **Never apply last-writer-wins to journal rows.** LWW is fine for master data (account names, party phone numbers) and never for amounts.
@@ -498,19 +579,19 @@ Inventory is a subledger with quantities. Its value MUST reconcile with the inve
 
 ---
 
-## 18. Retention, erasure, audit and testing
+## 19. Retention, erasure, audit and testing
 
-### 18.1 Retention vs the right to erasure
+### 19.1 Retention vs the right to erasure
 
-Most jurisdictions require books to be kept for 5 to 10 years. Erasure requests about personal data usually mean **anonymizing parties** (names, phone numbers, emails on party records and memos), not deleting the ledger. Deleting an entire tenant's ledger is a business decision with legal sign-off, done through the single purge path (section 6.5) and logged.
+Most jurisdictions require books to be kept for 5 to 10 years. Erasure requests about personal data usually mean **anonymizing parties** (names, phone numbers and emails on the party records), not deleting the ledger. That is only possible if journal text never contained the personal data in the first place (section 6.3). Deleting an entire tenant's ledger is a business decision with legal sign-off, done through the single purge path (section 6.5) and logged.
 
-### 18.2 Audit log
+### 19.2 Audit log
 
 - Every privileged action (manual entry, reversal, period close or reopen, chart change, export) writes an audit row **in the same transaction** as the action.
 - The audit log is **append-only** (trigger) and MUST NOT cascade-delete with the user who acted. Use `ON DELETE SET NULL` plus a denormalized actor name, or never hard-delete actors.
 - The list of audit action names is a checked-in vocabulary, with a test that every writer uses a known action. The studied system had this.
 
-### 18.3 Testing
+### 19.3 Testing
 
 - **Run tests against the production database engine.** In building this package, PostgreSQL rejected a migration that SQLite accepted (a self-referencing FK emitted before the primary key), and SQLite compared `'2026-03-10'` unequal to `'2026-03-10 00:00:00'` where PostgreSQL's `date` type coerced both. Each engine hides different bugs, so run the suite on both.
 - **Do not wrap tests in a transaction** if you test deferred constraints. They only fire at a real COMMIT.
@@ -522,7 +603,7 @@ Most jurisdictions require books to be kept for 5 to 10 years. Erasure requests 
 
 ---
 
-## 19. Lessons from the studied system
+## 20. Lessons from the studied system
 
 ### Patterns worth copying
 
@@ -546,7 +627,7 @@ Most jurisdictions require books to be kept for 5 to 10 years. Erasure requests 
 
 ---
 
-## 20. Checklist
+## 21. Checklist
 
 **Model**
 - [ ] Header + lines with signed integer amounts in minor units; currency and scale on the ledger

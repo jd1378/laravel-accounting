@@ -23,7 +23,11 @@ use Jd1378\Accounting\Support\AccountingDb;
  */
 final class Poster
 {
-    private const MAX_LINES = 65535;
+    /** pgsql smallint (line_no, line_count). */
+    private const MAX_LINES = 32767;
+
+    /** Source type of a reversal: a fixed string, so apps that enforce a morph map need no entry for Entry. */
+    public const REVERSAL_SOURCE = 'accounting_entry';
 
     public function __construct(
         private readonly PeriodManager $periods,
@@ -56,7 +60,15 @@ final class Poster
             // A concurrent post of the same key won the race. Its savepoint
             // (or transaction) is rolled back; answer with the winner.
             $existing = $this->find($ledger, $draft);
+            if ($existing === null && $draft->reversesEntryId() !== null) {
+                $by = Entry::query()->where('reverses_entry_id', $draft->reversesEntryId())->value('id');
+                if ($by !== null) {
+                    throw new CannotReverse("Entry {$draft->reversesEntryId()} was already reversed by {$by}.", 0, $e);
+                }
+            }
             if ($existing === null) {
+                // Under REPEATABLE READ the winner is invisible to this
+                // snapshot: the caller must retry its transaction.
                 throw $e;
             }
 
@@ -65,9 +77,10 @@ final class Poster
     }
 
     /**
-     * Correct an entry by posting its mirror image, dated $date (default:
-     * today in the ledger's timezone), never back into the original's period.
-     * Idempotent: reversing twice returns the same reversal.
+     * Correct an entry by posting its mirror image. Dated on the original's
+     * date while that period is open (the period then shows the truth), else
+     * today in the ledger's timezone; an explicit $date overrides. Idempotent:
+     * reversing twice returns the same reversal.
      */
     public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
     {
@@ -82,41 +95,82 @@ final class Poster
         $ledger = $original->ledger;
         $label = $original->number ?? $original->getKey();
 
+        if ($date === null) {
+            $originalDay = $original->entry_date->toDateString();
+            $date = $this->periods->closedThrough($ledger) <= $originalDay ? $originalDay : $ledger->today();
+        }
+
         $draft = EntryDraft::forRef(
-            $original->getMorphClass(),
+            self::REVERSAL_SOURCE,
             (string) $original->getKey(),
             'reversal',
-            $date ?? $ledger->today(),
+            $date,
             "Reversal of {$label}: ".trim($reason),
         )->reversing((string) $original->getKey())->by($actor);
 
-        foreach ($original->lines as $line) {
-            $draft->signedLine(new DraftLine(
-                $line->account->code,
-                -$line->amount,
-                $line->party_type,
-                $line->party_id,
-                $line->memo,
-            ));
+        foreach (self::mirror($original) as $line) {
+            $draft->signedLine($line);
         }
 
         return $this->post($ledger, $draft);
     }
 
+    /** @return list<DraftLine> */
+    private static function mirror(Entry $original): array
+    {
+        $original->loadMissing('lines.account');
+
+        return $original->lines->map(fn ($line) => new DraftLine(
+            $line->account->code,
+            -$line->amount,
+            $line->party_type,
+            $line->party_id,
+            $line->memo,
+        ))->all();
+    }
+
+    /**
+     * Any draft that claims to reverse an entry must be its exact mirror, in
+     * the same ledger, and the target must not itself be a reversal. Checked
+     * here, not only in reverse(), because EntryDraft::reversing() is public.
+     */
+    private function assertTrueReversal(Ledger $ledger, EntryDraft $draft): void
+    {
+        $target = Entry::query()->whereKey($draft->reversesEntryId())->first();
+        if ($target === null || $target->ledger_id !== $ledger->getKey()) {
+            throw new CannotReverse('The entry to reverse does not exist in this ledger.');
+        }
+        if ($target->isReversal()) {
+            throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
+        }
+
+        $expected = EntryDraft::forRef('x', 'x', 'x', '2000-01-01', 'x')->reversing((string) $target->getKey());
+        foreach (self::mirror($target) as $line) {
+            $expected->signedLine($line);
+        }
+        if (! hash_equals($expected->fingerprint(), $draft->fingerprint())) {
+            throw new CannotReverse('A reversal must mirror every line of the entry it reverses.');
+        }
+    }
+
     private function write(Ledger $ledger, EntryDraft $draft, string $fingerprint): Entry
     {
-        $period = $this->periods->openForPosting($ledger, $draft->date);
+        // Lock order: ledger (shared), then the number counter, then the period.
+        $ledger = $this->periods->lockForPosting($ledger);
+        if ($draft->reversesEntryId() !== null) {
+            $this->assertTrueReversal($ledger, $draft);
+        }
         $accounts = $this->accounts($ledger, $draft);
 
         $number = null;
         if (config('accounting.numbering.enabled', true)) {
+            $calendar = $this->periods->calendar();
+            $fiscalYear = $calendar->fiscalYear($calendar->key($draft->date));
             $series = (string) config('accounting.numbering.series', 'JE');
-            $number = SequenceAllocator::format(
-                $series,
-                $period->fiscal_year,
-                $this->sequences->next($ledger, $series, $period->fiscal_year),
-            );
+            $number = SequenceAllocator::format($series, $fiscalYear, $this->sequences->next($ledger, $series, $fiscalYear));
         }
+
+        $period = $this->periods->periodForPosting($ledger, $draft->date);
 
         // Written through the query builder so entry_date is stored exactly as
         // Y-m-d: Eloquent's date cast would store "Y-m-d 00:00:00", which a
@@ -188,7 +242,7 @@ final class Poster
             if ($account->isArchived() && $draft->reversesEntryId() === null) {
                 throw new InvalidEntry("Account {$account->code} is archived.");
             }
-            if ($account->requires_party && $line->partyId === null) {
+            if ($account->requires_party && ($line->partyId === null || $line->partyType === null)) {
                 throw new InvalidEntry("Account {$account->code} is a control account; the line needs a party.");
             }
         }

@@ -138,6 +138,8 @@ return new class extends Migration
             $t->index(['account_id', 'entry_date']);
             $t->index(['account_id', 'party_type', 'party_id', 'entry_date'], 'accounting_lines_subledger_idx');
             $t->index(['ledger_id', 'entry_date']);
+            // A party's statement across all accounts.
+            $t->index(['ledger_id', 'party_type', 'party_id', 'entry_date'], 'accounting_lines_party_idx');
         });
 
         // Per-account totals of a closed period, written once at close.

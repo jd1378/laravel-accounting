@@ -161,6 +161,62 @@ class PostgresGuardsTest extends TestCase
         $this->assertSame(0, DB::table('accounting_ledgers')->count());
     }
 
+    public function test_purge_cannot_rewrite_history(): void
+    {
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
+        $this->accounting->closePeriod($this->ledger, '2026-01');
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($entry) {
+            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
+            DB::table('accounting_lines')->where('entry_id', $entry->getKey())->where('line_no', 2)->delete();
+            $this->rawLine($entry->getKey(), 2, '4000', -999, '2026-01-10');
+        }));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_purge_of_one_ledger_does_not_unlock_another(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD', 2);
+        $this->accounting->seedChart($other, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
+            ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($other, $entry) {
+            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$other->getKey()]);
+            DB::table('accounting_lines')->where('entry_id', $entry->getKey())->delete();
+        }));
+    }
+
+    public function test_a_raw_line_without_party_type_on_a_control_account_is_refused(): void
+    {
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 2);
+            DB::table('accounting_lines')->insert([
+                'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'line_no' => 1,
+                'account_id' => $this->ledger->account('1200')->getKey(), 'amount' => 100, 'party_id' => '1',
+            ]);
+            $this->rawLine($id, 2, '4000', -100, '2026-03-10');
+        }));
+    }
+
+    public function test_ledger_identity_and_account_hierarchy_are_guarded(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+        $this->assertRefused(fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['timezone' => 'Asia/Tehran']));
+
+        $assets = $this->ledger->account('1000')->getKey();
+        // A group pointing at its own descendant... via a raw update that skips the model.
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1900', 'name' => 'Sub group', 'type' => 'asset', 'parent' => '1000', 'postable' => false],
+        ]);
+        $sub = $this->ledger->account('1900')->getKey();
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $assets)->update(['parent_id' => $sub]));
+        $this->assertRefused(fn () => DB::table('accounting_accounts')
+            ->where('id', $this->ledger->account('2300')->getKey())->update(['parent_id' => $assets]));
+    }
+
     private function assertRefused(callable $write): void
     {
         try {

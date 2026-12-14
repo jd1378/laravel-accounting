@@ -6,10 +6,12 @@ use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\LazyCollection;
+use InvalidArgumentException;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Ints;
 
 /**
  * Balances are derived from lines, never stored mutably. For speed they roll
@@ -100,9 +102,9 @@ final class Balances
         $net = [];
 
         // Closed-period totals carry no party dimension, so a party balance
-        // always scans; so does a ledger that allows out-of-order closes.
+        // always scans.
         $cutoff = null;
-        if ($party === null && config('accounting.periods.sequential_close', true)) {
+        if ($party === null) {
             $q = $db->table('accounting_periods')
                 ->where('ledger_id', $ledgerId)
                 ->where('status', PeriodStatus::Closed->value);
@@ -113,6 +115,18 @@ final class Balances
             }
             $end = $q->max('ends_on');
             $cutoff = $end === null ? null : substr((string) $end, 0, 10);
+
+            // Roll forward only over a contiguous closed history: if any
+            // entry before the cutoff sits in a still-open period (possible
+            // when periods were closed out of order), scan everything.
+            if ($cutoff !== null && $db->table('accounting_entries as e')
+                ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
+                ->where('e.ledger_id', $ledgerId)
+                ->where('p.status', PeriodStatus::Open->value)
+                ->where('e.entry_date', '<', $cutoff)
+                ->exists()) {
+                $cutoff = null;
+            }
         }
 
         if ($cutoff !== null) {
@@ -127,7 +141,7 @@ final class Balances
                 $closed->whereIn('b.account_id', $accountIds);
             }
             foreach ($closed->get() as $r) {
-                $net[(string) $r->account_id] = (int) $r->net;
+                $net[(string) $r->account_id] = Ints::fromDb($r->net);
             }
         }
 
@@ -147,7 +161,7 @@ final class Balances
         $this->whereParty($open, $party);
         foreach ($open->get() as $r) {
             $id = (string) $r->account_id;
-            $net[$id] = ($net[$id] ?? 0) + (int) $r->net;
+            $net[$id] = ($net[$id] ?? 0) + Ints::fromDb($r->net);
         }
 
         return $net;
@@ -163,6 +177,12 @@ final class Balances
 
     private static function day(DateTimeInterface|string $d): string
     {
-        return $d instanceof DateTimeInterface ? $d->format('Y-m-d') : substr($d, 0, 10);
+        $ymd = $d instanceof DateTimeInterface ? $d->format('Y-m-d') : $d;
+        $parsed = preg_match('/^\d{4}-\d{2}-\d{2}$/', $ymd) ? CarbonImmutable::createFromFormat('!Y-m-d', $ymd, 'UTC') : false;
+        if ($parsed === false || $parsed->format('Y-m-d') !== $ymd) {
+            throw new InvalidArgumentException("Expected a Y-m-d date (got {$ymd}).");
+        }
+
+        return $ymd;
     }
 }

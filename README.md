@@ -5,7 +5,7 @@ A double-entry accounting core for Laravel. It is designed so that the books can
 - **Append-only journal**: entries with signed integer lines in minor units. Corrections are reversals.
 - **Balanced by the database**: a deferred PostgreSQL constraint checks every entry at commit.
 - **Idempotent posting**: one entry per `(source document, posting role)`. A retry returns the existing entry; a conflicting replay is refused.
-- **Period close**: a lock protocol prevents posting into a period that is closing. Each close stores a certificate, and nothing can be dated behind the last close.
+- **Period close (hard)**: a lock protocol prevents posting into a period that is closing. Each close stores a certificate, and nothing can be dated behind the last close. Close a period only once its adjustments are done.
 - **Derived balances**: balances roll forward from certified closed-period totals.
 - **Invariant checker** (`php artisan accounting:verify`), extensible with your own domain checks.
 - **Gapless numbering** for entries and for your own documents.
@@ -63,8 +63,12 @@ Accounting::post($ledger, EntryDraft::for($invoice, 'payment', today(), "Payment
     ->debit('1100', $invoice->total)
     ->credit('1200', $invoice->total, party: $invoice->customer));
 
-// Correct a mistake (never edit): mirrored entry dated today.
+// Correct a mistake (never edit): a mirrored entry, dated on the original's
+// date while its period is open, else today.
 Accounting::reverse($entry, 'Wrong customer', auth()->user());
+
+// Pre-create period rows from a monthly scheduled job (avoids lock contention).
+Accounting::openPeriods($ledger, now(), now()->addMonths(2));
 
 // Close last month (refuses if it has not ended or an earlier month is open).
 Accounting::closePeriod($ledger, '2026-11', auth()->user());
@@ -91,10 +95,12 @@ Every refusal extends `Jd1378\Accounting\Exceptions\AccountingException`:
 | `PeriodClosed` | Date inside or behind a closed period, or before the books start |
 | `PeriodNotClosable` | Period not ended yet, or an earlier period still open |
 | `IdempotencyConflict` | Same source and role already posted with different lines |
-| `CannotReverse` | Reversing a reversal, or no reason given |
-| `ImmutableRecord` | Updating or deleting an entry, line, closed period, or an account's identity |
+| `CannotReverse` | Reversing a reversal, no reason given, already reversed, or a hand-built "reversal" that does not mirror its original |
+| `ImmutableRecord` | Updating or deleting an entry, line or closed period; changing an account's identity, or a used ledger's currency, scale, timezone or start date |
 
 On PostgreSQL, a write that bypasses the package and breaks a rule fails with a `QueryException`. The deferred balance check fails at COMMIT, which Laravel raises as a bare `PDOException`.
+
+Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException`, or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. See ARCHITECTURE.md.
 
 ### Fiscal calendar
 

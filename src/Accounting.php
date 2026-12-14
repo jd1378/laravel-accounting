@@ -105,6 +105,20 @@ final class Accounting
         return $this->periods->close($ledger, $key, $closedBy);
     }
 
+    /**
+     * Create the period rows for [$from, $to] ahead of time (outside posting
+     * transactions, e.g. from a monthly scheduled job). Recommended when one
+     * transaction may post into several periods: see PeriodManager::ensureRange.
+     */
+    public function openPeriods(Ledger $ledger, DateTimeInterface $from, DateTimeInterface $to): void
+    {
+        $this->periods->ensureRange(
+            $ledger,
+            CarbonImmutable::parse($from->format('Y-m-d'), 'UTC'),
+            CarbonImmutable::parse($to->format('Y-m-d'), 'UTC'),
+        );
+    }
+
     public function periodKey(DateTimeInterface $date): string
     {
         return $this->periods->calendar()->key(CarbonImmutable::parse($date->format('Y-m-d'), 'UTC'));
@@ -152,7 +166,7 @@ final class Accounting
         $db = AccountingDb::connection();
         $db->transaction(function () use ($db, $ledger) {
             if ($db->getDriverName() === 'pgsql') {
-                $db->select("select set_config('accounting.purge', 'on', true)");
+                $db->select("select set_config('accounting.purge_ledger', ?, true)", [$ledger->getKey()]);
             }
             $id = $ledger->getKey();
             $periodIds = $db->table('accounting_periods')->where('ledger_id', $id)->pluck('id');

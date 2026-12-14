@@ -12,6 +12,7 @@ use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
 use Jd1378\Accounting\Models\PeriodBalance;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Ints;
 
 /**
  * Locking protocol: every posting holds the ledger row FOR SHARE until it
@@ -31,33 +32,70 @@ final class PeriodManager
     }
 
     /**
-     * Inside the caller's transaction: share-lock the ledger, find or create
-     * the period of $date, and refuse when that date is behind any close.
+     * Inside the caller's transaction, first thing: share-lock the ledger and
+     * return its current row. Lock order everywhere is ledger, then counter,
+     * then period, so concurrent postings cannot deadlock on each other.
      */
-    public function openForPosting(Ledger $ledger, CarbonImmutable $date): Period
+    public function lockForPosting(Ledger $ledger): Ledger
     {
-        Ledger::query()->whereKey($ledger->getKey())->sharedLock()->firstOrFail();
+        return Ledger::query()->whereKey($ledger->getKey())->sharedLock()->firstOrFail();
+    }
 
+    /**
+     * The open period of $date for a ledger already locked by lockForPosting().
+     * Refuses a date before the books start or behind any close.
+     */
+    public function periodForPosting(Ledger $locked, CarbonImmutable $date): Period
+    {
+        $day = $date->toDateString();
         // Accounting dates are calendar dates: compare Y-m-d strings, never
         // instants (the ledger, app and UTC timezones may all differ).
-        if ($ledger->starts_on !== null && $date->toDateString() < $ledger->starts_on->toDateString()) {
-            throw new PeriodClosed("{$date->toDateString()} is before the books start ({$ledger->starts_on->toDateString()}).");
+        if ($locked->starts_on !== null && $day < $locked->starts_on->toDateString()) {
+            throw new PeriodClosed("{$day} is before the books start ({$locked->starts_on->toDateString()}).");
+        }
+        if ($this->closedThrough($locked) > $day) {
+            throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }
 
-        $period = $this->ensure($ledger, $this->calendar->key($date));
-
-        if ($period->isClosed() || $this->closedThrough($ledger) > $date->toDateString()) {
-            throw new PeriodClosed("{$date->toDateString()} is inside a closed period; post the correction in an open period.");
+        $period = $this->ensure($locked, $this->calendar->key($date));
+        if ($period->isClosed()) {
+            throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }
 
         return $period;
     }
 
+    /**
+     * Create the period rows covering [$from, $to] ahead of time. Run it
+     * outside posting transactions (e.g. a monthly job): postings then only
+     * read period rows, and two transactions that each post into several
+     * new periods cannot deadlock on each other's uncommitted period rows.
+     */
+    public function ensureRange(Ledger $ledger, CarbonImmutable $from, CarbonImmutable $to): void
+    {
+        $key = $this->calendar->key($from);
+        $last = $this->calendar->key($to);
+        while (true) {
+            $this->ensure($ledger, $key);
+            if ($key === $last) {
+                return;
+            }
+            $key = $this->calendar->key($this->calendar->bounds($key)[1]);
+        }
+    }
+
     /** Find or create the period row for $key (race-safe). */
     public function ensure(Ledger $ledger, string $key): Period
     {
-        [$start, $end] = $this->calendar->bounds($key);
+        $existing = Period::query()
+            ->where('ledger_id', $ledger->getKey())
+            ->where('key', $key)
+            ->first();
+        if ($existing !== null) {
+            return $existing;
+        }
 
+        [$start, $end] = $this->calendar->bounds($key);
         Period::query()->insertOrIgnore([
             'id' => (string) Str::ulid(),
             'ledger_id' => $ledger->getKey(),
@@ -94,7 +132,7 @@ final class PeriodManager
     public function close(Ledger $ledger, string $key, ?Model $closedBy = null): Period
     {
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $closedBy) {
-            Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
 
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {
@@ -160,7 +198,7 @@ final class PeriodManager
 
         $totals = [];
         foreach ($rows as $r) {
-            $totals[(string) $r->account_id] = [(int) $r->debit, (int) $r->credit];
+            $totals[(string) $r->account_id] = [Ints::fromDb($r->debit), Ints::fromDb($r->credit)];
         }
 
         $entryCount = AccountingDb::connection()->table('accounting_entries')

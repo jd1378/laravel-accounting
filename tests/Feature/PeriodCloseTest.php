@@ -132,4 +132,22 @@ class PeriodCloseTest extends TestCase
         $this->assertSame(1_000, $this->accounting->balance($this->ledger->account('1100'), '2026-01-31'));
         $this->assertSame(0, $this->accounting->balance($this->ledger->account('1100')));
     }
+
+    public function test_roll_forward_is_skipped_over_an_out_of_order_close(): void
+    {
+        config(['accounting.periods.sequential_close' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
+        $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-02-10'));
+        $this->accounting->closePeriod($this->ledger, '2026-02');
+        config(['accounting.periods.sequential_close' => true]);
+
+        $this->assertSame(3_000, $this->accounting->balance($this->ledger->account('1100')));
+        $this->assertSame(3_000, $this->accounting->balance($this->ledger->account('1100'), '2026-02-28'));
+    }
+
+    public function test_balance_dates_must_be_strict(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->accounting->balance($this->ledger->account('1100'), '2026-3-5');
+    }
 }

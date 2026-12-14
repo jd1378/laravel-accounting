@@ -28,8 +28,8 @@ Dependency direction: `Accounting` → `Poster`, `PeriodManager`, `Balances`, `S
 
 | Table | Mutability | Notes |
 |---|---|---|
-| `accounting_ledgers` | name, owner and dates mutable | currency + scale + timezone define the books |
-| `accounting_accounts` | name, parent, archived_at mutable | code, type and ledger immutable; posting rules fixed once used |
+| `accounting_ledgers` | name and owner mutable | currency, scale, timezone and start date frozen once entries exist |
+| `accounting_accounts` | name, parent, archived_at mutable | code, type and ledger immutable; posting rules fixed once used; parent is a group of the same ledger and type, no cycles |
 | `accounting_periods` | open → closed once | bounds and identity immutable; closed is final |
 | `accounting_entries` | append-only | idempotency key, `line_count`, `fingerprint`, `reverses_entry_id` |
 | `accounting_lines` | append-only | signed `amount`, denormalized `ledger_id` + `entry_date`, party |
@@ -46,19 +46,20 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 | No lines added later (10.2) | lines written once in `Poster::write` | `accounting_lines_insert_guard` count check | `EntriesBalance` |
 | Append-only (6.1) | `AppendOnly` model trait | `accounting_refuse_change` | `ClosedPeriodsUnchanged` |
 | Group / control / archived accounts (3.3) | `Poster::accounts` | line guard (group, party) | `LinesMatchTheirEntry` |
-| Account identity immutable (3.2) | `Account::booted` | `accounting_accounts_guard` | n/a |
+| Account identity immutable, valid hierarchy (3.2, 3.3) | `Account::booted` | `accounting_accounts_guard` | n/a |
+| Ledger identity frozen once posted to (4.1, 5.2) | `Ledger::booted` | `accounting_ledgers_guard` | n/a |
 | Same ledger everywhere (11) | queries scoped by ledger | entry + line guards | `LinesMatchTheirEntry`, `EntriesWithinTheirPeriod` |
 | Idempotency (7.1-7.3) | `Poster::post` find / catch unique / fingerprint | unique `accounting_entries_source_unique` | n/a |
-| Reversal once, never chained, mirrored (6.2) | `Poster::reverse` | unique `reverses_entry_id`; entry guard | `ReversalsMirrorOriginals` |
-| Close lock protocol (8.2) | ledger `FOR SHARE` in `openForPosting`, `FOR UPDATE` in `close` | entry guard takes ledger `FOR SHARE` | n/a |
-| Nothing behind the last close (8.3) | `openForPosting` | entry guard | `EntriesWithinTheirPeriod` (recorded after close) |
+| Reversal once, never chained, mirrored (6.2) | `Poster::reverse`; any draft with `reversing()` is checked to be an exact same-ledger mirror | unique `reverses_entry_id`; entry guard | `ReversalsMirrorOriginals` |
+| Close lock protocol (8.2) | ledger `FOR SHARE` in `lockForPosting`, `FOR UPDATE` in `close` | entry guard takes ledger `FOR SHARE` | n/a |
+| Nothing behind the last close (8.3) | `periodForPosting` | entry and line guards | `ClosedPeriodsUnchanged` |
 | Close readiness (8.5) | ended + sequential (config) | closed period frozen | n/a |
 | Certificate (8.4) | `PeriodManager::certify` (one function) | `period_balances` append-only | `ClosedPeriodsUnchanged` |
 | Gapless numbering (9) | `SequenceAllocator` row lock, in-transaction only | unique `(ledger_id, number)` | `NumbersAreGapless` |
 | Dates are dates (5.2) | `Y-m-d` strings; entries written via query builder | `date` columns; line date = entry date | `EntriesWithinTheirPeriod` |
-| Books start, future cap (5.4) | `openForPosting`, `Poster::validate` | entry guard (start) | n/a |
+| Books start, future cap (5.4) | `periodForPosting`, `Poster::validate` | entry guard (start) | n/a |
 | Derived balances, roll-forward (13) | `Balances::netByAccount` | n/a | `ClosedPeriodsUnchanged` |
-| Purge escape hatch (6.5) | `Accounting::purgeLedger` | `accounting.purge` GUC, DELETE only | n/a |
+| Purge escape hatch (6.5) | `Accounting::purgeLedger` | `accounting.purge_ledger = <id>`: DELETE of that ledger only, inserts into it refused | n/a |
 
 ## Decisions
 
@@ -68,15 +69,21 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 
 **Fingerprint excludes date and text.** A retry across midnight or with a reworded description is still a retry. Two genuinely different postings of the same source and role with identical lines but different dates would be treated as one. That is correct: give them different roles.
 
-**Reversal is idempotent per original.** The reversal's idempotency key is `(Entry, original id, 'reversal')`, so reversing twice returns the first reversal (with its original reason).
+**Reversal is idempotent per original.** The reversal's idempotency key is `('accounting_entry', original id, 'reversal')`, so reversing twice returns the first reversal (with its original reason). The source type is a fixed string, so apps that enforce a morph map need no entry for `Entry`.
 
-**Closed is final.** No reopen API (BEST_PRACTICES 8.5 explains what a safe reopen needs). Corrections post into the open period.
+**Reversal dating.** By default a reversal is dated on the original's date while that period is open (the period then shows the truth), otherwise today in the ledger's timezone. Pass `$date` to override, for example to book a material prior-period correction your own way (BEST_PRACTICES 6.2).
+
+**Lock order: ledger, counter, period.** Posting share-locks the ledger, then takes the number counter, then reads or creates the period row. Pre-create period rows with `Accounting::openPeriods()` from a scheduled job. Then postings only read period rows, and two transactions that each post into several new periods cannot deadlock on each other's uncommitted period rows. Two transactions that post into two fiscal years in opposite orders can still deadlock on the counters; Laravel raises `DeadlockException`, and the caller retries.
+
+**READ COMMITTED is required** for the idempotency race path. After a unique violation the poster re-reads the winning entry. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction) the winner is invisible to the snapshot, so the original `UniqueConstraintViolationException` is rethrown and the caller must retry the transaction.
+
+**Closed is final (hard close only).** There is no reopen API and no soft close or adjusting period yet (BEST_PRACTICES 8.1 and 8.5). Hard-close a period only once its adjustments are done; monthly hard close is optional. In particular, do not close December until the year-end adjustments are posted.
 
 **Late postings are refused, not rolled forward.** `PeriodClosed` tells the caller to date the entry in an open period. A pipeline that must never stall can catch it and re-date explicitly, keeping the original date in `meta` (BEST_PRACTICES 8.6).
 
 **Gapless numbering serializes per ledger-year.** Every posting in a ledger and fiscal year takes the same counter row lock until commit. Disable `numbering.enabled` for very high-throughput ledgers and number documents instead.
 
-**Balances roll forward only when `sequential_close` is on.** Otherwise they fall back to a full line scan, which is always correct.
+**Balances roll forward only over a contiguous closed history.** If any entry dated before the last close sits in a still-open period (possible after out-of-order closes with `sequential_close` off), balances fall back to a full line scan, which is always correct.
 
 ## Driver support
 
@@ -88,6 +95,14 @@ Ids are ULIDs (sortable, safe to expose). Polymorphic references (owner, source,
 | Tested in this repo | yes (incl. two-session lock races) | no | yes |
 
 On MySQL, add your own triggers if you need database-level guarantees. MySQL has no deferred constraints, so the balance check must stay in the application plus the invariant job.
+
+## Database roles
+
+The triggers stop mistakes and bypasses by **writers that use the application's role**. A session setting such as `accounting.purge_ledger` is not access control: any session can set it. In production:
+
+- the application's role owns no tables and cannot `ALTER` or `DISABLE TRIGGER`; migrations run as a separate role;
+- reporting and BI tools get a read-only role;
+- nobody runs ad-hoc writes as a superuser. If you must, the invariant job will report what changed.
 
 ## Extending
 
@@ -101,5 +116,7 @@ On MySQL, add your own triggers if you need database-level guarantees. MySQL has
 
 - Single currency per ledger (multi-currency design in BEST_PRACTICES 4.5).
 - No year-end closing helper; post it as a normal entry with role `year_end_close`.
-- No reopen, no bank reconciliation, no tax engine. These are application concerns, and BEST_PRACTICES 15-16 gives the designs.
+- Hard close only: no soft close, adjusting period or reopen (BEST_PRACTICES 8.1).
+- No accrual schedules, open-item allocation, manual-journal approval workflow, bank reconciliation or tax engine. Build these in the application on top of `post()`; BEST_PRACTICES 14, 16 and 17 give the designs.
 - MySQL is untested.
+- Amounts and sums are PHP ints; a sum beyond 2^63 throws `OverflowException` rather than saturating.

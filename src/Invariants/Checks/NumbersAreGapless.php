@@ -39,7 +39,8 @@ final class NumbersAreGapless implements Invariant
             $issued = (int) $c->next_value - 1;
             $numbered = $db->table('accounting_entries')
                 ->where('ledger_id', $ledger->getKey())
-                ->where('number', 'like', str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $prefix).'%')
+                // substr, not LIKE: LIKE escaping differs per driver.
+                ->whereRaw('substr(number, 1, ?) = ?', [strlen($prefix), $prefix])
                 ->count();
 
             if ($numbered !== $issued) {

@@ -36,4 +36,12 @@ class SequenceTest extends TestCase
 
         DB::transaction(fn () => $this->assertSame(2, $this->accounting->nextNumber($this->ledger, 'INV', '2026')));
     }
+
+    public function test_gapless_check_handles_like_wildcards_in_the_series(): void
+    {
+        config(['accounting.numbering.series' => 'J_E%']);
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->assertSame([], $this->accounting->verify()->breaches);
+    }
 }

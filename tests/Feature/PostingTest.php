@@ -129,4 +129,55 @@ class PostingTest extends TestCase
         $this->assertSame(700, $this->accounting->balance($other->account('1100')));
         $this->assertSame(2, $this->entryCount());
     }
+
+    public function test_line_count_is_capped_at_the_column_limit(): void
+    {
+        $draft = EntryDraft::forRef('x', 'big', 'r', '2026-03-10', 'big');
+        for ($i = 0; $i < 16_384; $i++) {
+            $draft->debit('1100', 1)->credit('4000', 1);
+        }
+
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, $draft);
+    }
+
+    public function test_a_control_account_needs_a_party_type_too(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
+            ->signedLine(new \Jd1378\Accounting\Posting\DraftLine('1200', 100, null, '1'))
+            ->credit('4000', 100));
+    }
+
+    public function test_a_ledger_with_entries_keeps_its_identity(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->expectException(\Jd1378\Accounting\Exceptions\ImmutableRecord::class);
+        $this->ledger->update(['currency_scale' => 0]);
+    }
+
+    public function test_an_account_parent_must_be_a_group_of_the_same_type(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1300', 'name' => 'Bad child', 'type' => 'asset', 'parent' => '1100'],
+        ]);
+    }
+
+    public function test_an_account_parent_cannot_have_another_type(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2900', 'name' => 'Bad child', 'type' => 'liability', 'parent' => '1000'],
+        ]);
+    }
+
+    public function test_open_periods_creates_rows_ahead(): void
+    {
+        $this->accounting->openPeriods($this->ledger, new \DateTimeImmutable('2026-03-01'), new \DateTimeImmutable('2026-06-30'));
+
+        $this->assertSame(['2026-03', '2026-04', '2026-05', '2026-06'],
+            $this->ledger->periods()->orderBy('starts_on')->pluck('key')->all());
+    }
 }
