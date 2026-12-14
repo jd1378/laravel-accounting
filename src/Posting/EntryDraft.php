@@ -24,7 +24,7 @@ use Jd1378\Accounting\Support\Dates;
  * gives the currency and what the amount is worth in the ledger's base
  * currency; you convert, the ledger does no decimal math:
  *
- *   ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 60_000_000_0)
+ *   ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)   // 100 USDT worth $100.00
  *
  * An entry that exchanges currencies gets its exchange rows added for you.
  */
@@ -59,6 +59,7 @@ final class EntryDraft
         self::fits($sourceType, 100, 'source type');
         self::fits($sourceId, 128, 'source id');
         self::fits($purpose, 64, 'purpose');
+        self::utf8($description, 'description');
     }
 
     /**
@@ -111,6 +112,7 @@ final class EntryDraft
      */
     public function exchangeGain(string $currency, int $baseAmount): self
     {
+        self::utf8($currency, 'currency');
         $this->exchangeResults[] = [$currency, -$this->positive($baseAmount, 'baseAmount')];
 
         return $this;
@@ -119,6 +121,7 @@ final class EntryDraft
     /** A realized exchange loss in $currency (see exchangeGain()). */
     public function exchangeLoss(string $currency, int $baseAmount): self
     {
+        self::utf8($currency, 'currency');
         $this->exchangeResults[] = [$currency, $this->positive($baseAmount, 'baseAmount')];
 
         return $this;
@@ -190,8 +193,9 @@ final class EntryDraft
      * What makes two postings "the same": direction, account, currency,
      * amount, base amount (foreign lines only), party, the exchange results
      * and whether it is an adjusting entry; order-insensitive. Date,
-     * description, memo and meta are left out, so a retry after midnight or
-     * with reworded text is still a retry.
+     * description, memo, meta and the actor are left out, so a retry after
+     * midnight, with reworded text or by another worker or user is still a
+     * retry (the entry keeps what its first posting recorded).
      *
      * @internal
      */
@@ -228,6 +232,13 @@ final class EntryDraft
             self::fits($party->getMorphClass(), 100, "party's morph type");
             self::fits((string) $party->getKey(), 64, "party's key");
         }
+        self::utf8($account instanceof Account ? $account->code : $account, 'account code');
+        if ($currency !== null) {
+            self::utf8($currency, 'currency');
+        }
+        if ($memo !== null) {
+            self::utf8($memo, 'memo');
+        }
 
         $this->lines[] = new DraftLine(
             $account instanceof Account ? $account->code : $account,
@@ -238,6 +249,7 @@ final class EntryDraft
             $currency,
             $baseAmount,
             $memo,
+            $account instanceof Account ? (string) $account->ledger_id : null,
         );
 
         return $this;
@@ -264,9 +276,18 @@ final class EntryDraft
         return Dates::day($date);
     }
 
+    /** Text that is not UTF-8 can be neither fingerprinted nor stored. */
+    private static function utf8(string $value, string $what): void
+    {
+        if (! mb_check_encoding($value, 'UTF-8')) {
+            throw new InvalidArgumentException("An entry's {$what} is not valid UTF-8.");
+        }
+    }
+
     /** Refused here, not as a database error: the column holds at most $max characters. */
     private static function fits(string $value, int $max, string $what): void
     {
+        self::utf8($value, $what);
         if (mb_strlen($value) > $max) {
             throw new InvalidArgumentException("An entry's {$what} has at most {$max} characters.");
         }

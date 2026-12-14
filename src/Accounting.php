@@ -75,6 +75,11 @@ final class Accounting
         if ($owner !== null && ! $owner->exists) {
             throw new InvalidArgumentException('A ledger owner must be a saved model.');
         }
+        self::fits($name, 255, 'A ledger name');
+        if ($owner !== null) {
+            self::fits($owner->getMorphClass(), 100, "A ledger owner's morph type");
+            self::fits((string) $owner->getKey(), 64, "A ledger owner's key");
+        }
 
         return Ledger::query()->create([
             'name' => $name,
@@ -104,10 +109,20 @@ final class Accounting
      */
     public function seedChart(Ledger $ledger, array $chart): void
     {
+        $codes = array_map(fn (array $row) => (string) $row['code'], $chart);
+        if (count($codes) !== count(array_unique($codes))) {
+            $dupes = array_keys(array_filter(array_count_values($codes), fn (int $n) => $n > 1));
+            throw new InvalidArgumentException('A chart lists account code '.implode(', ', $dupes).' more than once.');
+        }
         AccountingDb::connection()->transaction(function () use ($ledger, $chart) {
             foreach ($chart as $row) {
-                $type = $row['type'] instanceof AccountType ? $row['type'] : AccountType::from($row['type']);
+                self::fits((string) $row['code'], 32, 'An account code');
+                self::fits((string) $row['name'], 255, 'An account name');
+                $type = $row['type'] instanceof AccountType ? $row['type']
+                    : (AccountType::tryFrom($row['type']) ?? throw new InvalidArgumentException("Unknown account type {$row['type']}."));
                 $parties = $row['parties'] ?? PartyRule::None;
+                $parties = $parties instanceof PartyRule ? $parties
+                    : (PartyRule::tryFrom($parties) ?? throw new InvalidArgumentException("Unknown parties rule {$parties}."));
                 $parentId = isset($row['parent']) ? $ledger->account($row['parent'])->getKey() : null;
 
                 Account::query()->firstOrCreate(
@@ -117,7 +132,7 @@ final class Accounting
                         'type' => $type,
                         'parent_id' => $parentId,
                         'is_postable' => $row['postable'] ?? true,
-                        'parties' => $parties instanceof PartyRule ? $parties : PartyRule::from($parties),
+                        'parties' => $parties,
                         'fixed_currency' => $row['fixed_currency'] ?? null,
                         'revaluable' => $row['revaluable'] ?? false,
                         'never_negative' => $row['never_negative'] ?? false,
@@ -172,6 +187,8 @@ final class Accounting
         if ($series === (string) config('accounting.numbering.series', 'JE')) {
             throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
         }
+        self::fits($series, 32, 'A series');
+        self::fits($scope, 32, 'A scope');
 
         return $this->sequences->next($ledger, $series, $scope);
     }
@@ -275,6 +292,9 @@ final class Accounting
      */
     public function statement(Account $account, DateTimeInterface|string $from, DateTimeInterface|string $to, ?Model $party = null, ?string $currency = null, bool $detailed = false): LazyCollection
     {
+        if ($currency !== null) {
+            $this->currencies->decimals($currency); // a typo is refused, not read as an empty statement
+        }
         return $this->balances->statement($account, $from, $to, $party, $currency, $detailed);
     }
 
@@ -291,6 +311,9 @@ final class Accounting
      */
     public function purgeLedger(Ledger $ledger): void
     {
+        if (! $ledger->exists) {
+            throw new InvalidArgumentException('Purge a saved ledger.');
+        }
         $db = AccountingDb::connection();
         $db->transaction(function () use ($db, $ledger) {
             if ($db->getDriverName() === 'pgsql') {
@@ -312,5 +335,13 @@ final class Accounting
             $db->table('accounting_accounts')->where('ledger_id', $id)->delete();
             $db->table('accounting_ledgers')->where('id', $id)->delete();
         });
+    }
+
+    /** Refused here, not as a database error (or silently kept whole on SQLite). */
+    private static function fits(string $value, int $max, string $what): void
+    {
+        if (mb_strlen($value) > $max) {
+            throw new InvalidArgumentException("{$what} has at most {$max} characters.");
+        }
     }
 }

@@ -150,4 +150,82 @@ class InvariantsTest extends TestCase
 
         $this->assertSame([], $this->accounting->verify()->breaches);
     }
+
+    public function test_a_mirrored_reversal_of_another_ledgers_entry_is_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses a cross-ledger reversal itself.');
+        }
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $this->accounting->seedChart($other, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $theirs = $this->accounting->post($other, $this->sale('S1', 100));
+        $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-03');
+        $id = (string) \Illuminate\Support\Str::ulid();
+        DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $period->getKey(),
+            'entry_date' => '2026-03-10', 'description' => 'forged', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
+            'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'reverses_entry_id' => $theirs->getKey(),
+            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
+        // A row that mirrors theirs, by account id, in this ledger: the mirror check alone would pass it.
+        DB::statement('PRAGMA foreign_keys = OFF');
+        try {
+            DB::table('accounting_transfers')->insert([
+                'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'seq' => 1,
+                'debit_account_id' => $other->account('4000')->getKey(), 'credit_account_id' => $other->account('1100')->getKey(),
+                'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 100, 'base_amount' => 100, 'kind' => 'normal',
+            ]);
+        } finally {
+            DB::statement('PRAGMA foreign_keys = ON');
+        }
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify([$this->ledger])->breaches);
+        $this->assertContains("reversals_mirror_originals: entry {$id} reverses an entry outside this ledger", $messages);
+    }
+
+    public function test_entry_numbers_are_checked_as_the_range_1_to_n(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these writes itself.');
+        }
+        foreach (['S1', 'S2', 'S3'] as $ref) {
+            $this->accounting->post($this->ledger, $this->sale($ref));
+        }
+        // A gap (000003 renumbered 000005) with the count unchanged.
+        DB::table('accounting_entries')->where('number', 'JE-2026-000003')->update(['number' => 'JE-2026-000005']);
+        $this->assertContains('numbers_are_gapless', array_map(fn ($b) => $b->invariant, $this->accounting->verify()->breaches));
+
+        DB::table('accounting_entries')->where('number', 'JE-2026-000005')->update(['number' => 'JE-2026-000003']);
+        $this->assertSame([], $this->accounting->verify()->breaches);
+
+        // A deleted counter hides nothing.
+        DB::table('accounting_sequences')->delete();
+        $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
+        $this->assertContains('3 JE entries are numbered in a scope with no counter', $messages);
+    }
+
+    public function test_rows_stay_in_their_ledger_on_every_driver(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $this->accounting->seedChart($other, [['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false]]);
+        $theirPeriod = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($other, '2026-03');
+
+        foreach ([
+            'entry in another ledger\'s period' => fn () => DB::table('accounting_entries')->insert(['id' => (string) \Illuminate\Support\Str::ulid(),
+                'ledger_id' => $this->ledger->getKey(), 'period_id' => $theirPeriod->getKey(), 'entry_date' => '2026-03-10', 'description' => 'x',
+                'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1,
+                'created_at' => now()]),
+            'parent in another ledger' => fn () => DB::table('accounting_accounts')->insert(['id' => (string) \Illuminate\Support\Str::ulid(),
+                'ledger_id' => $this->ledger->getKey(), 'code' => '1999', 'name' => 'x', 'type' => 'asset', 'parent_id' => $other->account('1000')->getKey()]),
+            'balance lock in an undefined currency' => fn () => DB::table('accounting_balance_locks')->insert([
+                'account_id' => $this->ledger->account('1100')->getKey(), 'currency' => 'QQQ', 'party_key' => '', 'version' => 0]),
+        ] as $what => $write) {
+            try {
+                DB::transaction($write);
+                $this->fail("stored: {$what}");
+            } catch (PDOException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
 }

@@ -302,4 +302,39 @@ class PostingTest extends TestCase
             }
         }
     }
+
+    public function test_setup_arguments_are_refused_as_invalid_arguments(): void
+    {
+        foreach ([
+            'duplicate code' => fn () => $this->accounting->seedChart($this->ledger, [
+                ['code' => '1300', 'name' => 'Bank', 'type' => 'asset'], ['code' => '1300', 'name' => 'Cash', 'type' => 'liability'],
+            ]),
+            'unknown type' => fn () => $this->accounting->seedChart($this->ledger, [['code' => '1301', 'name' => 'x', 'type' => 'Asset']]),
+            'unknown parties' => fn () => $this->accounting->seedChart($this->ledger, [['code' => '1302', 'name' => 'x', 'type' => 'asset', 'parties' => 'Required']]),
+            'long code' => fn () => $this->accounting->seedChart($this->ledger, [['code' => str_repeat('9', 33), 'name' => 'x', 'type' => 'asset']]),
+            'long scope' => fn () => DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', str_repeat('9', 40))),
+            'unsaved ledger purge' => fn () => $this->accounting->purgeLedger(new \Jd1378\Accounting\Models\Ledger(['name' => 'x'])),
+        ] as $what => $call) {
+            try {
+                $call();
+                $this->fail("accepted: {$what}");
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertNull(\Jd1378\Accounting\Models\Account::query()->where('code', '1300')->first());
+    }
+
+    public function test_a_deep_chart_is_not_reported_as_a_cycle(): void
+    {
+        $parent = '1000';
+        for ($i = 1; $i <= 64; $i++) {
+            $this->accounting->seedChart($this->ledger, [['code' => "G{$i}", 'name' => 'g', 'type' => 'asset', 'postable' => false, 'parent' => $parent]]);
+            $parent = "G{$i}";
+        }
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('at most 64 levels deep');
+        $this->accounting->seedChart($this->ledger, [['code' => 'G65', 'name' => 'g', 'type' => 'asset', 'postable' => false, 'parent' => $parent]]);
+    }
 }

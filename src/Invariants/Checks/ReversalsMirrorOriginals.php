@@ -32,10 +32,21 @@ final class ReversalsMirrorOriginals implements Invariant
             yield new Breach($this->name(), $ledger->getKey(), "entry {$id} reverses a reversal", ['entry_id' => $id]);
         }
 
+        $foreign = $db->table('accounting_entries as r')
+            ->leftJoin('accounting_entries as o', fn ($j) => $j->on('o.id', '=', 'r.reverses_entry_id')->on('o.ledger_id', '=', 'r.ledger_id'))
+            ->where('r.ledger_id', $ledger->getKey())
+            ->whereNotNull('r.reverses_entry_id')
+            ->whereNull('o.id')
+            ->pluck('r.id');
+        foreach ($foreign as $id) {
+            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} reverses an entry outside this ledger", ['entry_id' => $id]);
+        }
+
         // Each original transfer, sides swapped, counts +1; each reversal
         // transfer counts -1. Any row left over is not mirrored.
         $rows = fn (string $entryColumn, string $d, string $c, int $n) => $db->table('accounting_entries as r')
-            ->join('accounting_transfers as t', 't.entry_id', '=', "r.{$entryColumn}")
+            // Same ledger: an original elsewhere leaves this reversal unmatched.
+            ->join('accounting_transfers as t', fn ($j) => $j->on('t.entry_id', '=', "r.{$entryColumn}")->on('t.ledger_id', '=', 'r.ledger_id'))
             ->where('r.ledger_id', $ledger->getKey())
             ->whereNotNull('r.reverses_entry_id')
             ->selectRaw("r.id as rid, t.{$d}_account_id as d, t.{$d}_party_type as dt, t.{$d}_party_id as di,

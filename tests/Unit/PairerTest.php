@@ -35,8 +35,9 @@ class PairerTest extends TestCase
 
     /**
      * Property: for any lines balanced per currency in both amount and base
-     * amount, every transfer is non-negative and not empty, and the transfers
-     * reproduce every line exactly.
+     * amount, every transfer is non-negative and not empty, never meets one
+     * balance (account and party) on both sides, and the transfers reproduce
+     * every line exactly, party included.
      */
     public function test_transfers_always_reproduce_the_lines(): void
     {
@@ -48,11 +49,15 @@ class PairerTest extends TestCase
                 $credits = $this->randomSplit(array_sum($debits), mt_rand(1, 5));
                 $debitBase = $this->randomSplit(mt_rand(0, 1_000_000), count($debits));
                 $creditBase = $this->randomSplit(array_sum($debitBase), count($credits));
+                // Some lines share account W, told apart by party (a debit
+                // party never equals a credit party, so no balance meets itself).
                 foreach ($debits as $i => $a) {
-                    $lines[] = new ResolvedLine("D{$i}", $currency, $a, $debitBase[$i]);
+                    $shared = mt_rand(0, 1) === 1;
+                    $lines[] = new ResolvedLine($shared ? 'W' : "D{$i}", $currency, $a, $debitBase[$i], $shared ? 'user' : null, $shared ? "d{$i}" : null);
                 }
                 foreach ($credits as $i => $a) {
-                    $lines[] = new ResolvedLine("C{$i}", $currency, -$a, -$creditBase[$i]);
+                    $shared = mt_rand(0, 1) === 1;
+                    $lines[] = new ResolvedLine($shared ? 'W' : "C{$i}", $currency, -$a, -$creditBase[$i], $shared ? 'user' : null, $shared ? "c{$i}" : null);
                 }
                 // A base-only adjustment on both sides.
                 $adj = mt_rand(0, 50);
@@ -67,16 +72,16 @@ class PairerTest extends TestCase
                 $this->assertGreaterThanOrEqual(0, $t->amount);
                 $this->assertGreaterThanOrEqual(0, $t->baseAmount);
                 $this->assertTrue($t->amount > 0 || $t->baseAmount > 0);
-                $this->assertNotSame($t->debit->accountCode, $t->credit->accountCode);
+                $this->assertNotSame($t->debit->accountCode.'|'.$t->debit->partyKey(), $t->credit->accountCode.'|'.$t->credit->partyKey());
                 foreach ([[$t->debit, 1], [$t->credit, -1]] as [$line, $sign]) {
-                    $k = $line->accountCode.'|'.$t->currency;
+                    $k = $line->accountCode.'|'.$line->partyKey().'|'.$t->currency;
                     $rebuilt[$k][0] = ($rebuilt[$k][0] ?? 0) + $sign * $t->amount;
                     $rebuilt[$k][1] = ($rebuilt[$k][1] ?? 0) + $sign * $t->baseAmount;
                 }
             }
             $expected = [];
             foreach ($lines as $l) {
-                $k = $l->accountCode.'|'.$l->currency;
+                $k = $l->accountCode.'|'.$l->partyKey().'|'.$l->currency;
                 $expected[$k][0] = ($expected[$k][0] ?? 0) + $l->amount;
                 $expected[$k][1] = ($expected[$k][1] ?? 0) + $l->baseAmount;
             }
@@ -138,5 +143,16 @@ class PairerTest extends TestCase
         $shape = fn (array $ts) => array_map(fn ($p) => [$p->debit->accountCode, $p->credit->accountCode, $p->kind->value], $ts);
 
         $this->assertSame($shape(Pairer::pair($lines)), $shape(Pairer::pair([$lines[1], $lines[0], $lines[2], $lines[3]])));
+    }
+
+    public function test_a_null_and_an_empty_memo_pair_the_same_whatever_their_order(): void
+    {
+        $lines = [
+            new ResolvedLine('1200', 'USD', 100, 100, memo: null), new ResolvedLine('1200', 'USD', 100, 100, memo: ''),
+            new ResolvedLine('2000', 'USD', -200, -200),
+        ];
+        $shape = fn (array $ts) => array_map(fn ($p) => [$p->debit->memo, $p->amount], $ts);
+
+        $this->assertSame($shape(Pairer::pair($lines)), $shape(Pairer::pair([$lines[1], $lines[0], $lines[2]])));
     }
 }

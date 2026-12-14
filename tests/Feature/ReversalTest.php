@@ -136,4 +136,18 @@ class ReversalTest extends TestCase
 
         $this->assertSame(0, $this->bal('1100'));
     }
+
+    public function test_a_second_reversal_with_another_date_is_refused(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+        $first = $this->accounting->reverse($original, 'typo');
+
+        // Same date (or none): the same reversal.
+        $this->assertSame($first->getKey(), $this->accounting->reverse($original, 'typo', date: '2026-03-10')->getKey());
+        $this->assertSame($first->getKey(), $this->accounting->reverse($original, 'typo')->getKey());
+
+        $this->expectException(CannotReverse::class);
+        $this->expectExceptionMessage('already reversed by '.$first->getKey().' on 2026-03-10');
+        $this->accounting->reverse($original, 'late fix', date: '2026-03-14');
+    }
 }

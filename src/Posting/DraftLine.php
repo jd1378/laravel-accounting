@@ -18,6 +18,8 @@ final class DraftLine
         public readonly ?string $currency,
         public readonly ?int $baseAmount,
         public readonly ?string $memo,
+        /** The ledger of the Account model given, if one was: it must be the ledger posted to. */
+        public readonly ?string $ledgerId = null,
     ) {
     }
 }

@@ -22,6 +22,9 @@ return new class extends Migration
     public function up(): void
     {
         $schema = Schema::connection($this->getConnection());
+        // MySQL's default collation is case-insensitive and ignores trailing
+        // spaces: idempotency keys must compare byte for byte, as elsewhere.
+        $binary = in_array(DB::connection($this->getConnection())->getDriverName(), ['mysql', 'mariadb'], true) ? 'utf8mb4_bin' : null;
 
         // Currencies a ledger may use. Amounts are integers in each currency's
         // minor unit; `decimals` only records how many decimals that unit is
@@ -91,7 +94,8 @@ return new class extends Migration
         });
         // Self-references go in a second statement: the primary key must exist first.
         $schema->table('accounting_accounts', function (Blueprint $t) {
-            $t->foreign('parent_id')->references('id')->on('accounting_accounts')->restrictOnDelete();
+            $t->foreign(['ledger_id', 'parent_id'], 'accounting_accounts_parent_fk')
+                ->references(['ledger_id', 'id'])->on('accounting_accounts')->restrictOnDelete();
         });
 
         // One row per period that has ever been posted to or closed.
@@ -119,23 +123,24 @@ return new class extends Migration
             $t->timestamp('created_at')->nullable();
 
             $t->unique(['ledger_id', 'key']);
+            $t->unique(['id', 'ledger_id']); // target of entries' period FK
             $t->index(['ledger_id', 'starts_on']);
             $t->index(['ledger_id', 'status', 'ends_before']);
         });
 
         // An entry: one business event, posted atomically and idempotently.
-        $schema->create('accounting_entries', function (Blueprint $t) {
+        $schema->create('accounting_entries', function (Blueprint $t) use ($binary) {
             $t->ulid('id')->primary();
             $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
-            $t->foreignUlid('period_id')->constrained('accounting_periods')->restrictOnDelete();
+            $t->ulid('period_id');
             $t->string('number', 32)->nullable();
             // The accounting date, in the ledger's timezone.
             $t->date('entry_date');
             $t->string('description', 500);
             // Idempotency key: one entry per (source document, purpose).
-            $t->string('source_type', 100);
-            $t->string('source_id', 128);     // fits a 0x-prefixed 32-byte hash
-            $t->string('purpose', 64);
+            $t->string('source_type', 100)->collation($binary);
+            $t->string('source_id', 128)->collation($binary);     // fits a 0x-prefixed 32-byte hash
+            $t->string('purpose', 64)->collation($binary);
             // sha256 of the resolved lines, to tell a replay from a conflict.
             $t->char('fingerprint', 64);
             // How many transfer rows the entry has: none may be added or lost.
@@ -161,6 +166,8 @@ return new class extends Migration
             $t->unique(['id', 'is_reversal']);             // target of the reversal FK
             $t->index(['ledger_id', 'entry_date', 'id']);
             $t->index('period_id');                        // close certificates, roll-forward checks
+            $t->foreign(['period_id', 'ledger_id'], 'accounting_entries_period_fk')
+                ->references(['id', 'ledger_id'])->on('accounting_periods')->restrictOnDelete();
         });
         $schema->table('accounting_entries', function (Blueprint $t) {
             $t->foreign(['reverses_entry_id', 'reversed_is_reversal'], 'accounting_entries_reverses_fk')
@@ -216,9 +223,12 @@ return new class extends Migration
 
         $db = DB::connection($this->getConnection());
         if (in_array($db->getDriverName(), ['pgsql', 'mysql', 'mariadb'], true)) {
-            // Plain CHECKs: portable to PostgreSQL and MySQL 8.0.16+. (SQLite
-            // cannot add constraints to an existing table; there the same
-            // rules are enforced by the application and the invariants.)
+            // Plain CHECKs on transfers, entries and accounts, for PostgreSQL
+            // and MySQL 8.0.16+. (SQLite cannot add constraints to an
+            // existing table; there the same rules are enforced by the
+            // application and the invariants.) The remaining CHECKs (account
+            // type, period status and range, currency format) are added on
+            // PostgreSQL only, with its triggers.
             $db->statement('ALTER TABLE accounting_transfers
                 ADD CONSTRAINT accounting_transfers_amounts_check
                     CHECK (amount >= 0 AND base_amount >= 0 AND (amount > 0 OR base_amount > 0)),
@@ -236,7 +246,7 @@ return new class extends Migration
             $db->statement('ALTER TABLE accounting_entries
                 ADD CONSTRAINT accounting_entries_reversal_check CHECK (
                     (reverses_entry_id IS NULL AND NOT is_reversal AND reversed_is_reversal IS NULL)
-                    OR (reverses_entry_id IS NOT NULL AND is_reversal AND reversed_is_reversal = false)),
+                    OR (reverses_entry_id IS NOT NULL AND is_reversal AND reversed_is_reversal IS FALSE)),
                 ADD CONSTRAINT accounting_entries_transfer_count_check CHECK (transfer_count >= 1)');
             $db->statement("ALTER TABLE accounting_accounts
                 ADD CONSTRAINT accounting_accounts_parties_check CHECK (parties IN ('none', 'optional', 'required')),
@@ -289,6 +299,7 @@ SQL);
 
             $t->primary(['account_id', 'currency', 'party_key']);
             $t->foreign('account_id')->references('id')->on('accounting_accounts')->restrictOnDelete();
+            $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
 
         // Gapless counters (entry numbers, invoice numbers, ...).

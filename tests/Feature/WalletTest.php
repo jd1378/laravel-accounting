@@ -229,4 +229,75 @@ class WalletTest extends TestCase
             ->decrease('1190', 500)->decrease('5000', 500));
         $this->assertSame(0, $this->bal('1190'));
     }
+
+    public function test_a_never_negative_balance_is_guarded_per_currency(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2170', 'name' => 'Customer credit', 'type' => 'liability', 'never_negative' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('c', '1', 'usd', '2026-03-10', 'Credit')->increase('1100', 100)->increase('2170', 100));
+        $this->accounting->post($this->ledger, EntryDraft::forRef('c', '1', 'eur', '2026-03-10', 'Credit')
+            ->increase('1100', 100, currency: 'EUR', baseAmount: 110)->increase('2170', 100, currency: 'EUR', baseAmount: 110));
+
+        // Worth 210 in base, but only 100 of it is USD.
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('c', '2', 'refund', '2026-03-11', 'Refund')->decrease('2170', 150)->decrease('1100', 150));
+            $this->fail('took the USD balance below zero on the strength of EUR');
+        } catch (InsufficientBalance) {
+        }
+        $this->assertSame(100, $this->accounting->balance($this->ledger->account('2170'))->amount);
+    }
+
+    public function test_only_a_placement_made_by_place_can_end(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $this->accounting->post($this->ledger, EntryDraft::for($withdrawal, 'hold', '2026-03-11', 'Hand-made hold')
+            ->decrease('2150', 100_000000, $this->customer, 'USDT', 10_000)
+            ->increase('2160', 60_000000, $this->customer, 'USDT', 6_000)
+            ->increase('2160', 40_000000, $this->customer, 'USDT', 4_000));
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('not placed by Holds::place()');
+        $this->accounting->holds($this->ledger)->settle($withdrawal, paidFrom: '1150');
+    }
+
+    public function test_a_hold_ends_after_its_party_row_is_deleted(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+
+        \Illuminate\Support\Facades\DB::table('test_customers')->where('id', $this->customer->getKey())->delete(); // e.g. an erasure job
+        $holds->release($withdrawal);
+
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+    }
+
+    public function test_a_second_settle_elsewhere_says_the_hold_already_ended(): void
+    {
+        $this->accounting->seedChart($this->ledger, [['code' => '1151', 'name' => 'USDT cold wallet', 'type' => 'asset', 'fixed_currency' => 'USDT']]);
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+        $holds->settle($withdrawal, paidFrom: '1150');
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('already ended with another outcome');
+        $holds->settle($withdrawal, paidFrom: '1151');
+    }
+
+    public function test_a_hold_refuses_accounts_of_another_ledger(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $this->accounting->seedChart($other, [['code' => '2150', 'name' => 'Balances', 'type' => 'liability', 'parties' => 'required']]);
+        $this->deposit('1', 100_000000);
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('its own ledger');
+        $this->accounting->holds($this->ledger)->place(Invoice::query()->create(['number' => 'WD-1']), $other->account('2150'), '2160',
+            70_000000, $this->customer, 'USDT', 7_000);
+    }
 }

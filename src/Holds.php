@@ -63,6 +63,9 @@ final class Holds
     ): Entry {
         $fromAccount = $from instanceof Account ? $from : $this->ledger->account($from);
         $heldAccount = $heldIn instanceof Account ? $heldIn : $this->ledger->account($heldIn);
+        if ($fromAccount->ledger_id !== $this->ledger->getKey() || $heldAccount->ledger_id !== $this->ledger->getKey()) {
+            throw new InvalidEntry('A hold moves money between accounts of its own ledger.');
+        }
         if ($fromAccount->type !== AccountType::Liability || $heldAccount->type !== AccountType::Liability
             || $fromAccount->contra || $heldAccount->contra) {
             throw new InvalidEntry('A hold moves money owed to someone between two liability accounts.');
@@ -80,7 +83,7 @@ final class Holds
 
         return $this->end($source, fn (array $line) => EntryDraft::for($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold settled')
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
-            ->decrease($paid, $line['amount'], null, $line['currency'], $line['base'], 'Settled'), 'released');
+            ->decrease($paid, $line['amount'], null, $line['currency'], $line['base'], 'Settled'));
     }
 
     /** The hold is cancelled: the money goes back where it came from. */
@@ -88,7 +91,7 @@ final class Holds
     {
         return $this->end($source, fn (array $line) => EntryDraft::for($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold released')
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released')
-            ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'), 'settled');
+            ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'));
     }
 
     /** HELD, ENDED (settled or released), REVERSED (the hold itself was reversed), or null when none was placed. */
@@ -148,16 +151,16 @@ final class Holds
     }
 
     /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model}): EntryDraft  $draft */
-    private function end(Model $source, callable $draft, string $other): Entry
+    private function end(Model $source, callable $draft): Entry
     {
         // Lock order as in posting: the ledger (shared), then the placement,
         // which a reversal of the placement locks too.
-        return AccountingDb::connection()->transaction(function () use ($source, $draft, $other) {
+        return AccountingDb::connection()->transaction(function () use ($source, $draft) {
             Ledger::query()->whereKey($this->ledger->getKey())->sharedLock()->firstOrFail();
             try {
                 return $this->poster->post($this->ledger, $draft($this->held($source)));
             } catch (IdempotencyConflict $e) {
-                throw new InvalidEntry("This hold was already {$other}; a hold ends exactly once.", 0, $e);
+                throw new InvalidEntry('This hold already ended with another outcome; a hold ends exactly once.', 0, $e);
             }
         });
     }
@@ -172,18 +175,26 @@ final class Holds
             ->where('purpose', self::PLACE)
             ->lockForUpdate()
             ->first() ?? throw new InvalidEntry('No hold was placed for this document.');
+        // The reversal check must see a reversal that committed while this
+        // waited for the lock: a stale snapshot would not.
+        AccountingDb::assertReadCommitted('Ending a hold');
         if ($hold->reversal()->exists()) {
             throw new InvalidEntry('This hold was reversed; there is nothing held to settle or release.');
         }
-        $t = $hold->transfers()->firstOrFail();
+        $transfers = $hold->transfers()->get();
+        if ($transfers->count() !== 1) {
+            throw new InvalidEntry("Entry {$hold->getKey()} was not placed by Holds::place(): a placement is one transfer.");
+        }
+        $t = $transfers->first();
         // Liabilities: placing the hold debited `from` and credited `heldIn`.
         $from = Account::query()->findOrFail($t->debit_account_id);
         $heldIn = Account::query()->findOrFail($t->credit_account_id);
         $party = null;
         if ($t->credit_party_id !== null) {
             $class = Relation::getMorphedModel($t->credit_party_type) ?? $t->credit_party_type;
-            // Only its type and key are used: a soft-deleted or scoped-out party still ends its hold.
-            $party = $class::query()->withoutGlobalScopes()->findOrFail($t->credit_party_id);
+            // Only its type and key are used, so the row is not loaded: a
+            // deleted or scoped-out party still ends its hold.
+            $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->credit_party_id]);
         }
         $base = $t->currency === $this->ledger->base_currency ? null : $t->base_amount;
 

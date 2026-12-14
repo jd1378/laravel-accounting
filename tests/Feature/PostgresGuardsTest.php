@@ -144,7 +144,7 @@ class PostgresGuardsTest extends TestCase
         $period = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->update(['status' => 'open']), 'reopen a closed period', 'closed and final');
-        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete(), 'delete a closed period', 'is permanent');
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete(), 'delete a closed period', 'cannot be deleted');
     }
 
     public function test_a_closed_period_certificate_cannot_be_forged(): void
@@ -274,14 +274,18 @@ class PostgresGuardsTest extends TestCase
     {
         $period = app(PeriodManager::class)->ensure($this->ledger, '2026-02');
         DB::beginTransaction();
-        DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->lockForUpdate()->first();
+        // FOR NO KEY UPDATE, not FOR UPDATE: the insert's foreign-key checks
+        // (FOR KEY SHARE) pass it, so only the trigger's FOR SHARE can block.
+        DB::select('select 1 from accounting_ledgers where id = ? for no key update', [$this->ledger->getKey()]);
 
-        $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
-            "insert into accounting_entries (id, ledger_id, period_id, entry_date, description, source_type, source_id, purpose, fingerprint, transfer_count, created_at)
-             values ('".Str::ulid()."', '{$this->ledger->getKey()}', '{$period->getKey()}', '2026-02-10', 'raw', 'raw', 'r1', 'raw', '".str_repeat('0', 64)."', 1, now())",
-        )));
-
-        DB::rollBack();
+        try {
+            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+                "insert into accounting_entries (id, ledger_id, period_id, entry_date, description, source_type, source_id, purpose, fingerprint, transfer_count, created_at)
+                 values ('".Str::ulid()."', '{$this->ledger->getKey()}', '{$period->getKey()}', '2026-02-10', 'raw', 'raw', 'r1', 'raw', '".str_repeat('0', 64)."', 1, now())",
+            )));
+        } finally {
+            DB::rollBack();
+        }
     }
 
     public function test_withdrawals_from_one_wallet_wait_for_each_other_but_not_for_other_wallets(): void
@@ -608,7 +612,7 @@ PHP;
     {
         DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
 
-        $this->assertRefused(fn () => DB::table('accounting_sequences')->update(['next_value' => -5]), 'negative counter', 'next_value_check');
+        $this->assertRefused(fn () => DB::table('accounting_sequences')->update(['next_value' => -5]), 'negative counter', 'only moves forward');
         // An unused currency can be deleted (a typo); a used one cannot.
         $this->assertRefused(fn () => DB::table('accounting_currencies')->where('code', 'USD')->delete(), 'delete a used currency', 'foreign key');
         $this->assertSame(1, DB::table('accounting_currencies')->where('code', 'EUR')->delete());
@@ -682,9 +686,11 @@ PHP;
     public function test_reparenting_share_locks_the_ancestors(): void
     {
         $this->accounting->seedChart($this->ledger, [
-            ['code' => '1800', 'name' => 'A', 'type' => 'asset', 'postable' => false],
+            ['code' => '1700', 'name' => 'G', 'type' => 'asset', 'postable' => false],
+            ['code' => '1800', 'name' => 'A', 'type' => 'asset', 'postable' => false, 'parent' => '1700'],
             ['code' => '1900', 'name' => 'B', 'type' => 'asset', 'postable' => false],
         ]);
+        $g = $this->ledger->account('1700')->getKey();
         $a = $this->ledger->account('1800')->getKey();
         $b = $this->ledger->account('1900')->getKey();
 
@@ -695,7 +701,15 @@ PHP;
         $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
             "update accounting_accounts set parent_id = '{$b}' where id = '{$a}'",
         )));
+        DB::rollBack();
 
+        // The walk reaches past the new parent: B under A waits for a change
+        // to A's parent G (the immediate parent A is not locked here).
+        DB::beginTransaction();
+        DB::table('accounting_accounts')->where('id', $g)->update(['name' => 'G2']);
+        $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+            "update accounting_accounts set parent_id = '{$a}' where id = '{$b}'",
+        )));
         DB::rollBack();
     }
 
@@ -775,5 +789,93 @@ PHP;
         $pdo->exec("set lock_timeout = '2s'");   // a regression fails the test instead of hanging it
 
         return $pdo;
+    }
+
+    public function test_a_reversal_row_must_name_what_it_reverses_is_not_a_reversal(): void
+    {
+        $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
+
+        // reversed_is_reversal left NULL would skip both the CHECK and the composite FK.
+        $this->assertRefused(fn () => DB::transaction(function () use ($reversal) {
+            $id = $this->rawEntry('2026-03-10', 1, null, ['reverses_entry_id' => $reversal->getKey(), 'is_reversal' => true]);
+            $this->rawTransfer($id, 1, '1100', '4000');
+        }), 'reversal of a reversal with a NULL flag', 'accounting_entries_reversal_check');
+    }
+
+    public function test_a_purge_after_a_posting_in_one_transaction_commits(): void
+    {
+        DB::transaction(function () {
+            $this->accounting->post($this->ledger, $this->sale('S1'));
+            $this->accounting->purgeLedger($this->ledger);
+        });
+
+        $this->assertSame(0, DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->count());
+        $this->assertSame(0, $this->entryCount());
+    }
+
+    public function test_counters_only_move_forward(): void
+    {
+        DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
+        DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
+
+        $this->assertRefused(fn () => DB::table('accounting_sequences')->update(['next_value' => 2]), 'rewound counter', 'only moves forward');
+        $this->assertRefused(fn () => DB::table('accounting_sequences')->delete(), 'deleted counter', 'cannot be deleted');
+        $this->assertRefused(fn () => DB::statement('truncate accounting_sequences'), 'truncated counters', 'cannot be truncated');
+        $this->assertSame(3, DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', '2026')));
+    }
+
+    public function test_a_transfer_seq_outside_its_entry_is_refused(): void
+    {
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 1);
+            $this->rawTransfer($id, 0, '1100', '4000');
+        }), 'seq 0', 'out of range');
+    }
+
+    public function test_racing_overlapping_periods_cannot_both_commit(): void
+    {
+        $worker = $this->holdInAnotherProcess([[
+            "insert into accounting_periods (id, ledger_id, key, fiscal_year, starts_on, ends_before, status) values (?, ?, 'H1', '2027', '2027-01-01', '2027-07-01', 'open')",
+            [(string) Str::ulid(), $this->ledger->getKey()],
+        ]]);
+        try {
+            // Waits for the worker's insert to commit, then sees it.
+            $this->assertRefused(fn () => DB::table('accounting_periods')->insert([
+                'id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(), 'key' => 'Q2', 'fiscal_year' => '2027',
+                'starts_on' => '2027-04-01', 'ends_before' => '2027-10-01', 'status' => 'open',
+            ]), 'racing overlap', 'overlaps');
+        } finally {
+            $this->assertSame(0, $this->finish($worker));
+        }
+    }
+
+    public function test_hold_outcomes_and_their_reversal_need_read_committed(): void
+    {
+        $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required'],
+            ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
+        ]);
+        $holds = $this->accounting->holds($this->ledger);
+        $placed = $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
+
+        foreach ([
+            'release' => fn () => $holds->release($withdrawal),
+            'reversal of the placement' => fn () => $this->accounting->reverse($placed, 'cancelled'),
+            'soft close' => fn () => $this->accounting->softClosePeriod($this->ledger, '2026-02'),
+            'reopen' => fn () => $this->accounting->reopenPeriod($this->ledger, '2026-02'),
+        ] as $what => $call) {
+            DB::beginTransaction();
+            DB::statement('set transaction isolation level repeatable read');
+            try {
+                $call();
+                $this->fail("{$what} ran under REPEATABLE READ");
+            } catch (\LogicException $e) {
+                $this->assertStringContainsString('READ COMMITTED', $e->getMessage(), $what);
+            } finally {
+                DB::rollBack();
+            }
+        }
+        $this->assertSame('held', $holds->status($withdrawal));
     }
 }

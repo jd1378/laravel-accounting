@@ -132,7 +132,7 @@ Five types are enough for the books to balance, but not for statements. Add a **
 - `(ledger_id, code)` MUST be unique. Code, type and ledger MUST be immutable once created (DB trigger). Renaming is fine; re-typing an account with history rewrites every report that ever included it.
 - Reserve code ranges by type (1xxx assets, 2xxx liabilities...). A raw SQL dump is then readable without joins, and the same code means the same thing in every environment and tenant.
 - Accounts the code posts to automatically (cash, receivables, VAT payable, COGS) SHOULD carry a stable **system code** that the posting rules look up, separate from the user-editable display code. The user can rename "Cash" to "Petty cash" without breaking the POS posting.
-- Never delete an account with lines (FK `RESTRICT`). **Archive** it: new postings are refused, but reversals of old entries are still allowed (otherwise archiving blocks corrections).
+- Never delete an account with lines (FK `RESTRICT`). **Archive** it: new postings are refused, but reversals of old entries are still allowed (otherwise archiving blocks corrections), and so are the entries that restate balances already there (revaluation, the year-end close). Archive an account once its balance is zero, so nothing is left for those to restate. The rule is the application's: the database does not refuse rows on an archived account, because those system entries must still write them.
 
 ### 3.3 Group, posting and control accounts
 
@@ -171,7 +171,7 @@ Use `NUMERIC` for quantities and unit costs, and round **once**, at the point wh
 - Pick **one** rounding mode per jurisdiction or product: half away from zero (common in invoicing law) or half-even (banker's). Implement it **once**. Two code paths that round negatives differently (`Math.round(x)` rounds -2.5 to -2; `sign(x) * round(|x|)` gives -3) give penny drift that no single entry explains.
 - When splitting a total into parts (VAT across lines, a discount across items, a payment across invoices), use **largest-remainder allocation** so the parts sum exactly to the whole. Never round each part independently and hope.
 - Round at the boundary of **one document**, not per batch. Flooring tax once per voucher loses up to one unit on each. Instead, compute tax per document line, store it, and sum stored values.
-- If a residue is unavoidable (FX, legacy imports), post it explicitly to a **rounding-difference account** with its own source key, so it is visible and bounded.
+- If a residue is unavoidable (FX, legacy imports), post it explicitly and visibly, never as a silent plug: either to a **rounding-difference account** with its own source key, or, for conversion rounding inside a multi-currency entry, on the trading account in the same entry, tagged as rounding and bounded per line (section 4.5; the companion package does the latter).
 
 ### 4.4 Gross vs net
 
@@ -240,7 +240,8 @@ The trading lines can be added automatically: the ledger sees which currencies d
 
 - **Value.** The caller's lines balance in base amounts, within conversion rounding of one unit per foreign line. Otherwise "100 USDT worth $1,000" typed instead of $100 becomes a $900 FX gain.
 - **Units.** Units are unbalanced in either zero currencies or at least two (an exchange). Unbalanced units in exactly one currency (100 USDT in, 90 USDT out) are an error, not an exchange.
-- **Rounding.** In a currency whose units net to zero, values may differ by at most one unit per line. The caller should allocate with largest remainder.
+- **Rounding.** In a currency whose units net to zero, values may differ by at most one unit per line that moves units. The caller should allocate with largest remainder.
+- **Results.** An explicit realized result earns no rounding tolerance of its own and must be carried by the value gap of its currency's lines in the same entry; otherwise the rounding row would cancel it and the declared result would vanish.
 
 **Realized differences at settlement.** A receivable booked at $100 for 100 USDT and settled when 100 USDT is worth $110 leaves a $10 value gap with no units moving. Record it as an explicit value-only line on the trading account: a realized FX result, never a silent absorption.
 
@@ -386,7 +387,7 @@ Year-end work arrives weeks or months after December. With only hard, sequential
 - a **closing period** for the year-end closing entry;
 - or soft close per month plus hard close per fiscal year.
 
-If your tooling supports only hard close (the companion package does, in v0.1), hard-close a period only once its adjustments are done. Monthly hard close is optional.
+If your tooling supports only hard close, hard-close a period only once its adjustments are done. (The companion package has both: soft close for month end, hard close when final.) Monthly hard close is optional.
 
 ### 8.2 The check must be serialized with the close
 
@@ -409,7 +410,7 @@ Refusing "dates inside a closed period" is not enough if periods are created on 
 
 ### 8.4 Certify the close
 
-At close, compute and store a **certificate**: entry count, per-account debit and credit totals, and a checksum over them. Write it under the exclusive lock, with **one** function that an invariant re-runs later to prove the closed period still says the same thing. This catches what only a bypass could do: a disabled trigger, a manual `INSERT`, a restore from a wrong backup. The studied platform ledger did this (sales, refunds, expenses, row count).
+At close, compute and store a **certificate**: entry count, per-account debit and credit totals, and a checksum over them. Write it under the exclusive lock, with **one** function that an invariant re-runs later to prove the closed period still says the same thing. This catches what only a bypass could do: a disabled trigger, a manual `INSERT`, a restore from a wrong backup. A database guard can also refuse a close whose certificate rows or entry count do not match the period; the checksum, computed in application code, is checked by the invariant. The studied platform ledger did this (sales, refunds, expenses, row count).
 
 The per-account totals double as a **balance cache that can never go stale**: closed periods are immutable, so balances roll forward from them (section 13.3).
 
@@ -452,7 +453,7 @@ Post them against an "opening balance equity" (suspense) account. That account m
 
 ## 9. Document numbering
 
-- **Gapless** where law or auditors require it (invoices, journal entry numbers in many jurisdictions). Allocate from a counter row **inside the transaction that uses the number**, under a row lock: `INSERT ... ON CONFLICT DO NOTHING; SELECT ... FOR UPDATE; UPDATE next = next + 1`. A rollback gives the number back, so there is no gap and no duplicate.
+- **Gapless** where law or auditors require it (invoices, journal entry numbers in many jurisdictions). Allocate from a counter row **inside the transaction that uses the number**, under a row lock: one upsert that always writes the row, `INSERT ... ON CONFLICT DO UPDATE SET next = next + 1 RETURNING next` (not `DO NOTHING` then `SELECT ... FOR UPDATE`, which under REPEATABLE READ misses a row created after the snapshot; section 12). A rollback gives the number back, so there is no gap and no duplicate. Refuse deleting or rewinding a counter in the database, or a number is issued twice.
 - **Scope** the counter per ledger, series and fiscal year (`INV-1405-000123`).
 - Back every number with a **unique index** `(ledger_id, number)`. `max(seq)+1` under an advisory lock is not enough: any writer that skips the lock can duplicate a number undetected.
 - **Assign once and store.** Numbers derived on read with `row_number()` shift whenever history changes.
@@ -492,7 +493,7 @@ PostgreSQL triggers on top:
 - **Complete at commit:** `CREATE CONSTRAINT TRIGGER ... AFTER INSERT ON entries DEFERRABLE INITIALLY DEFERRED` that checks `count(transfers) = transfer_count`. It must be deferred because the header is inserted before its transfers.
 - **Nothing added later:** a `BEFORE INSERT` trigger on transfers refuses when the entry already has `transfer_count` rows. Rows inserted earlier in the same statement are visible to row-level `BEFORE` triggers, so bulk inserts count correctly.
 - **Account rules per side:** postable, the account's fixed currency, its party rule.
-- **Append-only** triggers on entries, transfers and period certificates; a **freeze** trigger on closed periods.
+- **Append-only** triggers on entries and transfers, and on the certificate rows of a closed period (a stray row in a period not yet closed may be deleted; the close replaces it); a **freeze** trigger on closed periods.
 - **Immutable identity** of accounts: code, type and ledger.
 
 Know your driver: a deferred constraint fails **at COMMIT**. Frameworks often surface that as a different exception type than statement errors (Laravel raises a bare `PDOException` from commit). Handle both.

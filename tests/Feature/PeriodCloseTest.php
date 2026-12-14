@@ -8,6 +8,8 @@ use Jd1378\Accounting\Exceptions\PeriodNotClosable;
 use Jd1378\Accounting\Models\PeriodBalance;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
+use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Tests\Fixtures\Customer;
 
 class PeriodCloseTest extends TestCase
 {
@@ -208,5 +210,99 @@ class PeriodCloseTest extends TestCase
         $this->accounting->hardClosePeriod($this->ledger, '2026-03');
         $this->assertSame(650, $this->bal('1100'));
         $this->assertSame(700, $this->bal('1100', '2026-02-28'));
+    }
+
+    public function test_periods_before_the_books_start_are_not_closed(): void
+    {
+        $ledger = $this->accounting->createLedger('Late start', 'USD', startsOn: '2026-02-01');
+        foreach (['softClosePeriod', 'hardClosePeriod'] as $method) {
+            try {
+                $this->accounting->{$method}($ledger, '2026-01');
+                $this->fail("{$method} closed a month before the books start");
+            } catch (PeriodNotClosable $e) {
+                $this->assertStringContainsString('before the books start', $e->getMessage());
+            }
+        }
+        // Nothing left behind blocks the first real close.
+        $this->assertSame('2026-02', $this->accounting->hardClosePeriod($ledger, '2026-02')->key);
+    }
+
+    public function test_a_soft_close_of_a_hard_closed_period_is_refused(): void
+    {
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        $this->expectException(PeriodNotClosable::class);
+        $this->accounting->softClosePeriod($this->ledger, '2026-01');
+    }
+
+    public function test_a_statement_reads_its_opening_when_enumerated(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-03-02'));
+        $statement = $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31');
+        // Backdated after the call, before the rows are read.
+        $this->accounting->post($this->ledger, $this->sale('S0', 500, '2026-02-20'));
+
+        $lines = $statement->all();
+        $this->assertSame(1_500, end($lines)->balance);
+        $this->assertSame($this->bal('1100', '2026-03-31'), end($lines)->balance);
+    }
+
+    public function test_a_statement_from_the_first_possible_day(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-03-02'));
+
+        $lines = $this->accounting->statement($this->ledger->account('1100'), '0001-01-01', '2026-03-31')->all();
+        $this->assertSame([1_000], array_map(fn ($l) => $l->balance, $lines));
+    }
+
+    public function test_a_statement_balance_past_64_bits_overflows_cleanly(): void
+    {
+        config(['accounting.posting.max_line_amount' => null]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 5_000_000_000_000_000_000, '2026-03-02'));
+        $this->accounting->post($this->ledger, $this->sale('S2', 5_000_000_000_000_000_000, '2026-03-03'));
+
+        $this->expectException(\OverflowException::class);
+        $this->accounting->statement($this->ledger->account('4000'), '2026-03-01', '2026-03-31')->all();
+    }
+
+    public function test_a_party_statement_rolls_forward_that_party_only(): void
+    {
+        $other = Customer::query()->create(['name' => 'Other']);
+        $invoice = fn (string $ref, Customer $c, int $amount, string $date) => EntryDraft::forRef('inv', $ref, 'issue', $date, "Invoice {$ref}")
+            ->increase('1200', $amount, $c)->increase('4000', $amount);
+        $this->accounting->post($this->ledger, $invoice('1', $this->customer, 1_000, '2026-01-10'));
+        $this->accounting->post($this->ledger, $invoice('2', $other, 7_000, '2026-01-11'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->post($this->ledger, $invoice('3', $this->customer, 300, '2026-03-02'));
+        $this->accounting->post($this->ledger, $invoice('4', $other, 9_000, '2026-03-03'));
+
+        $lines = $this->accounting->statement($this->ledger->account('1200'), '2026-02-01', '2026-03-31', party: $this->customer)->all();
+
+        $this->assertSame([[300, 1_300]], array_map(fn ($l) => [$l->debit, $l->balance], $lines));
+        $usd = $this->accounting->statement($this->ledger->account('1200'), '2026-02-01', '2026-03-31', party: $other, currency: 'USD')->all();
+        $this->assertSame([[9_000, 16_000]], array_map(fn ($l) => [$l->debit, $l->balance], $usd));
+    }
+
+    public function test_reads_refuse_an_unsaved_party_and_an_unknown_currency(): void
+    {
+        $this->accounting->post($this->ledger, EntryDraft::forRef('inv', '1', 'issue', '2026-03-02', 'x')
+            ->increase('1200', 1_000, $this->customer)->increase('4000', 1_000));
+        $ar = $this->ledger->account('1200');
+        $unsaved = new Customer(['name' => 'x']);
+
+        foreach ([
+            'balance' => fn () => $this->accounting->balance($ar, party: $unsaved),
+            'baseBalance' => fn () => $this->accounting->baseBalance($ar, party: $unsaved),
+            'statement' => fn () => $this->accounting->statement($ar, '2026-03-01', '2026-03-31', party: $unsaved),
+        ] as $what => $read) {
+            try {
+                $read();
+                $this->fail("{$what} read an unsaved party as zero");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->expectException(InvalidEntry::class);
+        $this->accounting->statement($ar, '2026-03-01', '2026-03-31', currency: 'USD_TYPO');
     }
 }

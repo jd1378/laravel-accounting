@@ -6,6 +6,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\PeriodClosed;
 use Jd1378\Accounting\Exceptions\PeriodNotClosable;
@@ -73,8 +74,14 @@ final class PeriodManager
     /** Whether an ordinary (non-adjustment) entry may be dated $day. */
     public function isOpenOn(Ledger $ledger, string $day): bool
     {
+        return $this->accepts($ledger, $day, false);
+    }
+
+    /** Whether an entry (an adjustment when $adjustment) may be dated $day. */
+    public function accepts(Ledger $ledger, string $day, bool $adjustment): bool
+    {
         return ($ledger->starts_on === null || $ledger->starts_on->toDateString() <= $day)
-            && $this->lockedThrough($ledger) <= $day;
+            && ($adjustment ? $this->closedThrough($ledger) : $this->lockedThrough($ledger)) <= $day;
     }
 
     /**
@@ -160,13 +167,19 @@ final class PeriodManager
     /**
      * Soft close: ordinary postings are refused, adjustments (accruals,
      * revaluation, audit adjustments, the year-end close) still post.
-     * Reversible with reopen(). Idempotent.
+     * Reversible with reopen(). Idempotent on a soft-closed period; a
+     * hard-closed one is refused.
      */
     public function softClose(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            AccountingDb::assertReadCommitted('A soft close');
+            $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
+            if ($period->isClosed()) {
+                throw new PeriodNotClosable("Period {$key} is hard-closed; it cannot be soft-closed.");
+            }
             if ($period->status !== PeriodStatus::Open) {
                 return $period;
             }
@@ -189,6 +202,7 @@ final class PeriodManager
     {
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            AccountingDb::assertReadCommitted('A reopen');
             $period = $this->ensure($ledger, $key);
             if ($period->status === PeriodStatus::Open) {
                 return $period;
@@ -215,6 +229,40 @@ final class PeriodManager
 
             return $period->refresh();
         });
+    }
+
+    /**
+     * The year-end close is dated on the year's last day: once the year's
+     * last period is hard-closed it could never post, and every later year
+     * would be refused. So that period closes only after revenue and
+     * expenses are swept (a year with nothing to sweep needs no close).
+     */
+    private function assertYearClosed(Ledger $ledger, Period $period): void
+    {
+        $yearEnd = $this->calendar->fiscalYearBounds($this->calendar->fiscalYear($period->key))[1]->toDateString();
+        if ($period->ends_before->toDateString() !== $yearEnd) {
+            return;
+        }
+        $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('s.ledger_id', $ledger->getKey())
+            ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
+            ->where('s.entry_date', '<', $yearEnd)
+            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
+            ->havingRaw('sum(s.base_amount) <> 0')
+            ->selectRaw('1')
+            ->exists();
+        if ($unclosed) {
+            throw new PeriodNotClosable("Post the year-end close of fiscal year {$period->fiscal_year} before hard-closing {$period->key}.");
+        }
+    }
+
+    /** A period wholly before the books start holds nothing to close, and its row would block later closes. */
+    private function assertAfterStart(Ledger $ledger, string $key): void
+    {
+        if ($ledger->starts_on !== null && $this->calendar->bounds($key)[1]->toDateString() <= $ledger->starts_on->toDateString()) {
+            throw new PeriodNotClosable("Period {$key} is before the books start ({$ledger->starts_on->toDateString()}).");
+        }
     }
 
     private function assertEnded(Ledger $ledger, Period $period): void
@@ -262,6 +310,7 @@ final class PeriodManager
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
 
+            $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {
                 return $period;
@@ -270,6 +319,7 @@ final class PeriodManager
             $this->assertEnded($ledger, $period);
             $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open, PeriodStatus::SoftClosed], 'Close');
             AccountingDb::assertReadCommitted('A hard close');
+            $this->assertYearClosed($ledger, $period);
 
             // Rows a raw writer left in a period that is not closed yet are
             // no certificate: replace them with the real one.

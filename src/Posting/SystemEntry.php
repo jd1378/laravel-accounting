@@ -7,10 +7,12 @@ use Illuminate\Database\Eloquent\Model;
 
 /**
  * An entry the package builds itself (reversal, revaluation, year-end close).
- * Internal: it skips the draft checks (the package builds the lines), so
- * application code must not construct one or call Poster::postSystem(). The
- * public API cannot reach it: EntryDraft refuses the reserved source types,
- * and the exchange account cannot be written through it.
+ * Internal: it skips the draft checks (account rules such as postable,
+ * archived, party and the exchange account are not checked here; the
+ * package builds the lines, and a revaluation or a year-end close must still
+ * reach archived and exchange accounts), so application code must not
+ * construct one or call Poster::postSystem(). The public API cannot reach
+ * it: EntryDraft refuses the reserved source types.
  *
  * @internal
  */
@@ -40,15 +42,15 @@ final class SystemEntry
         if ($this->transfers !== null) {
             foreach ($this->transfers as $t) {
                 $parts[] = json_encode(['t', $t->debit->accountCode, $t->debit->partyType, $t->debit->partyId, $t->credit->accountCode,
-                    $t->credit->partyType, $t->credit->partyId, $t->currency, $t->amount, $t->baseAmount], JSON_THROW_ON_ERROR);
+                    $t->credit->partyType, $t->credit->partyId, $t->currency, $t->amount, $t->baseAmount, $t->kind->value], JSON_THROW_ON_ERROR);
             }
         } else {
             foreach ($this->lines as $l) {
-                $parts[] = json_encode(['l', $l->accountCode, $l->partyType, $l->partyId, $l->currency, $l->amount, $l->baseAmount], JSON_THROW_ON_ERROR);
+                $parts[] = json_encode(['l', $l->accountCode, $l->partyType, $l->partyId, $l->currency, $l->amount, $l->baseAmount, $l->kind->value], JSON_THROW_ON_ERROR);
             }
         }
         sort($parts, SORT_STRING);
 
-        return hash('sha256', json_encode(['v3', $this->reversesEntryId, $this->adjusting, $parts], JSON_THROW_ON_ERROR));
+        return hash('sha256', json_encode(['v4', $this->reversesEntryId, $this->adjusting, $parts], JSON_THROW_ON_ERROR));
     }
 }

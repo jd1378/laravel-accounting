@@ -133,8 +133,11 @@ class Account extends Model
             throw new InvalidArgumentException("Parent {$parent->code} is {$parent->type->value}; a child must have the same type.");
         }
         for ($seen = 0, $node = $parent; $node !== null; $node = $node->parent_id ? self::query()->find($node->parent_id) : null) {
-            if (($this->exists && $node->getKey() === $this->getKey()) || ++$seen > 64) {
+            if ($this->exists && $node->getKey() === $this->getKey()) {
                 throw new InvalidArgumentException('Account parents may not form a cycle.');
+            }
+            if (++$seen > 64) {
+                throw new InvalidArgumentException('Account parents nest at most 64 levels deep.');
             }
         }
     }

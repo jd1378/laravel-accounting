@@ -8,6 +8,11 @@ use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Tests\Fixtures\Customer;
 use Jd1378\Accounting\Tests\Fixtures\Invoice;
 use Jd1378\Accounting\Tests\TestCase;
+use Carbon\CarbonImmutable;
+use Jd1378\Accounting\Enums\TransferKind;
+use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Posting\ResolvedLine;
+use Jd1378\Accounting\Posting\SystemEntry;
 
 class IdempotencyTest extends TestCase
 {
@@ -139,5 +144,64 @@ class IdempotencyTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->sale('S1')->by(new Customer(['name' => 'not saved']));
+    }
+
+    public function test_a_retry_by_another_actor_is_a_retry_and_keeps_the_first_actor(): void
+    {
+        $alice = Customer::query()->create(['name' => 'Alice']);
+        $bob = Customer::query()->create(['name' => 'Bob']);
+
+        $first = $this->accounting->post($this->ledger, $this->sale('S1')->by($alice));
+        $again = $this->accounting->post($this->ledger, $this->sale('S1')->by($bob));
+
+        $this->assertSame($first->getKey(), $again->getKey());
+        $this->assertFalse($again->wasRecentlyCreated);
+        $this->assertSame((string) $alice->getKey(), $again->actor_id);
+    }
+
+    public function test_text_that_is_not_utf8_is_refused_before_fingerprinting(): void
+    {
+        foreach ([
+            'account code' => fn () => $this->sale('S1')->increase("\xFF", 100),
+            'currency' => fn () => $this->sale('S1')->increase('1100', 100, currency: "\xFF", baseAmount: 100),
+            'source id' => fn () => EntryDraft::forRef('webhook', "evt_\xFF", 'payment', '2026-03-10', 'x'),
+            'exchange currency' => fn () => $this->sale('S1')->exchangeGain("\xFF", 1),
+        ] as $what => $build) {
+            try {
+                $build();
+                $this->fail("accepted a non-UTF-8 {$what}");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('not valid UTF-8', $e->getMessage(), $what);
+            }
+        }
+    }
+
+    public function test_a_system_entry_replayed_with_another_kind_is_a_conflict(): void
+    {
+        $poster = $this->app->make(Poster::class);
+        $entry = fn (TransferKind $kind) => new SystemEntry('accounting_test', '1', 'p', CarbonImmutable::parse('2026-03-10'), 'x', lines: [
+            new ResolvedLine('1100', 'USD', 100, 100, kind: $kind), new ResolvedLine('4000', 'USD', -100, -100, kind: $kind),
+        ]);
+        $poster->postSystem($this->ledger, $entry(TransferKind::Rounding));
+
+        $this->expectException(IdempotencyConflict::class);
+        $poster->postSystem($this->ledger, $entry(TransferKind::ExchangeResult));
+    }
+
+    public function test_an_account_model_of_another_ledger_is_refused(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD');
+        $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
+        $draft = EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')->increase($other->account('1100'), 500)->increase('4000', 500);
+
+        foreach (['preview', 'post'] as $method) {
+            try {
+                $this->accounting->{$method}($this->ledger, $draft);
+                $this->fail("{$method} remapped another ledger's account by its code");
+            } catch (InvalidEntry $e) {
+                $this->assertStringContainsString('model of another ledger', $e->getMessage());
+            }
+        }
+        $this->assertSame(0, $this->entryCount());
     }
 }

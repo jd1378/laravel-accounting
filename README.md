@@ -102,13 +102,15 @@ Amounts are **positive integers in minor units** (cents for USD, rials for IRR);
 
 There is no `debit()` / `credit()`: one way to write leaves one way to be wrong, and an unbalanced entry is refused with its journal in the message. An account cannot go both up and down in one entry for the same currency and party (net it into one line); moving money between two parties of one account is fine.
 
-`post()` returns the entry with `wasRecentlyCreated` true when it was just written and false for a replay. `preview()` checks the draft and its accounts only: the period, `never_negative` balances and an existing entry under the same key are checked by `post()`.
+`post()` returns the entry with `wasRecentlyCreated` true when it was just written and false for a replay. A replay keeps what the first post recorded (date, description, memos, meta and actor are not part of the comparison). `preview()` checks the draft, its accounts and `max_line_amount`: the period, `never_negative` balances and an existing entry under the same key are checked by `post()`.
 
-Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException` (also a serialization failure under REPEATABLE READ), or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. Hard close, revaluation and the year-end close refuse to run under any other level. **On MySQL and MariaDB**, which default to REPEATABLE READ, set the accounting connection to READ COMMITTED (`'isolation_level' => 'READ COMMITTED'` in its `config/database.php` entry); closes and postings that decrease a `never_negative` balance refuse to run otherwise, because there a stale snapshot would pass silently. See ARCHITECTURE.md.
+A `DateTimeInterface` date counts by its own wall date, in its own timezone: convert it to the ledger's timezone first (or pass a `Y-m-d` string).
+
+Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException` (also a serialization failure under REPEATABLE READ, or two transactions that each post several entries touching the same `never_negative` balances in opposite order), or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. Soft close, reopen, hard close, revaluation, the year-end close, ending a hold and reversing a hold's placement refuse to run under any other level. **On MySQL and MariaDB**, which default to REPEATABLE READ, set the accounting connection to READ COMMITTED (`'isolation_level' => 'READ COMMITTED'` in its `config/database.php` entry); closes and postings that decrease a `never_negative` balance refuse to run otherwise, because there a stale snapshot would pass silently. See ARCHITECTURE.md.
 
 ### Testing your application
 
-The ledger tables are append-only and, on PostgreSQL, refuse `TRUNCATE`. Reset them between tests with `RefreshDatabase` (transactions) or `DatabaseMigrations`, not `DatabaseTruncation`. To erase one ledger on purpose, use `Accounting::purgeLedger()`.
+The ledger tables are append-only and, on PostgreSQL, refuse `TRUNCATE` (the gapless counters too). Reset them between tests with `RefreshDatabase` (transactions) or `DatabaseMigrations`, not `DatabaseTruncation`. To erase one ledger on purpose, use `Accounting::purgeLedger()`.
 
 ### Closing periods and years
 
@@ -129,7 +131,7 @@ Accounting::postYearEndClose($ledger, '2026', retainedEarnings: '3900', actor: a
 Accounting::hardClosePeriod($ledger, '2026-11', auth()->user());
 ```
 
-A year closes only after it ends, years close in order (`postYearEndClose` refuses a year while an earlier one is unclosed), and a year-end close is never reversed: post the adjustment and run `postYearEndClose` again. Periods close in order too: a month nobody posted in still has to be closed before a later one.
+A year closes only after it ends, years close in order (`postYearEndClose` refuses a year while an earlier one is unclosed), and a year-end close is never reversed: post the adjustment and run `postYearEndClose` again. The last period of a fiscal year is hard-closed only after its year-end close (the closing entry is dated inside it). Periods close in order too: a month nobody posted in still has to be closed before a later one, and a period before the books start is never closed.
 
 ### Several currencies
 
@@ -175,7 +177,7 @@ Accounting::revalue($ledger, '2026-11-30', fn (Account $account, string $currenc
     => $rates->toUsdCents($currency, $amount, '2026-11-30'));
 
 Accounting::balance($ledger->account('2150'), party: $user)->amount;   // USDT owed to the user
-Accounting::baseBalance($ledger->account('7900'));                     // exchange result in USD
+Accounting::baseBalance($ledger->account('7900'));                     // exchange result in USD since the last year-end close
 ```
 
 Every entry balances in the base currency and in each currency on its own. Your lines must balance in base amounts (conversion rounding of 1 per foreign line is absorbed onto the exchange account), so a mistyped base amount is refused rather than booked as exchange profit. Units unbalanced in two currencies whose base amounts balance are an exchange at the rate those amounts state: check `preview()` when that is not what you meant. The exchange account is never written directly. Only asset and liability accounts can be `revaluable`.
@@ -204,16 +206,16 @@ Settle and release share one idempotency key, so a hold ends exactly once, even 
 
 ### Errors
 
-Every refusal of an entry or operation extends `Jd1378\Accounting\Exceptions\AccountingException`. Malformed arguments are programming errors and throw `InvalidArgumentException` instead (a non-positive amount, a date that is not a real Y-m-d day, an unsaved model, a key longer than its column, a reserved source type, an unknown timezone); `Ledger::account()` throws `ModelNotFoundException` for an unknown code.
+Every refusal of an entry or operation extends `Jd1378\Accounting\Exceptions\AccountingException`. Malformed arguments are programming errors and throw `InvalidArgumentException` instead (a non-positive amount, a date that is not a real Y-m-d day, an unsaved model, a key, code or name longer than its column, text that is not UTF-8, a reserved source type, an unknown timezone, account type or parties rule, a code listed twice in one chart); `Ledger::account()` throws `ModelNotFoundException` for an unknown code. Running under the wrong isolation level (see above) or allocating a number outside a transaction is a configuration error and throws `LogicException`.
 
 | Exception | When |
 |---|---|
-| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, an account up and down in one entry, a line on the exchange account, wrong currency for the account, undefined currency, foreign line without its base amount, missing or stray party, amount over the cap, date too far ahead, a sum past 64 bits, a fiscal year closed before it ends |
+| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, an account up and down in one entry, a line on the exchange account, wrong currency for the account, undefined currency, foreign line without its base amount, missing or stray party, a line's base amount over `max_line_amount`, an Account model of another ledger, an exchange result its currency's lines do not carry, date too far ahead, a sum past 64 bits, a fiscal year closed before it ends |
 | `InsufficientBalance` | An ordinary posting would take a `never_negative` balance below zero |
 | `PeriodClosed` | Date inside or behind a hard-closed period (or a soft-closed one, unless an adjusting entry), or before the books start |
-| `PeriodNotClosable` | Period not ended yet, an earlier period still open, or reopening behind a hard close |
+| `PeriodNotClosable` | Period not ended yet, an earlier period still open, before the books start, soft-closing a hard-closed period, hard-closing a year's last period before its year-end close, or reopening behind a hard close |
 | `IdempotencyConflict` | Same source and purpose already posted with different lines |
-| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, a reason too long, or a hold placement whose outcome stands. Reversing twice returns the first reversal |
+| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, a reason too long, a hold placement whose outcome stands, or a revaluation under a later one that stands. Reversing twice returns the first reversal; an explicit date other than its date is refused |
 | `ImmutableRecord` | Updating or deleting an entry or transfer; updating a hard-closed period or deleting one that is not open; changing an account's identity or posting rules once used, or making a parent with children postable; a currency's decimals, or a used ledger's base currency, timezone or start date |
 
 A write that bypasses the package and breaks a row rule fails with a `QueryException` on any database with CHECK constraints. On PostgreSQL the deferred completeness check fails at COMMIT, which Laravel raises as a bare `PDOException`.

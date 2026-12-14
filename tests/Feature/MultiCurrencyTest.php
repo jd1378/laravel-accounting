@@ -5,6 +5,7 @@ namespace Jd1378\Accounting\Tests\Feature;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
+use Jd1378\Accounting\Exceptions\CannotReverse;
 
 /**
  * Base currency USD (2 decimals). Wallets in USDT (6 decimals).
@@ -265,6 +266,7 @@ class MultiCurrencyTest extends TestCase
 
     public function test_sums_past_64_bits_are_refused_not_crashed(): void
     {
+        config(['accounting.posting.max_line_amount' => null]); // reach the sums, not the typo guard
         $drafts = [
             // The exchange-account lines merge past PHP_INT_MAX.
             EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'x')
@@ -331,5 +333,95 @@ class MultiCurrencyTest extends TestCase
         $this->expectException(InvalidEntry::class);
         $this->expectExceptionMessage('overflow');
         $this->accounting->revalue($this->ledger, '2026-03-14', fn () => 6_000_000_000_000_000_000);
+    }
+
+    public function test_an_exchange_result_the_lines_do_not_carry_is_refused(): void
+    {
+        $results = ['gain' => fn (EntryDraft $d) => $d->exchangeGain('USDT', 1), 'loss' => fn (EntryDraft $d) => $d->exchangeLoss('USDT', 1)];
+        foreach ($results as $what => $result) {
+            $drafts = [
+                // no USDT moves at all: the result would earn its own rounding slack
+                $result(EntryDraft::forRef('t', "{$what}-1", 'p', '2026-03-10', 'x')->increase('1100', 1000)->increase('4000', 1000)),
+                // USDT moves but its base amounts balance: a rounding row would cancel the result
+                $result(EntryDraft::forRef('t', "{$what}-2", 'p', '2026-03-10', 'x')
+                    ->increase('1150', 100, currency: 'USDT', baseAmount: 300)
+                    ->increase('2150', 100, $this->customer, 'USDT', 300)),
+            ];
+            foreach ($drafts as $i => $draft) {
+                try {
+                    $this->accounting->post($this->ledger, $draft);
+                    $this->fail("a 1-unit exchange {$what} ({$i}) was dropped");
+                } catch (InvalidEntry) {
+                }
+            }
+        }
+        $this->assertSame(0, $this->entryCount());
+    }
+
+    public function test_a_result_in_a_currency_that_does_not_move_says_so(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('The exchange result in USDT (-50) is not carried by the base amounts of the USDT lines');
+        $this->accounting->post($this->ledger, EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
+            ->increase('1100', 10, currency: 'EUR', baseAmount: 1050)
+            ->increase('4000', 1000)
+            ->exchangeGain('USDT', 50));
+    }
+
+    public function test_a_redo_after_reversing_a_revaluation_in_a_soft_closed_month(): void
+    {
+        $this->freezeAt('2026-04-10 10:00:00');
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
+        $this->accounting->softClosePeriod($this->ledger, '2026-03');
+        $at110 = fn ($a, $c, int $u): int => intdiv($u * 110, 1_000000);
+
+        $first = $this->accounting->revalue($this->ledger, '2026-03-14', $at110);
+        // An adjusting original: its mirror still fits its soft-closed date.
+        $reversal = $this->accounting->reverse($first, 'wrong run');
+        $this->assertSame('2026-03-14', $reversal->entry_date->toDateString());
+        $this->assertSame(10_000, $this->bal('1150'));
+
+        $redo = $this->accounting->revalue($this->ledger, '2026-03-14', $at110);
+        $this->assertNotNull($redo);
+        $this->assertSame('revaluation:2', $redo->purpose);
+        $this->assertSame([11_000, 11_000], [$this->bal('1150'), $this->bal('1150', '2026-03-14')]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_an_earlier_revaluation_is_not_reversed_under_a_later_one(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
+        $first = $this->accounting->revalue($this->ledger, '2026-03-10', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
+        $later = $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
+
+        try {
+            $this->accounting->reverse($first, 'rate error');
+            $this->fail('reversed a revaluation a later one builds on');
+        } catch (CannotReverse) {
+        }
+        $this->assertSame(10_500, $this->bal('1150'));
+
+        // Latest first, then the earlier one.
+        $this->accounting->reverse($later, 'rate error');
+        $this->accounting->reverse($first, 'rate error');
+        $this->assertSame(10_000, $this->bal('1150'));
+    }
+
+    public function test_the_line_cap_applies_to_each_line_not_each_transfer(): void
+    {
+        config(['accounting.posting.max_line_amount' => 100]);
+        // 150 splits into transfers of 100 and 50 against the two credits.
+        $draft = EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
+            ->increase('1100', 150)->increase('4000', 100)->increase('2300', 50);
+
+        foreach (['preview', 'post'] as $method) {
+            try {
+                $this->accounting->{$method}($this->ledger, $draft);
+                $this->fail("{$method} accepted a line over the cap");
+            } catch (InvalidEntry $e) {
+                $this->assertStringContainsString('Base amount 150 on 1100 exceeds', $e->getMessage());
+            }
+        }
+        $this->assertSame(0, $this->entryCount());
     }
 }

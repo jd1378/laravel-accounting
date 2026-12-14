@@ -159,6 +159,7 @@ final class PeriodEnd
             }
         }
         $lastDay = $end->subDay()->toDateString();
+        $this->poster->assertNotTooFarAhead($ledger, Dates::day($lastDay)); // reachable with allow_early_close
 
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')

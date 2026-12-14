@@ -185,4 +185,30 @@ class YearEndTest extends TestCase
         $this->expectException(InvalidEntry::class);
         $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
     }
+
+    public function test_the_last_period_of_a_year_closes_only_after_the_year_end_close(): void
+    {
+        $this->freezeAt('2026-01-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-12-10'));
+
+        try {
+            $this->accounting->hardClosePeriod($this->ledger, '2025-12');
+            $this->fail('hard-closed a year whose profit was never closed');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('year-end close of fiscal year 2025', $e->getMessage());
+        }
+
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->assertTrue($this->accounting->hardClosePeriod($this->ledger, '2025-12')->isClosed());
+        $this->assertSame(1_000, $this->bal('3900'));
+    }
+
+    public function test_an_early_year_end_close_is_capped_like_postings(): void
+    {
+        config(['accounting.periods.allow_early_close' => true, 'accounting.posting.max_future_days' => 31]);
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('days ahead');
+        $this->accounting->postYearEndClose($this->ledger, '2030', '3900');
+    }
 }

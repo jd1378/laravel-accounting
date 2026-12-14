@@ -46,7 +46,7 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
 
     public function fiscalYearBounds(string $fiscalYear): array
     {
-        if (! preg_match('/^\d{4}$/', $fiscalYear)) {
+        if (! preg_match('/\A\d{4}\z/', $fiscalYear)) {
             throw new InvalidArgumentException("Not a fiscal year: {$fiscalYear}");
         }
 
@@ -83,7 +83,7 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
     /** @return array{0: int, 1: int} */
     private function parse(string $key): array
     {
-        if (! preg_match('/^(\d{4})-(0[1-9]|1[0-2])$/', $key, $m)) {
+        if (! preg_match('/\A(\d{4})-(0[1-9]|1[0-2])\z/', $key, $m)) {
             throw new InvalidArgumentException("Not a Jalali period key: {$key}");
         }
 

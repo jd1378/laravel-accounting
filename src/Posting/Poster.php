@@ -75,8 +75,9 @@ final class Poster
 
     /**
      * The lines and transfers post() would store, without writing. It checks
-     * the draft and its accounts, not the period, never_negative balances or
-     * an entry already posted under the same key: post() still can refuse.
+     * the draft, its accounts, max_line_amount and MAX_TRANSFERS, not the
+     * period, never_negative balances or an entry already posted under the
+     * same key: post() still can refuse for those.
      */
     public function preview(Ledger $ledger, EntryDraft $draft): EntryPreview
     {
@@ -113,11 +114,14 @@ final class Poster
 
     /**
      * Correct an entry by posting its exact mirror: every transfer with its
-     * sides swapped. Dated on the original's date while that period is open,
-     * else today in the ledger's timezone; an explicit $date (Y-m-d, within
+     * sides swapped. Dated on the original's date while its period still
+     * takes it (open, or soft-closed for an adjusting original), else today
+     * in the ledger's timezone; an explicit $date (Y-m-d, within
      * max_future_days) overrides. Idempotent: reversing twice returns the
-     * same reversal. A hold's placement is not reversed while its outcome
-     * stands (reverse the outcome first). A reversal may take a
+     * same reversal, and an explicit $date other than that reversal's date
+     * is refused. A hold's placement is not reversed while its outcome
+     * stands (reverse the outcome first), nor a revaluation while a later
+     * one stands. A reversal may take a
      * never_negative balance below zero: the books must be able to say what
      * really happened, and the invariant check reports it.
      */
@@ -138,11 +142,22 @@ final class Poster
         $label = $original->number ?? $original->getKey();
 
         if ($date === null) {
+            // The mirror is adjusting when the original is, so a soft-closed
+            // period still takes the reversal of an adjustment on its own date.
             $originalDay = $original->entry_date->toDateString();
-            $day = Dates::day($this->periods->isOpenOn($ledger, $originalDay) ? $originalDay : $ledger->today());
+            $day = Dates::day($this->periods->accepts($ledger, $originalDay, $original->is_adjustment) ? $originalDay : $ledger->today());
         } else {
             $day = Dates::day($date);
             $this->assertNotTooFarAhead($ledger, $day);
+            $existing = Entry::query()->where('reverses_entry_id', $original->getKey())->first();
+            if ($existing !== null && $existing->entry_date->toDateString() !== $day->toDateString()) {
+                throw new CannotReverse("Entry {$label} was already reversed by {$existing->getKey()} on {$existing->entry_date->toDateString()}.");
+            }
+        }
+        if ($original->source_type === self::REVALUATION_SOURCE && $this->laterRevaluation($original) !== null) {
+            // Like revaluing before a standing run: it would shift the book
+            // values that later run already brought to target.
+            throw new CannotReverse('A later revaluation stands on top of this one; reverse the later revaluation first.');
         }
         $description = "Reversal of {$label}: ".trim($reason);
         if (mb_strlen($description) > 500) {
@@ -174,9 +189,24 @@ final class Poster
         ));
     }
 
+    /** A revaluation of the same ledger, posted after $revaluation, that is not reversed. */
+    private function laterRevaluation(Entry $revaluation): ?Entry
+    {
+        $day = $revaluation->entry_date->toDateString();
+
+        return Entry::query()
+            ->where('ledger_id', $revaluation->ledger_id)
+            ->where('source_type', self::REVALUATION_SOURCE)
+            ->whereKeyNot($revaluation->getKey())
+            ->where(fn ($q) => $q->where('entry_date', '>', $day)
+                ->orWhere(fn ($q) => $q->where('entry_date', $day)->where('id', '>', $revaluation->getKey())))
+            ->whereDoesntHave('reversal')
+            ->first();
+    }
+
     /**
      * @param  callable(Ledger): array{0: list<PairedTransfer>, 1: bool}  $build  transfers, and whether it is an ordinary
-     *                                                                     posting (never_negative and max_line_amount apply)
+     *                                                                     posting (never_negative applies)
      * @param  array<string, mixed>|null  $meta
      */
     private function idempotently(
@@ -227,14 +257,6 @@ final class Poster
         if (count($transfers) > self::MAX_TRANSFERS) {
             throw new InvalidEntry('An entry has at most '.self::MAX_TRANSFERS.' transfers; split it.');
         }
-        // A typo guard on what callers write; reversals, revaluations and
-        // closes only restate amounts already in the books.
-        $max = $ordinary ? config('accounting.posting.max_line_amount') : null;
-        foreach ($transfers as $t) {
-            if ($max !== null && $t->baseAmount > (int) $max) {
-                throw new InvalidEntry("Base amount {$t->baseAmount} exceeds the configured maximum ({$max}).");
-            }
-        }
 
         $codes = [];
         foreach ($transfers as $t) {
@@ -249,6 +271,11 @@ final class Poster
             $reversed = Entry::query()->whereKey($reverses)->lockForUpdate()->first();
             if ($reversed === null || $reversed->ledger_id !== $ledger->getKey()) {
                 throw new CannotReverse('The entry to reverse does not exist in this ledger.');
+            }
+            if ($reversed->purpose === Holds::PLACE) {
+                // The outcome check below must see outcomes that committed
+                // while this waited for the lock: a stale snapshot would not.
+                AccountingDb::assertReadCommitted('Reversing a hold placement');
             }
             if ($reversed->purpose === Holds::PLACE && Holds::standingOutcome($reversed) !== null) {
                 throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
@@ -345,7 +372,11 @@ final class Poster
 
     /**
      * Lock the (account, currency, party) of every never_negative balance
-     * this entry decreases, in a fixed order (no deadlock between two posts).
+     * this entry decreases, in a fixed order: no deadlock between two
+     * transactions that post one entry each. A transaction that posts several
+     * entries holds each entry's locks until it commits, so two such
+     * transactions can deadlock (when numbering is off, which would otherwise
+     * serialize them); the database aborts one, and it is retried.
      *
      * @param  array<string, Account>  $accounts
      * @param  list<PairedTransfer>  $transfers
@@ -392,10 +423,12 @@ final class Poster
      *   2. Units unbalanced in exactly one currency are an error, not an
      *      exchange.
      *   3. The caller's lines balance in base amounts within 1 per foreign
-     *      line (conversion rounding); a mistyped base amount is refused, it
-     *      never becomes an exchange result.
+     *      line that moves units (conversion rounding; an exchange result
+     *      earns no tolerance); a mistyped base amount is refused, it never
+     *      becomes an exchange result.
      *   4. Where a currency's units net to zero, its base amounts may differ
-     *      by at most 1 per line.
+     *      by at most 1 per line that moves units.
+     *   No line's base amount may exceed accounting.posting.max_line_amount.
      *   5. Whatever each currency still nets to goes on the exchange account
      *      (an exchange, or rounding), so every currency balances in both.
      *
@@ -414,6 +447,9 @@ final class Poster
         $lines = [];
         $seen = [];
         foreach ($draft->lines() as $l) {
+            if ($l->ledgerId !== null && $l->ledgerId !== (string) $ledger->getKey()) {
+                throw new InvalidEntry("Account {$l->accountCode} was given as a model of another ledger.");
+            }
             $account = $accounts[$l->accountCode] ?? throw new InvalidEntry("Unknown account {$l->accountCode}.");
             if ($exchangeCode !== null && $l->accountCode === (string) $exchangeCode) {
                 throw new InvalidEntry("Account {$l->accountCode} is the exchange account: use exchangeGain() / exchangeLoss(); its other rows are generated.");
@@ -456,17 +492,30 @@ final class Poster
             throw new InvalidEntry('An entry needs at least two lines.');
         }
 
+        // A typo guard on each line the caller wrote, before pairing can
+        // split it into smaller transfers.
+        $max = config('accounting.posting.max_line_amount');
+        foreach ($lines as $line) {
+            if ($max !== null && abs($line->baseAmount) > (int) $max) {
+                throw new InvalidEntry('Base amount '.abs($line->baseAmount)." on {$line->accountCode} exceeds the configured maximum ({$max}).");
+            }
+        }
+
+        // Rounding tolerance is 1 per foreign line that converts units; an
+        // exchange result converts nothing, so it earns no tolerance of its own.
         $groups = [];
         $baseTotal = 0;
         $foreignLines = 0;
         foreach ($lines as $line) {
+            $converts = $line->kind !== TransferKind::ExchangeResult;
             $g = &$groups[$line->currency];
             $g['amount'] = self::add($g['amount'] ?? 0, $line->amount);
             $g['base'] = self::add($g['base'] ?? 0, $line->baseAmount);
-            $g['lines'] = ($g['lines'] ?? 0) + 1;
+            $g['lines'] = ($g['lines'] ?? 0) + ($converts ? 1 : 0);
+            $g['result'] = self::add($g['result'] ?? 0, $converts ? 0 : $line->baseAmount);
             unset($g);
             $baseTotal = self::add($baseTotal, $line->baseAmount);
-            $foreignLines += $line->currency === $baseCurrency ? 0 : 1;
+            $foreignLines += $line->currency === $baseCurrency || ! $converts ? 0 : 1;
         }
 
         $unbalanced = array_keys(array_filter($groups, fn ($g) => $g['amount'] !== 0));
@@ -484,6 +533,16 @@ final class Poster
         foreach ($groups as $currency => $g) {
             if ($g['amount'] === 0 && $g['base'] === 0) {
                 continue;
+            }
+            // What reaches the exchange account here is minus the unit lines'
+            // base gap, whatever result was declared: a declared result the
+            // gap does not carry (none, or the other way) would vanish into
+            // the rounding row.
+            $gap = self::add($g['base'], self::neg($g['result']));
+            if ($g['amount'] === 0 && $g['result'] !== 0 && ($gap === 0 || ($gap > 0) === ($g['result'] > 0))) {
+                throw new InvalidEntry("The exchange result in {$currency} ({$g['result']}) is not carried by the base amounts "
+                    ."of the {$currency} lines in this entry (they differ by {$gap}); a gain or loss in {$currency} records "
+                    ."the base difference of {$currency} units that move in the same entry.");
             }
             if ($g['amount'] === 0 && abs($g['base']) > $g['lines']) {
                 throw new InvalidEntry(
@@ -550,13 +609,18 @@ final class Poster
     private static function pairOrRefuse(array $lines): array
     {
         try {
-            return Pairer::pair($lines);
+            $transfers = Pairer::pair($lines);
         } catch (\LogicException $e) {
             // A currency whose units and base amounts point opposite ways
             // (e.g. units in, value out) cannot be stored as transfers.
             throw new InvalidEntry('These lines cannot be stored as balanced transfers: '.$e->getMessage().' '
                 .implode('; ', (new EntryPreview($lines, []))->journal()), 0, $e);
         }
+        if (count($transfers) > self::MAX_TRANSFERS) {
+            throw new InvalidEntry('An entry has at most '.self::MAX_TRANSFERS.' transfers; split it.');
+        }
+
+        return $transfers;
     }
 
     /** @param  list<ResolvedLine>  $lines */

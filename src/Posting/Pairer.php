@@ -118,7 +118,7 @@ final class Pairer
     {
         return implode("\x1f", [
             $l->isDebit() ? '0' : '1', $l->accountCode, $l->partyKey(),
-            sprintf('%020d', abs($l->amount)), sprintf('%020d', abs($l->baseAmount)), $l->memo ?? '', $l->kind->value,
+            sprintf('%020d', abs($l->amount)), sprintf('%020d', abs($l->baseAmount)), $l->memo === null ? '0' : '1'.$l->memo, $l->kind->value,
         ]);
     }
 }

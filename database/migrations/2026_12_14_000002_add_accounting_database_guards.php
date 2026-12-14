@@ -8,7 +8,7 @@ use Illuminate\Support\Facades\DB;
  * the CHECKs of the first migration. These PostgreSQL triggers enforce the
  * rules a CHECK or a foreign key cannot express, so a raw query, an old
  * release or a 2am script is refused too: append-only (TRUNCATE included),
- * period and close rules, account rules, the posting/close lock, and "no
+ * forward-only counters, period and close rules, account rules, the posting/close lock, and "no
  * transfer added to an entry later". They assume READ COMMITTED, as the
  * package does: a close under another isolation level is refused, and a
  * posting whose period closed after its snapshot fails to serialize. On
@@ -108,6 +108,30 @@ CREATE TRIGGER accounting_period_balances_no_truncate BEFORE TRUNCATE ON account
   FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
 CREATE TRIGGER accounting_periods_no_truncate BEFORE TRUNCATE ON accounting_periods
   FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
+CREATE TRIGGER accounting_sequences_no_truncate BEFORE TRUNCATE ON accounting_sequences
+  FOR EACH STATEMENT EXECUTE FUNCTION accounting_refuse_truncate();
+
+-- ---- Counters ------------------------------------------------------------
+-- A counter only moves forward: a deleted or rewound one would issue a
+-- number again.
+CREATE OR REPLACE FUNCTION accounting_sequences_guard() RETURNS trigger AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF accounting_purging(OLD.ledger_id) THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'accounting: counter %/% cannot be deleted', OLD.series, OLD.scope;
+  END IF;
+  IF (NEW.ledger_id, NEW.series, NEW.scope) IS DISTINCT FROM (OLD.ledger_id, OLD.series, OLD.scope)
+     OR NEW.next_value < OLD.next_value THEN
+    RAISE EXCEPTION 'accounting: counter %/% only moves forward', OLD.series, OLD.scope;
+  END IF;
+  RETURN NEW;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER accounting_sequences_guard BEFORE UPDATE OR DELETE ON accounting_sequences
+  FOR EACH ROW EXECUTE FUNCTION accounting_sequences_guard();
 
 -- ---- Entry insert --------------------------------------------------------
 -- The ledger row is locked FOR SHARE: every posting shares it, a close takes
@@ -180,17 +204,15 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION accounting_transfers_insert_guard() RETURNS trigger AS $$
 DECLARE
   e record;
-  n integer;
 BEGIN
   IF accounting_purging(NEW.ledger_id) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
   SELECT transfer_count INTO e FROM accounting_entries WHERE id = NEW.entry_id;
-  -- Rows of the same statement processed earlier are visible here, so a
-  -- bulk insert counts correctly; an entry's rows are written once, with it.
-  SELECT count(*) INTO n FROM accounting_transfers WHERE entry_id = NEW.entry_id;
-  IF n >= e.transfer_count THEN
-    RAISE EXCEPTION 'accounting: entry % already has its % transfers', NEW.entry_id, e.transfer_count;
+  -- seq is unique per entry, so seq in 1..transfer_count caps the rows at
+  -- transfer_count without counting them on every insert.
+  IF NEW.seq < 1 OR NEW.seq > e.transfer_count THEN
+    RAISE EXCEPTION 'accounting: entry % already has its % transfers (seq % is out of range)', NEW.entry_id, e.transfer_count, NEW.seq;
   END IF;
   IF EXISTS (
     SELECT 1 FROM accounting_periods
@@ -209,11 +231,15 @@ CREATE TRIGGER accounting_transfers_insert_guard BEFORE INSERT ON accounting_tra
 
 -- ---- Complete at commit --------------------------------------------------
 -- Deferred: the header is inserted before its transfers. Balance is already
--- guaranteed per row; this proves none of the entry's rows is missing.
+-- guaranteed per row; this proves none of the entry's rows is missing. An
+-- entry purged later in the same transaction is gone, rows and all.
 CREATE OR REPLACE FUNCTION accounting_entry_complete() RETURNS trigger AS $$
 DECLARE
   n integer;
 BEGIN
+  IF NOT EXISTS (SELECT 1 FROM accounting_entries WHERE id = NEW.id) THEN
+    RETURN NULL;
+  END IF;
   SELECT count(*) INTO n FROM accounting_transfers WHERE entry_id = NEW.id;
   IF n <> NEW.transfer_count THEN
     RAISE EXCEPTION 'accounting: entry % has % of its % transfers', NEW.id, n, NEW.transfer_count;
@@ -264,8 +290,11 @@ BEGIN
     cur := NEW.parent_id;
     WHILE cur IS NOT NULL LOOP
       depth := depth + 1;
-      IF cur = NEW.id OR depth > 64 THEN
+      IF cur = NEW.id THEN
         RAISE EXCEPTION 'accounting: account parents may not form a cycle';
+      END IF;
+      IF depth > 64 THEN
+        RAISE EXCEPTION 'accounting: account parents nest at most 64 levels deep';
       END IF;
       SELECT parent_id INTO cur FROM accounting_accounts WHERE id = cur FOR SHARE;
     END LOOP;
@@ -315,7 +344,7 @@ BEGIN
     IF accounting_purging(OLD.ledger_id) OR OLD.status = 'open' THEN
       RETURN OLD;
     END IF;
-    RAISE EXCEPTION 'accounting: closed period % is permanent', OLD.key;
+    RAISE EXCEPTION 'accounting: % period % cannot be deleted; only an open period can', OLD.status, OLD.key;
   END IF;
   IF TG_OP = 'INSERT' THEN
     IF NEW.status <> 'open' THEN
@@ -326,6 +355,10 @@ BEGIN
     END IF;
     -- Periods tile time: an entry belongs to exactly one. (The same key is
     -- the unique index's business, so INSERT ... ON CONFLICT still works.)
+    -- Inserts of one ledger's periods take turns, so the check below (a
+    -- fresh snapshot under READ COMMITTED) sees a racing insert once it
+    -- commits.
+    PERFORM pg_advisory_xact_lock(hashtext('accounting_periods:' || NEW.ledger_id));
     IF EXISTS (
       SELECT 1 FROM accounting_periods
       WHERE ledger_id = NEW.ledger_id AND key <> NEW.key
@@ -436,6 +469,9 @@ DROP TRIGGER IF EXISTS accounting_entries_complete ON accounting_entries;
 DROP TRIGGER IF EXISTS accounting_transfers_insert_guard ON accounting_transfers;
 DROP TRIGGER IF EXISTS accounting_entries_insert_guard ON accounting_entries;
 DROP TRIGGER IF EXISTS accounting_period_balances_append_only ON accounting_period_balances;
+DROP TRIGGER IF EXISTS accounting_sequences_guard ON accounting_sequences;
+DROP FUNCTION IF EXISTS accounting_sequences_guard();
+DROP TRIGGER IF EXISTS accounting_sequences_no_truncate ON accounting_sequences;
 DROP TRIGGER IF EXISTS accounting_periods_no_truncate ON accounting_periods;
 DROP TRIGGER IF EXISTS accounting_period_balances_no_truncate ON accounting_period_balances;
 DROP TRIGGER IF EXISTS accounting_transfers_no_truncate ON accounting_transfers;

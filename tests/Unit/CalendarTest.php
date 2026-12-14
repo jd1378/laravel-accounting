@@ -113,7 +113,10 @@ class CalendarTest extends TestCase
     public function test_malformed_keys_and_years_are_refused(): void
     {
         foreach ([fn () => (new MonthlyCalendar())->bounds('2026-13'), fn () => (new MonthlyCalendar())->fiscalYearBounds('26'),
-            fn () => new MonthlyCalendar(13)] as $call) {
+            fn () => new MonthlyCalendar(13),
+            // A trailing newline would make a second idempotency key for one year-end close.
+            fn () => (new MonthlyCalendar())->fiscalYearBounds("2026\n"), fn () => (new MonthlyCalendar())->bounds("2026-07\n"),
+            fn () => (new JalaliMonthlyCalendar())->fiscalYearBounds("1405\n"), fn () => (new JalaliMonthlyCalendar())->bounds("1405-07\n")] as $call) {
             try {
                 $call();
                 $this->fail('accepted');

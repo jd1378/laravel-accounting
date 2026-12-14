@@ -129,8 +129,17 @@ final class Balances
     ): LazyCollection {
         $fromDay = self::day($from);
         $toDay = self::day($to);
-        $before = CarbonImmutable::parse($fromDay, 'UTC')->subDay()->toDateString();
-        $opening = $currency === null ? $this->base($account, $before, $party) : $this->of($account, $before, $party, $currency)->amount;
+        self::party($party); // refuse an unsaved party now, not on enumeration
+        // Read when the rows are, so a backdated entry committed in between
+        // is in both or in neither. Nothing is dated before 0001-01-01.
+        $opening = function () use ($fromDay, $account, $party, $currency): int {
+            if ($fromDay === '0001-01-01') {
+                return 0;
+            }
+            $before = CarbonImmutable::parse($fromDay, 'UTC')->subDay()->toDateString();
+
+            return $currency === null ? $this->base($account, $before, $party) : $this->of($account, $before, $party, $currency)->amount;
+        };
         $column = $currency === null ? 's.base_amount' : 's.amount';
         $partyType = $party?->getMorphClass();
         $partyId = $party === null ? null : (string) $party->getKey();
@@ -164,7 +173,7 @@ final class Balances
         $accountId = $account->getKey();
 
         return LazyCollection::make(function () use ($query, $keys, $opening, $account, $detailed, $accountId) {
-            $running = $opening;
+            $running = $opening();
             $after = null;
             do {
                 // A fresh query per page, continuing after the last row seen:
@@ -185,7 +194,7 @@ final class Balances
                     if ($net === 0 && ! $detailed) {
                         continue;
                     }
-                    $running += $account->natural($net);
+                    $running = Ints::add($running, $account->natural($net));
                     $side = $net >= 0 ? 'credit' : 'debit';
                     yield new StatementLine(
                         CarbonImmutable::parse(substr((string) $r->entry_date, 0, 10), 'UTC'),
@@ -361,6 +370,11 @@ final class Balances
     /** @return array{0: string, 1: string}|null null = every party */
     private static function party(?Model $party): ?array
     {
+        if ($party !== null && ! $party->exists) {
+            // Its null key would match no row: a silent zero, not an answer.
+            throw new InvalidArgumentException('A party must be a saved model.');
+        }
+
         return $party === null ? null : [$party->getMorphClass(), (string) $party->getKey()];
     }
 

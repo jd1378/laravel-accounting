@@ -10,8 +10,10 @@ use Jd1378\Accounting\Support\AccountingDb;
 
 /**
  * Each entry-number counter has issued exactly as many numbers as there are
- * numbered entries in its scope. With the unique (ledger, number) index that
- * means 1..n with no gap and no duplicate.
+ * numbered entries in its scope, the lowest is 1 and the highest is the
+ * last issued. With the unique (ledger, number) index that means 1..n with
+ * no gap and no duplicate. Numbered entries of a scope with no counter
+ * (a deleted counter) are reported too.
  */
 final class NumbersAreGapless implements Invariant
 {
@@ -34,21 +36,35 @@ final class NumbersAreGapless implements Invariant
             ->where('series', $series)
             ->get(['scope', 'next_value']);
 
+        // substr, not LIKE: LIKE escaping differs per driver. substr counts
+        // characters on every driver: so must the length.
+        $inScope = fn (string $prefix) => $db->table('accounting_entries')
+            ->where('ledger_id', $ledger->getKey())
+            ->whereRaw('substr(number, 1, ?) = ?', [mb_strlen($prefix), $prefix]);
+        // Numbers are zero-padded, so the longest, then greatest, is the highest.
+        $suffix = fn (?string $number, string $prefix) => $number === null ? null : (int) substr($number, strlen($prefix));
+
+        $counted = 0;
         foreach ($counters as $c) {
             $prefix = substr(SequenceAllocator::format($series, (string) $c->scope, 0), 0, -6);
             $issued = (int) $c->next_value - 1;
-            $numbered = $db->table('accounting_entries')
-                ->where('ledger_id', $ledger->getKey())
-                // substr, not LIKE: LIKE escaping differs per driver.
-                // substr counts characters on every driver: so must the length.
-                ->whereRaw('substr(number, 1, ?) = ?', [mb_strlen($prefix), $prefix])
-                ->count();
+            $numbered = $inScope($prefix)->count();
+            $counted += $numbered;
+            $lowest = $suffix($inScope($prefix)->orderByRaw('length(number), number')->value('number'), $prefix);
+            $highest = $suffix($inScope($prefix)->orderByRaw('length(number) desc, number desc')->value('number'), $prefix);
 
-            if ($numbered !== $issued) {
-                yield new Breach($this->name(), $ledger->getKey(), "{$prefix}* has {$numbered} entries for {$issued} issued numbers", [
-                    'scope' => $c->scope, 'issued' => $issued, 'entries' => $numbered,
+            if ($numbered !== $issued || ($numbered > 0 && ($lowest !== 1 || $highest !== $issued))) {
+                yield new Breach($this->name(), $ledger->getKey(), "{$prefix}* has {$numbered} entries numbered {$lowest}..{$highest} for {$issued} issued numbers", [
+                    'scope' => $c->scope, 'issued' => $issued, 'entries' => $numbered, 'lowest' => $lowest, 'highest' => $highest,
                 ]);
             }
+        }
+
+        $all = $inScope("{$series}-")->count();
+        if ($all !== $counted) {
+            yield new Breach($this->name(), $ledger->getKey(), ($all - $counted)." {$series} entries are numbered in a scope with no counter", [
+                'entries' => $all - $counted,
+            ]);
         }
     }
 }
