@@ -184,16 +184,22 @@ final class Accounting
 
     /**
      * A gapless number for your own documents. Call it inside the transaction
-     * that saves the document. The entry-number series (numbering.series) is
-     * the ledger's own and refused here, and a series has no '-', so
-     * SequenceAllocator::format() never gives two counters the same text.
+     * that saves the document. The entry-number series (numbering.series, and
+     * any series the ledger's entries were numbered in) is the ledger's own and
+     * refused here, and a series has no '-', so SequenceAllocator::format()
+     * never gives two counters the same text.
      */
     public function nextNumber(Ledger $ledger, string $series, string $scope): int
     {
-        if ($series === (string) config('accounting.numbering.series', 'JE')) {
+        SequenceAllocator::assertSeries($series);
+        // Entries are numbered per fiscal year, from 1: a series that numbered
+        // entries has a first number in one of the ledger's fiscal years.
+        $firsts = $ledger->periods()->distinct()->pluck('fiscal_year')
+            ->map(fn ($year) => SequenceAllocator::format($series, (string) $year, 1));
+        if ($series === (string) config('accounting.numbering.series', 'JE')
+            || $ledger->entries()->whereIn('number', $firsts->all())->exists()) {
             throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
         }
-        SequenceAllocator::assertSeries($series);
         self::fits($series, 32, 'A series');
         self::fits($scope, 32, 'A scope');
 

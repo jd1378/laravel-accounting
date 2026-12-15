@@ -3,6 +3,7 @@
 namespace Jd1378\Accounting\Tests\Feature;
 
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
+use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Tests\TestCase;
 
 class ImmutabilityTest extends TestCase
@@ -32,6 +33,24 @@ class ImmutabilityTest extends TestCase
 
         $this->expectException(ImmutableRecord::class);
         $this->ledger->account('1100')->update(['parties' => 'required']);
+    }
+
+    public function test_identity_and_rule_changes_lock_their_row_until_they_commit(): void
+    {
+        // A posting share-locks the ledger and its accounts: the check must
+        // wait for one in flight and keep new ones out until the write commits.
+        $db = AccountingDb::connection();
+        $locks = [];
+        $db->listen(function ($q) use ($db, &$locks) {
+            if (preg_match('/^select \* from "accounting_(ledgers|accounts)" where "accounting_\1"\."id" = \?/', $q->sql)) {
+                $locks[] = [$db->transactionLevel() > 0, $db->getDriverName() !== 'pgsql' || str_contains($q->sql, 'for update')];
+            }
+        });
+        $cash = $this->ledger->account('1100');
+        $this->ledger->update(['timezone' => 'Europe/Berlin']);
+        $cash->update(['never_negative' => true]);
+
+        $this->assertSame([[true, true], [true, true]], $locks);
     }
 
     public function test_an_account_can_be_renamed(): void

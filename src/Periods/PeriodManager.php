@@ -265,22 +265,40 @@ final class PeriodManager
         // The latest year end on or before the period's end: its own year's,
         // or else the end of the year before it.
         [$yearStart, $yearEnd] = $this->calendar->fiscalYearBounds($this->calendar->fiscalYear($period->key));
-        $yearEnd = $period->ends_before->toDateString() === $yearEnd->toDateString() ? $yearEnd->toDateString() : $yearStart->toDateString();
-        if ($this->closedThrough($ledger) >= $yearEnd) {
-            return; // that close already required the sweep
+        $latest = $period->ends_before->toDateString() === $yearEnd->toDateString() ? $yearEnd->toDateString() : $yearStart->toDateString();
+        // Every year end this close would newly cover is checked, not only the
+        // latest: a running total that is zero at one year end (a reversal in
+        // the next year) says nothing about the year end before it. Year ends
+        // already behind a hard close were checked by that close, and nothing
+        // posts behind it since. A year without period rows holds no entries,
+        // so its end has the same totals as the end before it.
+        $closedThrough = $this->closedThrough($ledger);
+        $yearEnds = [$latest];
+        $years = AccountingDb::connection()->table('accounting_periods')
+            ->where('ledger_id', $ledger->getKey())
+            ->where('starts_on', '<', $latest)
+            ->distinct()
+            ->pluck('fiscal_year');
+        foreach ($years as $year) {
+            $yearEnds[] = $this->calendar->fiscalYearBounds((string) $year)[1]->toDateString();
         }
-        $year = $this->calendar->fiscalYear($this->calendar->key(CarbonImmutable::parse($yearEnd, 'UTC')->subDay()));
-        $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
-            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
-            ->where('s.ledger_id', $ledger->getKey())
-            ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-            ->where('s.entry_date', '<', $yearEnd)
-            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
-            ->havingRaw('sum(s.base_amount) <> 0')
-            ->selectRaw('1')
-            ->exists();
-        if ($unclosed) {
-            throw new PeriodNotClosable("Post the year-end close of fiscal year {$year} before hard-closing {$period->key}.");
+        $yearEnds = array_unique(array_filter($yearEnds, fn (string $end) => $end > $closedThrough && $end <= $latest));
+        sort($yearEnds);
+
+        foreach ($yearEnds as $end) {
+            $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
+                ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+                ->where('s.ledger_id', $ledger->getKey())
+                ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
+                ->where('s.entry_date', '<', $end)
+                ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
+                ->havingRaw('sum(s.base_amount) <> 0')
+                ->selectRaw('1')
+                ->exists();
+            if ($unclosed) {
+                $year = $this->calendar->fiscalYear($this->calendar->key(CarbonImmutable::parse($end, 'UTC')->subDay()));
+                throw new PeriodNotClosable("Post the year-end close of fiscal year {$year} before hard-closing {$period->key}.");
+            }
         }
     }
 

@@ -201,7 +201,7 @@ class InvariantsTest extends TestCase
         // A deleted counter hides nothing.
         DB::table('accounting_sequences')->delete();
         $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
-        $this->assertContains('3 JE entries are numbered in a scope with no counter', $messages);
+        $this->assertContains('3 entries are numbered in a scope with no counter', $messages);
     }
 
     public function test_a_non_digit_number_suffix_cannot_hide_a_gap(): void

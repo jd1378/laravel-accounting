@@ -66,6 +66,9 @@ return [
         // Switch it only before a fiscal year's first posting: accounting:verify
         // reports entries without a number in a year that has numbered ones.
         'enabled' => true,
+        // The entry-number prefix (SERIES-FY-000001). Change it only between
+        // fiscal years: a posting that would start a second series in a year
+        // is refused, and nextNumber() refuses every series entries used.
         'series' => 'JE',
     ],
 

@@ -25,6 +25,7 @@ use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Dates;
 use Jd1378\Accounting\Support\UtcDateTime;
+use Symfony\Component\Uid\Ulid;
 
 /**
  * The single writer of the journal. Lines are checked here for a clear error
@@ -231,6 +232,47 @@ final class Poster
     }
 
     /**
+     * A fiscal year is numbered in one continuous series: a series that
+     * starts in a year whose entries are numbered in another one means
+     * numbering.series changed mid-year.
+     */
+    private static function assertOneSeries(string $ledgerId, string $series, string $fiscalYear): void
+    {
+        $prefix = "{$series}-";
+        $other = AccountingDb::connection()->table('accounting_entries as e')
+            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
+            ->where('e.ledger_id', $ledgerId)
+            ->where('p.fiscal_year', $fiscalYear)
+            ->whereNotNull('e.number')
+            ->whereRaw('substr(e.number, 1, ?) <> ?', [mb_strlen($prefix), $prefix])
+            ->value('e.number');
+        if ($other !== null) {
+            throw new InvalidEntry("Fiscal year {$fiscalYear} is numbered in another series ({$other}); numbering.series changes only between fiscal years.");
+        }
+    }
+
+    /**
+     * Holds and revaluation read "written after a revaluation" as a larger
+     * entry id. A ULID is made before commit on the writer's clock, so two
+     * hosts (or one millisecond) can invert that; the ledger lock cannot. A
+     * revaluation holds the ledger exclusively, so it sorts after every
+     * entry of the ledger, and every other entry after every revaluation.
+     */
+    private static function newEntryId(string $ledgerId, string $sourceType): string
+    {
+        $floor = AccountingDb::connection()->table('accounting_entries')
+            ->where('ledger_id', $ledgerId)
+            ->when($sourceType !== self::REVALUATION_SOURCE, fn ($q) => $q->where('source_type', self::REVALUATION_SOURCE))
+            ->max('id');
+        $id = (string) Str::ulid();
+        if ($floor !== null && strcmp($id, (string) $floor) <= 0) {
+            $id = Ulid::generate(Ulid::fromString((string) $floor)->getDateTime()->modify('+1 millisecond'));
+        }
+
+        return $id;
+    }
+
+    /**
      * @param  callable(Ledger): array{0: list<PairedTransfer>, 1: bool}  $build  transfers, and whether it is an ordinary
      *                                                                     posting (never_negative applies)
      * @param  array<string, mixed>|null  $meta
@@ -334,7 +376,11 @@ final class Poster
             $calendar = $this->periods->calendar();
             $fiscalYear = $calendar->fiscalYear($calendar->key($date));
             $series = (string) config('accounting.numbering.series', 'JE');
-            $number = SequenceAllocator::format($series, $fiscalYear, $this->sequences->next($ledger, $series, $fiscalYear));
+            $value = $this->sequences->next($ledger, $series, $fiscalYear);
+            if ($value === 1) {
+                self::assertOneSeries($ledger->getKey(), $series, $fiscalYear);
+            }
+            $number = SequenceAllocator::format($series, $fiscalYear, $value);
         }
 
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
@@ -342,7 +388,7 @@ final class Poster
         $guarded = $guardNegative ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
 
         $db = AccountingDb::connection();
-        $entryId = (string) Str::ulid();
+        $entryId = self::newEntryId($ledger->getKey(), $sourceType);
         // Written through the query builder so entry_date is stored exactly as
         // Y-m-d (Eloquent's date cast would add a time).
         $db->table('accounting_entries')->insert([

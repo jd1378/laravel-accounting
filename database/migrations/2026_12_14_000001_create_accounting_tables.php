@@ -68,11 +68,13 @@ return new class extends Migration
             $t->unique(['id', 'base_currency']); // target of transfers' base-currency FK
         });
 
-        $schema->create('accounting_accounts', function (Blueprint $t) {
+        $schema->create('accounting_accounts', function (Blueprint $t) use ($binary) {
             $t->ulid('id')->primary();
             $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
-            // Stable business identifier (e.g. "1100"). Immutable.
-            $t->string('code', 32);
+            // Stable business identifier (e.g. "1100"). Immutable. Byte for
+            // byte too: the configured exchange account is compared to codes
+            // in PHP, so the lookup must not find '7900' for '7900 '.
+            $t->string('code', 32)->collation($binary);
             $t->string('name');
             // asset | liability | equity | revenue | expense. Immutable.
             $t->string('type', 16);

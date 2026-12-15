@@ -11,8 +11,10 @@ use Jd1378\Accounting\Support\AccountingDb;
 
 /**
  * Period rows agree with the calendar and every entry's date is inside its
- * period. (A write behind a close is caught exactly by ClosedPeriodsUnchanged;
- * comparing created_at with closed_at would trust two app servers' clocks.)
+ * period. (A write into a closed period is caught exactly by
+ * ClosedPeriodsUnchanged. A write into an open period before a later closed
+ * one, possible with sequential_close off, is not caught: comparing
+ * created_at with closed_at would trust two app servers' clocks.)
  */
 final class EntriesWithinTheirPeriod implements Invariant
 {

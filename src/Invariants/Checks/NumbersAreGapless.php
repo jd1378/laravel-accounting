@@ -12,9 +12,11 @@ use Jd1378\Accounting\Support\AccountingDb;
  * Each entry-number counter has issued exactly as many numbers as there are
  * numbered entries in its scope, the lowest is 1 and the highest is the
  * last issued. With the unique (ledger, number) index that means 1..n with
- * no gap and no duplicate. Numbered entries of a scope with no counter
- * (a deleted counter), and entries without a number in a fiscal year that
- * has a counter, are reported too.
+ * no gap and no duplicate. Entry counters are those of numbering.series and
+ * of every series that numbered an entry (the setting may have changed).
+ * Numbered entries of a scope with no counter (a deleted counter), a fiscal
+ * year numbered in more than one series, and entries without a number in a
+ * fiscal year that has a counter, are reported too.
  */
 final class NumbersAreGapless implements Invariant
 {
@@ -30,12 +32,23 @@ final class NumbersAreGapless implements Invariant
         }
 
         $db = AccountingDb::connection();
-        $series = (string) config('accounting.numbering.series', 'JE');
+        $configured = (string) config('accounting.numbering.series', 'JE');
 
-        $counters = $db->table('accounting_sequences')
+        // A series numbered entries if the first number of one of its
+        // counters is an entry's (an exact, indexed lookup); the others
+        // number the application's documents.
+        $all = $db->table('accounting_sequences')
             ->where('ledger_id', $ledger->getKey())
-            ->where('series', $series)
-            ->get(['scope', 'next_value']);
+            ->get(['series', 'scope', 'next_value']);
+        $first = fn ($c) => SequenceAllocator::format((string) $c->series, (string) $c->scope, 1);
+        $used = [];
+        foreach ($all->chunk(500) as $chunk) {
+            foreach ($db->table('accounting_entries')->where('ledger_id', $ledger->getKey())->whereIn('number', $chunk->map($first)->all())->pluck('number') as $n) {
+                $used[$n] = true;
+            }
+        }
+        $entrySeries = $all->filter(fn ($c) => isset($used[$first($c)]))->pluck('series')->push($configured)->unique()->all();
+        $counters = $all->filter(fn ($c) => in_array($c->series, $entrySeries, true))->values();
 
         // substr, not LIKE: LIKE escaping differs per driver. substr counts
         // characters on every driver: so must the length.
@@ -53,7 +66,10 @@ final class NumbersAreGapless implements Invariant
             default => "REGEXP '[^0-9]'",
         };
         $counted = 0;
+        $seriesOfScope = [];
+        $unnumberedChecked = [];
         foreach ($counters as $c) {
+            $series = (string) $c->series;
             $prefix = substr(SequenceAllocator::format($series, (string) $c->scope, 0), 0, -6);
             $issued = (int) $c->next_value - 1;
             $numbered = $inScope($prefix)->count();
@@ -80,6 +96,13 @@ final class NumbersAreGapless implements Invariant
                     'scope' => $c->scope, 'issued' => $issued, 'entries' => $numbered, 'lowest' => $lowest, 'highest' => $highest,
                 ]);
             }
+            if ($numbered > 0) {
+                $seriesOfScope[(string) $c->scope][] = $series;
+            }
+            if (isset($unnumberedChecked[(string) $c->scope])) {
+                continue;
+            }
+            $unnumberedChecked[(string) $c->scope] = true;
             // Numbering turned off for a while, or a raw insert: an entry
             // outside the year's continuous sequence.
             $unnumbered = $db->table('accounting_entries as e')
@@ -95,10 +118,21 @@ final class NumbersAreGapless implements Invariant
             }
         }
 
-        $all = $inScope("{$series}-")->count();
-        if ($all !== $counted) {
-            yield new Breach($this->name(), $ledger->getKey(), ($all - $counted)." {$series} entries are numbered in a scope with no counter", [
-                'entries' => $all - $counted,
+        // numbering.series changed mid-year: each series may be gapless, the
+        // year's numbering is not one continuous sequence.
+        foreach ($seriesOfScope as $scope => $series) {
+            if (count($series) > 1) {
+                sort($series);
+                yield new Breach($this->name(), $ledger->getKey(), "fiscal year {$scope} is numbered in ".count($series).' series ('.implode(', ', $series).')', [
+                    'scope' => (string) $scope, 'series' => $series,
+                ]);
+            }
+        }
+
+        $numberedAll = $db->table('accounting_entries')->where('ledger_id', $ledger->getKey())->whereNotNull('number')->count();
+        if ($numberedAll !== $counted) {
+            yield new Breach($this->name(), $ledger->getKey(), ($numberedAll - $counted).' entries are numbered in a scope with no counter', [
+                'entries' => $numberedAll - $counted,
             ]);
         }
     }

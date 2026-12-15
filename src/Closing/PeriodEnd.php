@@ -208,6 +208,10 @@ final class PeriodEnd
         return AccountingDb::connection()->transaction(function () use ($ledger, $work) {
             Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('Revaluation and the year-end close');
+            // A new version of the ledger row, as a close writes: a REPEATABLE
+            // READ posting whose snapshot predates this entry then fails to
+            // serialize instead of missing it (entry ids are ordered against it).
+            AccountingDb::connection()->table('accounting_ledgers')->where('id', $ledger->getKey())->update(['name' => AccountingDb::connection()->raw('name')]);
 
             return $work();
         });

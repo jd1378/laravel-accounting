@@ -222,6 +222,23 @@ class MultiCurrencyTest extends TestCase
         $this->assertTrue($this->accounting->verify()->ok());
     }
 
+    public function test_the_exchange_account_code_matches_byte_for_byte(): void
+    {
+        // A lookup that ignored case or trailing spaces would use 7900 as the
+        // exchange account while the direct-write guard compares '7900 '.
+        $this->accounting->seedChart($this->ledger, [['code' => 'FXR', 'name' => 'Exchange result', 'type' => 'revenue']]);
+        foreach (['7900 ', 'fxr'] as $code) {
+            config(['accounting.exchange.account' => $code]);
+            try {
+                $this->accounting->post($this->ledger, $this->buyUsdt($code, 100_000000, 10_000));
+                $this->fail("exchanged through {$code}");
+            } catch (InvalidEntry $e) {
+                $this->assertStringContainsString('must exist in this ledger', $e->getMessage());
+            }
+        }
+        $this->assertSame(0, $this->ledger->entries()->count());
+    }
+
     public function test_mixed_currencies_need_an_exchange_account(): void
     {
         config(['accounting.exchange.account' => null]);

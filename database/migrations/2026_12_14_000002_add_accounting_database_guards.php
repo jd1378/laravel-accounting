@@ -33,7 +33,10 @@ use Illuminate\Support\Facades\DB;
  *
  * The functions run with search_path = pg_catalog, <schema>, pg_temp, so a
  * table or function of another schema, or a temporary one, cannot stand in
- * for the real one.
+ * for the real one. The helpers are called with arguments cast to their
+ * exact parameter types, so an overload in <schema> taking the column types
+ * cannot win either. That still leaves operators and built-ins called with
+ * inexact types: no role but the owner may hold CREATE on <schema>.
  */
 return new class extends Migration
 {
@@ -90,10 +93,10 @@ BEGIN
       SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = OLD.period_id FOR SHARE;
       -- Until its period closes, a row is no certificate yet: a stray one
       -- must be removable, or the period could never close.
-      IF accounting_purging(p.ledger_id) OR p.status <> 'closed' THEN
+      IF accounting_purging(p.ledger_id::text) OR p.status <> 'closed' THEN
         RETURN OLD;
       END IF;
-    ELSIF accounting_purging(OLD.ledger_id) THEN
+    ELSIF accounting_purging(OLD.ledger_id::text) THEN
       RETURN OLD;
     END IF;
   END IF;
@@ -133,7 +136,7 @@ CREATE TRIGGER accounting_sequences_no_truncate BEFORE TRUNCATE ON accounting_se
 CREATE OR REPLACE FUNCTION accounting_sequences_guard() RETURNS trigger AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    IF accounting_purging(OLD.ledger_id) THEN
+    IF accounting_purging(OLD.ledger_id::text) THEN
       RETURN OLD;
     END IF;
     RAISE EXCEPTION 'accounting: counter %/% cannot be deleted', OLD.series, OLD.scope;
@@ -217,7 +220,7 @@ DECLARE
   l record;
   p record;
 BEGIN
-  IF accounting_purging(NEW.ledger_id) THEN
+  IF accounting_purging(NEW.ledger_id::text) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
   SELECT starts_on INTO l FROM accounting_ledgers WHERE id = NEW.ledger_id FOR SHARE;
@@ -284,7 +287,7 @@ CREATE OR REPLACE FUNCTION accounting_transfers_insert_guard() RETURNS trigger A
 DECLARE
   e record;
 BEGIN
-  IF accounting_purging(NEW.ledger_id) THEN
+  IF accounting_purging(NEW.ledger_id::text) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
   SELECT transfer_count INTO e FROM accounting_entries WHERE id = NEW.entry_id;
@@ -299,8 +302,8 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'accounting: % is inside a closed period', NEW.entry_date;
   END IF;
-  PERFORM accounting_transfer_side_ok(NEW.debit_account_id, NEW.ledger_id, NEW.currency, NEW.debit_party_type, NEW.debit_party_id);
-  PERFORM accounting_transfer_side_ok(NEW.credit_account_id, NEW.ledger_id, NEW.currency, NEW.credit_party_type, NEW.credit_party_id);
+  PERFORM accounting_transfer_side_ok(NEW.debit_account_id::text, NEW.ledger_id::text, NEW.currency::text, NEW.debit_party_type::text, NEW.debit_party_id::text);
+  PERFORM accounting_transfer_side_ok(NEW.credit_account_id::text, NEW.ledger_id::text, NEW.currency::text, NEW.credit_party_type::text, NEW.credit_party_id::text);
   RETURN NEW;
 END
 $$ LANGUAGE plpgsql;
@@ -342,12 +345,12 @@ BEGIN
   -- An id names one account for good: deleted and re-inserted, it could
   -- come back as another type. Archive an account instead.
   IF TG_OP = 'DELETE' THEN
-    IF accounting_purging(OLD.ledger_id) THEN
+    IF accounting_purging(OLD.ledger_id::text) THEN
       RETURN OLD;
     END IF;
     RAISE EXCEPTION 'accounting: account % is never deleted; archive it instead', OLD.code;
   END IF;
-  IF TG_OP = 'INSERT' AND accounting_purging(NEW.ledger_id) THEN
+  IF TG_OP = 'INSERT' AND accounting_purging(NEW.ledger_id::text) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
   IF TG_OP = 'UPDATE' THEN
@@ -458,7 +461,7 @@ CREATE OR REPLACE FUNCTION accounting_periods_guard() RETURNS trigger AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     -- A soft close or reopen on record is the only close history kept.
-    IF accounting_purging(OLD.ledger_id)
+    IF accounting_purging(OLD.ledger_id::text)
        OR (OLD.status = 'open' AND OLD.soft_closed_at IS NULL AND OLD.reopened_at IS NULL) THEN
       RETURN OLD;
     END IF;
@@ -470,7 +473,7 @@ BEGIN
                        NEW.reopened_at, NEW.reopened_by_type, NEW.reopened_by_id, NEW.closed_by_type, NEW.closed_by_id) > 0 THEN
       RAISE EXCEPTION 'accounting: a period is created open, with no close or reopen on record';
     END IF;
-    IF accounting_purging(NEW.ledger_id) THEN
+    IF accounting_purging(NEW.ledger_id::text) THEN
       RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
     END IF;
     -- Periods tile time: an entry belongs to exactly one. (The same key is
@@ -517,14 +520,25 @@ BEGIN
   END IF;
   -- Who and when: a transition writes its own record, stamped with the
   -- database clock (UTC) once the ledger lock is held; every other record
-  -- stays as it was.
+  -- stays as it was. A transition that leaves the previous record as it was
+  -- (a raw status update) names nobody, not the previous actor.
   IF NEW.status = 'soft_closed' AND OLD.status <> 'soft_closed' THEN
+    IF (NEW.soft_closed_at, NEW.soft_closed_by_type, NEW.soft_closed_by_id)
+       IS NOT DISTINCT FROM (OLD.soft_closed_at, OLD.soft_closed_by_type, OLD.soft_closed_by_id) THEN
+      NEW.soft_closed_by_type := NULL;
+      NEW.soft_closed_by_id := NULL;
+    END IF;
     NEW.soft_closed_at := clock_timestamp() AT TIME ZONE 'UTC';
   ELSIF (NEW.soft_closed_at, NEW.soft_closed_by_type, NEW.soft_closed_by_id)
         IS DISTINCT FROM (OLD.soft_closed_at, OLD.soft_closed_by_type, OLD.soft_closed_by_id) THEN
     RAISE EXCEPTION 'accounting: period % keeps its soft-close record; only a soft close writes it', OLD.key;
   END IF;
   IF NEW.status = 'open' AND OLD.status = 'soft_closed' THEN
+    IF (NEW.reopened_at, NEW.reopened_by_type, NEW.reopened_by_id)
+       IS NOT DISTINCT FROM (OLD.reopened_at, OLD.reopened_by_type, OLD.reopened_by_id) THEN
+      NEW.reopened_by_type := NULL;
+      NEW.reopened_by_id := NULL;
+    END IF;
     NEW.reopened_at := clock_timestamp() AT TIME ZONE 'UTC';
   ELSIF (NEW.reopened_at, NEW.reopened_by_type, NEW.reopened_by_id)
         IS DISTINCT FROM (OLD.reopened_at, OLD.reopened_by_type, OLD.reopened_by_id) THEN
@@ -574,7 +588,7 @@ BEGIN
   IF p.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: the certificate of a closed period is final';
   END IF;
-  IF accounting_purging(p.ledger_id) THEN
+  IF accounting_purging(p.ledger_id::text) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', p.ledger_id;
   END IF;
   RETURN NEW;

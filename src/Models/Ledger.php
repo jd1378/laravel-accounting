@@ -44,10 +44,23 @@ class Ledger extends Model
             }
             // entries() must see a first entry committed meanwhile.
             AccountingDb::assertReadCommitted("Changing a ledger's base currency, timezone or start date");
+            // Postings share-lock the ledger: wait for one in flight, so its
+            // entry is seen, and keep new ones out until this change commits.
+            static::query()->whereKey($ledger->getKey())->lockForUpdate()->first();
             if ($ledger->entries()->exists()) {
                 throw new ImmutableRecord('A ledger with entries keeps its base currency, timezone and start date.');
             }
         });
+    }
+
+    /** An identity change runs in a transaction, so the updating hook's lock is held through the write. */
+    public function save(array $options = []): bool
+    {
+        if ($this->exists && $this->isDirty(['base_currency', 'timezone', 'starts_on'])) {
+            return AccountingDb::connection()->transaction(fn () => parent::save($options));
+        }
+
+        return parent::save($options);
     }
 
     public function owner(): MorphTo

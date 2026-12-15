@@ -8,6 +8,7 @@ use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Posting\EntryDraft;
+use Jd1378\Accounting\Tests\Fixtures\Customer;
 use Jd1378\Accounting\Tests\TestCase;
 use PDOException;
 
@@ -109,6 +110,21 @@ class PostgresGuardsTest extends TestCase
                 $id = $this->rawEntry('2026-03-10', 1);
                 $this->rawTransfer($id, 1, $debit, $credit, $extra);
             }), $what, $expect);
+        }
+    }
+
+    public function test_an_exact_type_overload_does_not_replace_a_guard_helper(): void
+    {
+        // Functions of different argument types compete whatever their place
+        // in search_path, and an exact match wins over one needing a cast.
+        DB::statement("CREATE FUNCTION accounting_transfer_side_ok(bpchar, bpchar, varchar, varchar, varchar) RETURNS void LANGUAGE sql AS 'select'");
+        try {
+            $this->assertRefused(fn () => DB::transaction(function () {
+                $id = $this->rawEntry('2026-03-10', 1);
+                $this->rawTransfer($id, 1, '1000', '4000');
+            }), 'group account through an overload', 'is a group account');
+        } finally {
+            DB::statement('DROP FUNCTION accounting_transfer_side_ok(bpchar, bpchar, varchar, varchar, varchar)');
         }
     }
 
@@ -753,6 +769,25 @@ PHP;
         }
     }
 
+    public function test_a_revaluation_writes_a_new_version_of_the_ledger_row(): void
+    {
+        // Like a close: a REPEATABLE READ posting whose snapshot predates the
+        // run then fails to serialize on its ledger lock, instead of missing
+        // the run when it orders its entry id after it.
+        config(['accounting.exchange.account' => '7900']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)->increase('3000', 10_000));
+        $version = fn () => DB::selectOne('select xmin::text as v from accounting_ledgers where id = ?', [$this->ledger->getKey()])->v;
+
+        $before = $version();
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($a, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->assertNotSame($before, $version());
+    }
+
     public function test_a_counter_committed_after_the_snapshot_is_never_number_zero(): void
     {
         DB::beginTransaction();
@@ -1036,6 +1071,27 @@ PHP;
         ] as $stamp) {
             $this->assertSame($dbNow, substr((string) $stamp, 0, 10));
         }
+    }
+
+    public function test_a_raw_transition_is_not_credited_to_the_previous_actor(): void
+    {
+        $alice = $this->customer;
+        $bob = Customer::query()->create(['name' => 'Bob']);
+        $this->accounting->softClosePeriod($this->ledger, '2026-02', $alice);
+        $this->accounting->reopenPeriod($this->ledger, '2026-02', $bob);
+        $row = fn () => DB::table('accounting_periods')->where('ledger_id', $this->ledger->getKey())->where('key', '2026-02')->first();
+
+        DB::table('accounting_periods')->where('id', $row()->id)->update(['status' => 'soft_closed']);
+        $this->assertSame([null, null], [$row()->soft_closed_by_type, $row()->soft_closed_by_id]);
+        DB::table('accounting_periods')->where('id', $row()->id)->update(['status' => 'open']);
+        $this->assertSame([null, null], [$row()->reopened_by_type, $row()->reopened_by_id]);
+
+        // The same actor acting again through the package is still recorded.
+        $this->accounting->softClosePeriod($this->ledger, '2026-02', $alice);
+        $this->accounting->reopenPeriod($this->ledger, '2026-02', $alice);
+        $this->accounting->softClosePeriod($this->ledger, '2026-02', $alice);
+        $this->assertSame((string) $alice->getKey(), $row()->soft_closed_by_id);
+        $this->assertSame((string) $alice->getKey(), $row()->reopened_by_id);
     }
 
     public function test_accounts_are_never_deleted_and_a_moved_subtree_counts_toward_the_depth_limit(): void

@@ -38,6 +38,8 @@ class Account extends Model
 
     protected $guarded = ['id'];
 
+    private const RULES = ['is_postable', 'parties', 'fixed_currency', 'contra', 'never_negative'];
+
     protected $attributes = [
         'is_postable' => true,
         'contra' => false,
@@ -76,10 +78,13 @@ class Account extends Model
             if ($account->isDirty(['ledger_id', 'code', 'type'])) {
                 throw new ImmutableRecord("Account {$account->getOriginal('code')}: ledger, code and type never change; open a new account.");
             }
-            $rules = $account->isDirty(['is_postable', 'parties', 'fixed_currency', 'contra', 'never_negative']);
+            $rules = $account->isDirty(self::RULES);
             if ($rules) {
                 // isUsed() and children() must see a first posting or child committed meanwhile.
                 AccountingDb::assertReadCommitted("Changing account {$account->code}'s posting rules");
+                // Postings share-lock their accounts: wait for one in flight, so
+                // its transfers are seen, and keep new ones out until this commits.
+                static::query()->whereKey($account->getKey())->lockForUpdate()->first();
             }
             if ($rules && $account->isUsed()) {
                 throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed.");
@@ -93,6 +98,16 @@ class Account extends Model
         static::deleting(function (Account $account) {
             throw new ImmutableRecord("Account {$account->code} is never deleted; archive it instead (archived_at).");
         });
+    }
+
+    /** A rule change runs in a transaction, so the updating hook's lock is held through the write. */
+    public function save(array $options = []): bool
+    {
+        if ($this->exists && $this->isDirty(self::RULES)) {
+            return AccountingDb::connection()->transaction(fn () => parent::save($options));
+        }
+
+        return parent::save($options);
     }
 
     public function ledger(): BelongsTo

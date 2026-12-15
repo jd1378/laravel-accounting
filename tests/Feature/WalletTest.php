@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Tests\Feature;
 
+use Illuminate\Support\Str;
 use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\InsufficientBalance;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
@@ -9,6 +10,7 @@ use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\Fixtures\Customer;
 use Jd1378\Accounting\Tests\Fixtures\Invoice;
 use Jd1378\Accounting\Tests\TestCase;
+use Symfony\Component\Uid\Ulid;
 
 /** never_negative balances and withdrawal holds, on USDT user wallets. */
 class WalletTest extends TestCase
@@ -588,5 +590,42 @@ class WalletTest extends TestCase
         $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
         $this->assertSame([100_000000, 12_000], [$pending->amount, $pending->baseAmount]);
         $this->assertSame(0, $this->bal('7900'));
+    }
+
+    public function test_an_entry_written_after_a_revaluation_sorts_after_it_whatever_its_clock(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $run = $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+
+        // Written next on a host whose clock lags: its ULIDs sort below the run's.
+        Str::createUlidsUsing(fn () => new Ulid(Ulid::generate(new \DateTimeImmutable('2020-01-01'))));
+        try {
+            $this->revaluableDeposit('3', 12_000);
+            $placed = $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 12_000);
+        } finally {
+            Str::createUlidsNormally();
+        }
+        $this->assertGreaterThan($run->getKey(), $placed->getKey());
+
+        // A carries the closing rate (11_000), B its own (12_000).
+        $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([100_000000, 12_000], [$pending->amount, $pending->baseAmount]);
+
+        // A later run sorts after every entry, a lagging clock's included.
+        $this->freezeAt('2026-03-16 10:00:00');
+        Str::createUlidsUsing(fn () => new Ulid(Ulid::generate(new \DateTimeImmutable('2020-01-01'))));
+        try {
+            $later = $this->accounting->revalue($this->ledger, '2026-03-16', fn ($acc, $c, int $units) => intdiv($units * 13, 100_000));
+        } finally {
+            Str::createUlidsNormally();
+        }
+        $this->assertGreaterThan($settled->getKey(), $later->getKey());
     }
 }

@@ -180,6 +180,29 @@ class YearEndTest extends TestCase
         $this->assertSame(0, $this->bal('3900'));
     }
 
+    public function test_a_hard_close_out_of_order_checks_every_year_it_covers(): void
+    {
+        config(['accounting.periods.sequential_close' => false]);
+        $this->freezeAt('2026-01-15 10:00:00');
+        $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2024-05-01'));
+        $this->accounting->reverse($sale, 'returned', null, '2025-03-01');
+
+        foreach (['2025-12', '2025-06', '2024-12'] as $key) {
+            try {
+                $this->accounting->hardClosePeriod($this->ledger, $key);
+                $this->fail("hard-closed {$key} while 2024 was never swept");
+            } catch (PeriodNotClosable $e) {
+                $this->assertStringContainsString('fiscal year 2024', $e->getMessage());
+            }
+        }
+
+        $this->accounting->postYearEndClose($this->ledger, '2024', '3900');
+        $this->assertTrue($this->accounting->hardClosePeriod($this->ledger, '2024-12')->isClosed());
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->assertTrue($this->accounting->hardClosePeriod($this->ledger, '2025-12')->isClosed());
+        $this->assertSame(0, $this->bal('3900'));
+    }
+
     public function test_retained_earnings_must_be_usable(): void
     {
         $this->freezeAt('2027-01-15 10:00:00');
