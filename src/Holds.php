@@ -5,6 +5,7 @@ namespace Jd1378\Accounting;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Jd1378\Accounting\Enums\AccountType;
+use Jd1378\Accounting\Enums\PartyRule;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
@@ -12,7 +13,6 @@ use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\Poster;
-use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
 
@@ -29,18 +29,21 @@ use Jd1378\Accounting\Support\Ints;
  *
  * `from` and `heldIn` are two liability accounts (e.g. "User balances" and
  * "Withdrawals pending"): a hold is money the business owes someone. Mark
- * `from` never_negative so a hold can never exceed what the user has. For a
- * foreign-currency hold, `baseAmount` is what the held units carry on `from`
- * (all of its base value when the whole balance is held, else the share
- * under your cost formula), not today's value: place() writes it on both
- * sides. Settle and release share one
+ * `from` never_negative so a hold can never exceed what the user has. On
+ * `heldIn` the party is the held document itself, so every hold is a balance
+ * of its own: a revaluation re-measures each hold apart, and settle or
+ * release takes that balance whole, whatever revaluations it went through.
+ * For a foreign-currency hold, `baseAmount` is what the held units carry on
+ * `from` (all of its base value when the whole balance is held, else the
+ * share under your cost formula), not today's value: place() writes it on
+ * both sides. Settle and release share one
  * idempotency key, so a hold ends exactly once: the database refuses the
  * second outcome, even when two requests race. If that outcome is later
  * reversed, the hold is open again and can end once more (reversing a
  * release takes the money back from `from`, so a never_negative `from` must
  * still hold it). A reversed hold cannot end at all, and a hold's placement
- * cannot be reversed while its outcome stands, or once a standing
- * revaluation re-measured it (release it instead). These rules are checked under
+ * cannot be reversed while its outcome stands, or once a revaluation changed
+ * its held value (release it instead). These rules are checked under
  * a lock on the placement, which settle, release and every reversal of a
  * placement or outcome take, so they cannot interleave. place() on a
  * document whose hold was reversed or has ended is refused, not replayed.
@@ -59,7 +62,7 @@ final class Holds
 
     public const REVERSED = 'reversed';
 
-    public function __construct(private readonly Poster $poster, private readonly Balances $balances, private readonly Ledger $ledger)
+    public function __construct(private readonly Poster $poster, private readonly Ledger $ledger)
     {
     }
 
@@ -83,10 +86,13 @@ final class Holds
             || $fromAccount->contra || $heldAccount->contra) {
             throw new InvalidEntry('A hold moves money owed to someone between two liability accounts.');
         }
+        if ($heldAccount->parties === PartyRule::None) {
+            throw new InvalidEntry("Account {$heldAccount->code} takes no party, but a hold is kept on its held account under the held document as party.");
+        }
 
         $placed = $this->poster->post($this->ledger, $this->draft($source, self::PLACE, $description ?? 'Hold placed', $actor)
             ->decrease($fromAccount, $amount, $party, $currency, $baseAmount, 'Held')
-            ->increase($heldAccount, $amount, $party, $currency, $baseAmount, 'Held'));
+            ->increase($heldAccount, $amount, $source, $currency, $baseAmount, 'Held'));
         // A replay must not report money as held when it no longer is: the
         // key stays taken, so a document holds money at most once.
         if (! $placed->wasRecentlyCreated && ($status = $this->status($source)) !== self::HELD) {
@@ -99,7 +105,7 @@ final class Holds
     /**
      * The held money left the business: it comes out of the held account and
      * out of $paidFrom (e.g. the hot wallet). The held account leaves at the
-     * hold's carrying value (see heldCarrying()). For a foreign-currency hold,
+     * hold's carrying value: its whole balance there. For a foreign-currency hold,
      * give $paidBaseAmount: what the units paid carry on $paidFrom under your
      * cost formula. The difference to the hold's carrying value is posted as
      * an exchange gain or loss in the same entry. Left null, the asset leaves
@@ -116,7 +122,7 @@ final class Holds
             }
             $paidBase = $line['base'] === null ? null : ($paidBaseAmount ?? $line['base']);
             $draft = $this->draft($source, $this->endPurpose($source), $description ?? 'Hold settled', $actor)
-                ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
+                ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Settled')
                 ->decrease($paid, $line['amount'], null, $line['currency'], $paidBase, 'Settled');
             // The liability is relieved at more than the asset carried: a gain.
             $result = $paidBase === null ? 0 : $line['base'] - $paidBase;
@@ -133,7 +139,7 @@ final class Holds
     public function release(Model $source, ?string $description = null, ?Model $actor = null): Entry
     {
         return $this->end($source, fn (array $line) => $this->draft($source, $this->endPurpose($source), $description ?? 'Hold released', $actor)
-            ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released')
+            ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Released')
             ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'));
     }
 
@@ -195,19 +201,21 @@ final class Holds
     }
 
     /**
-     * Whether a revaluation that stands re-measured this placement's hold. A
-     * reversal of the placement would then take the units out at their
-     * historical value and leave the re-measurement on the held account with
-     * no units behind it: release the hold instead. @internal
+     * Whether the hold's balance on the held account is still exactly what
+     * this placement put there. Otherwise (a revaluation re-measured it) a
+     * reversal, which mirrors the placement, would leave a base value with no
+     * units behind: release the hold instead. @internal
      */
-    public static function revalued(Entry $placement, Ledger $ledger): bool
+    public static function keepsPlacedValue(Entry $placement): bool
     {
         $t = $placement->transfers()->first();
-        if ($t === null || $t->currency === $ledger->base_currency || ! Account::query()->whereKey($t->credit_account_id)->value('revaluable')) {
-            return false;
+        if ($t === null) {
+            return true;
         }
+        $heldIn = Account::query()->findOrFail($t->credit_account_id);
+        [$units, $base] = self::heldBalance($heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id]);
 
-        return self::lastRevaluationOf($placement, $ledger->today()->toDateString()) !== null;
+        return $units === $t->amount && $base === $t->base_amount;
     }
 
     /**
@@ -245,7 +253,7 @@ final class Holds
             ->values();
     }
 
-    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model}): EntryDraft  $draft */
+    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model}): EntryDraft  $draft */
     private function end(Model $source, callable $draft): Entry
     {
         // Lock order as in posting: the ledger (shared), then the placement,
@@ -260,7 +268,7 @@ final class Holds
         });
     }
 
-    /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model} */
+    /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model} */
     private function held(Model $source): array
     {
         $hold = Entry::query()
@@ -284,107 +292,59 @@ final class Holds
         // Liabilities: placing the hold debited `from` and credited `heldIn`.
         $from = Account::query()->findOrFail($t->debit_account_id);
         $heldIn = Account::query()->findOrFail($t->credit_account_id);
+        if ($t->credit_party_type !== $source->getMorphClass() || $t->credit_party_id !== (string) $source->getKey()) {
+            throw new InvalidEntry("Entry {$hold->getKey()} was not placed by Holds::place(): the held side names the document as party.");
+        }
         $party = null;
-        if ($t->credit_party_id !== null) {
-            $class = Relation::getMorphedModel($t->credit_party_type) ?? $t->credit_party_type;
+        if ($t->debit_party_id !== null) {
+            $class = Relation::getMorphedModel($t->debit_party_type) ?? $t->debit_party_type;
             // Only its type and key are used, so the row is not loaded: a
             // deleted or scoped-out party still ends its hold.
-            $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->credit_party_id]);
+            $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->debit_party_id]);
         }
         $base = $t->currency === $this->ledger->base_currency ? null
-            : $this->heldCarrying($hold, $heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id], $t->amount, $t->base_amount);
+            : $this->heldCarrying($hold, $heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id], $t->amount);
 
-        return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => $party];
+        return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => $party, 'held' => $source];
     }
 
     /**
-     * What the held units carry on the held account now, so an outcome
-     * relieves them without leaving a base value with no units behind (and
-     * without booking a revaluation already in the books as a realized
-     * result):
-     *   - a retry of the standing outcome: the value that outcome used;
-     *   - the hold is the whole (account, currency, party) balance: all of it;
-     *   - a revaluation run that stands today re-measured that balance with
-     *     the hold in it: the hold's share of the balance as the latest such
-     *     run left it (every unit then carried the closing rate);
-     *   - otherwise: the base amount the placement recorded.
+     * What the held units carry on the held account: the hold's whole balance
+     * there (a retry of the standing outcome: the value that outcome used).
      *
-     * @param  array{0: ?string, 1: ?string}  $party
+     * @param  array{0: string, 1: string}  $party
      */
-    private function heldCarrying(Entry $hold, Account $heldIn, string $currency, array $party, int $units, int $placedBase): int
+    private function heldCarrying(Entry $hold, Account $heldIn, string $currency, array $party, int $units): int
     {
         if ($outcome = self::standingOutcome($hold)) {
             return Ints::sum($outcome->transfers()->where('debit_account_id', $heldIn->getKey())->pluck('base_amount')->map(fn ($b) => Ints::fromDb($b)));
         }
-        $today = $this->ledger->today()->toDateString();
-        [$nowUnits, $nowBase] = $this->balances->unitsAndBase($heldIn, $today, $party, $currency);
-        if ($nowUnits === $units) {
-            return $nowBase;
-        }
-        $revaluation = $heldIn->revaluable ? self::lastRevaluationOf($hold, $today) : null;
-        if ($revaluation === null) {
-            return $placedBase;
-        }
-        // The balance as that run left it: rows dated after it, or written
-        // after it (a larger id) whatever their date, were not re-measured.
-        $day = $revaluation->entry_date->toDateString();
-        [$thenUnits, $thenBase] = $this->balances->unitsAndBase($heldIn, $day, $party, $currency);
-        $later = $this->onBalance($heldIn, $currency, $party)
-            ->where('s.entry_date', '<=', $day)
-            ->where('s.entry_id', '>', $revaluation->getKey())
-            ->selectRaw('sum(s.amount) as amount, sum(s.base_amount) as base_amount')
-            ->first();
-        $thenUnits = Ints::add($thenUnits, Ints::neg($heldIn->natural(Ints::fromDb($later->amount ?? 0))));
-        $thenBase = Ints::add($thenBase, Ints::neg($heldIn->natural(Ints::fromDb($later->base_amount ?? 0))));
-        if ($thenUnits < $units || $thenBase < 0) {
-            return $placedBase;
+        [$heldUnits, $base] = self::heldBalance($heldIn, $currency, $party);
+        if ($heldUnits !== $units) {
+            throw new InvalidEntry("The hold's balance on account {$heldIn->code} is {$heldUnits} units, not the {$units} it holds: something other than Holds posted under the held document.");
         }
 
-        return Allocation::split($thenBase, ['hold' => $units, 'rest' => $thenUnits - $units])['hold'];
+        return $base;
     }
 
     /**
-     * The latest revaluation run that re-measured the hold and still stands
-     * on $today: one that saw the placement (dated on or after it and
-     * written after it) and no outcome of it (an outcome it saw was not yet
-     * reversed as of the run). A run measures every revaluable balance,
-     * whether or not it posted a row on this one. A reversal mirrors its
-     * rows, kind included, but leaves the balance at mixed historical values,
-     * so it never counts. A revaluable held account is the caller's to check.
-     * @internal
+     * Units and base value of a hold's balance on the held account, over all
+     * dates: everything under the held document, in natural sign.
+     *
+     * @param  array{0: ?string, 1: ?string}  $party
+     * @return array{0: int, 1: int}
      */
-    public static function lastRevaluationOf(Entry $hold, string $today): ?Entry
+    private static function heldBalance(Account $heldIn, string $currency, array $party): array
     {
-        $outcomes = self::outcomes($hold->ledger_id, $hold->source_type, $hold->source_id)->load('reversal');
-
-        return Entry::query()
-            ->where('ledger_id', $hold->ledger_id)
-            ->where('source_type', Poster::REVALUATION_SOURCE)
-            ->where('id', '>', $hold->getKey())
-            ->whereBetween('entry_date', [$hold->entry_date->toDateString(), $today])
-            ->with('reversal')
-            ->orderByDesc('entry_date')->orderByDesc('id')
-            ->get()
-            ->first(function (Entry $run) use ($outcomes, $today) {
-                if ($run->reversal !== null && $run->reversal->entry_date->toDateString() <= $today) {
-                    return false;
-                }
-                $seen = fn (?Entry $e) => $e !== null && strcmp($e->getKey(), $run->getKey()) < 0
-                    && $e->entry_date->toDateString() <= $run->entry_date->toDateString();
-
-                return ! $outcomes->contains(fn (Entry $o) => $seen($o) && ! $seen($o->reversal));
-            });
-    }
-
-    /** @param  array{0: ?string, 1: ?string}  $party */
-    private function onBalance(Account $heldIn, string $currency, array $party): \Illuminate\Database\Query\Builder
-    {
-        [$partyType, $partyId] = $party;
-
-        return AccountingDb::connection()->table('accounting_transfer_sides as s')
+        $sum = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->where('s.account_id', $heldIn->getKey())
             ->where('s.currency', $currency)
-            ->when($partyId === null, fn ($q) => $q->whereNull('s.party_id'), fn ($q) => $q->where('s.party_type', $partyType)->where('s.party_id', $partyId));
+            ->where('s.party_type', $party[0])
+            ->where('s.party_id', $party[1])
+            ->selectRaw('sum(s.amount) as amount, sum(s.base_amount) as base_amount')
+            ->first();
+
+        return [$heldIn->natural(Ints::fromDb($sum->amount ?? 0)), $heldIn->natural(Ints::fromDb($sum->base_amount ?? 0))];
     }
 
     private function entry(Model $source, string $purpose): ?Entry

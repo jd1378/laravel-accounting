@@ -179,7 +179,7 @@ final class Accounting
     /** Withdrawal-style holds: place, then settle or release. */
     public function holds(Ledger $ledger): Holds
     {
-        return new Holds($this->poster, $this->balances, $ledger);
+        return new Holds($this->poster, $ledger);
     }
 
     /**

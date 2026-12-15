@@ -39,9 +39,25 @@ class WalletTest extends TestCase
             ->decrease('1150', $usdt, currency: 'USDT', baseAmount: intdiv($usdt, 10_000));
     }
 
-    private function usdt(string $code, ?Customer $user = null): int
+    private function usdt(string $code, ?\Illuminate\Database\Eloquent\Model $party = null): int
     {
-        return $this->accounting->balance($this->ledger->account($code), party: $user ?? $this->customer)->amount;
+        return $this->accounting->balance($this->ledger->account($code), party: $party ?? $this->customer)->amount;
+    }
+
+    /** Units and base value of everything on a held account, over every hold. */
+    private function pending(string $code = '2160'): array
+    {
+        $b = $this->accounting->balance($this->ledger->account($code));
+
+        return [$b->amount, $b->baseAmount];
+    }
+
+    /** Units and base value one hold keeps on the held account. */
+    private function heldFor(Invoice $withdrawal, string $code = '2161'): array
+    {
+        $b = $this->accounting->balance($this->ledger->account($code), party: $withdrawal);
+
+        return [$b->amount, $b->baseAmount];
     }
 
     public function test_a_user_cannot_withdraw_more_than_they_have(): void
@@ -125,7 +141,7 @@ class WalletTest extends TestCase
         $back = $holds->release($withdrawal);
         $this->assertSame('hold_end:2', $back->purpose);
         $this->assertSame('ended', $holds->status($withdrawal));
-        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->pending()[0]]);
         $this->assertSame($back->getKey(), $holds->release($withdrawal)->getKey());
         $this->assertTrue($this->accounting->verify()->ok());
     }
@@ -137,7 +153,7 @@ class WalletTest extends TestCase
         $holds = $this->accounting->holds($this->ledger);
 
         $holds->place($withdrawal, from: '2150', heldIn: '2160', amount: 70_000000, party: $this->customer, currency: 'USDT', baseAmount: 7_000);
-        $this->assertSame([30_000000, 70_000000], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([30_000000, 70_000000], [$this->usdt('2150'), $this->pending()[0]]);
         $this->assertSame('held', $holds->status($withdrawal));
 
         // A second hold cannot take more than what is left.
@@ -149,7 +165,7 @@ class WalletTest extends TestCase
         }
 
         $holds->settle($withdrawal, paidFrom: '1150');
-        $this->assertSame([30_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([30_000000, 0], [$this->usdt('2150'), $this->pending()[0]]);
         $this->assertSame(30_000000, $this->accounting->balance($this->ledger->account('1150'))->amount);
         $this->assertSame('ended', $holds->status($withdrawal));
 
@@ -168,7 +184,7 @@ class WalletTest extends TestCase
         $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
         $holds->release($withdrawal);
 
-        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->pending()[0]]);
         $this->expectException(InvalidEntry::class);
         $holds->settle($withdrawal, paidFrom: '1150');
     }
@@ -192,7 +208,7 @@ class WalletTest extends TestCase
         $this->accounting->reverse($sent, 'chain failed');
         $this->accounting->reverse($placed, 'cancelled');
         $this->assertSame(100_000000, $this->usdt('2150'));
-        $this->assertSame(0, $this->usdt('2160'));
+        $this->assertSame(0, $this->pending()[0]);
         $this->assertSame('reversed', $holds->status($withdrawal));
     }
 
@@ -276,7 +292,7 @@ class WalletTest extends TestCase
         \Illuminate\Support\Facades\DB::table('test_customers')->where('id', $this->customer->getKey())->delete(); // e.g. an erasure job
         $holds->release($withdrawal);
 
-        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->pending()[0]]);
     }
 
     public function test_a_second_settle_elsewhere_says_the_hold_already_ended(): void
@@ -356,7 +372,7 @@ class WalletTest extends TestCase
         } catch (InvalidEntry $e) {
             $this->assertStringContainsString('already placed and is ended', $e->getMessage());
         }
-        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->pending()[0]]);
     }
 
     public function test_reversing_a_release_cannot_hold_the_same_money_twice(): void
@@ -374,13 +390,13 @@ class WalletTest extends TestCase
             $this->fail('the same 100 USDT was held twice');
         } catch (InsufficientBalance) {
         }
-        $this->assertSame([0, 100_000000], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([0, 100_000000], [$this->usdt('2150'), $this->pending()[0]]);
         $this->assertSame('ended', $holds->status($a));
 
         $holds->release($b);
         $this->accounting->reverse($released, 'chain tx failed');
         $this->assertSame('held', $holds->status($a));
-        $this->assertSame([0, 100_000000], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame([0, 100_000000], [$this->usdt('2150'), $this->pending()[0]]);
     }
 
     public function test_a_hold_moves_money_between_liabilities_only(): void
@@ -487,7 +503,7 @@ class WalletTest extends TestCase
         $holds->settle($second, paidFrom: '1150', paidBaseAmount: 5_250);
         $this->assertSame([100_000000, 9_000], [$wallet()->amount, $wallet()->baseAmount]);
         $this->assertSame(0, $this->bal('7900'));
-        $this->assertSame([0, 0], [$this->usdt('2160'), $this->accounting->balance($this->ledger->account('2160'), party: $this->customer)->baseAmount]);
+        $this->assertSame([0, 0], [$this->pending()[0], $this->accounting->balance($this->ledger->account('2160'), party: $this->customer)->baseAmount]);
         $this->assertTrue($this->accounting->verify()->ok());
     }
 
@@ -521,8 +537,7 @@ class WalletTest extends TestCase
 
         // Released: the rest goes back at its carrying value, leaving no base value without units.
         $holds->release($second);
-        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([0, 0], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame([0, 0], $this->pending('2161'));
         $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
         $this->assertSame([100_000000, 11_000], [$user->amount, $user->baseAmount]);
         $this->assertSame(11_000, $this->bal('1151'));
@@ -587,12 +602,12 @@ class WalletTest extends TestCase
         // A carries the closing rate (11_000), B its own (12_000), not 11_500 each.
         $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
         $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
-        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([100_000000, 12_000], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame([0, 0], $this->heldFor($a));
+        $this->assertSame([100_000000, 12_000], $this->heldFor($b));
         $this->assertSame(0, $this->bal('7900'));
     }
 
-    public function test_a_row_backdated_behind_a_revaluation_does_not_dilute_a_held_share(): void
+    public function test_a_row_backdated_behind_a_revaluation_stays_apart_from_the_holds(): void
     {
         $this->revaluableHolds();
         $this->revaluableDeposit('1', 10_000);
@@ -607,11 +622,11 @@ class WalletTest extends TestCase
             ->increase('1151', 100_000000, currency: 'USDT', baseAmount: 10_000)
             ->increase('2161', 100_000000, $this->customer, 'USDT', 10_000));
 
-        // A carries its share as the run left it (11_000), not 32_000 / 3.
+        // A carries what the run made of it (11_000), whatever else sits on 2161.
         $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
         $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
-        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([200_000000, 21_000], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame([100_000000, 11_000], $this->heldFor($b));
+        $this->assertSame([200_000000, 21_000], $this->pending('2161'));
         $this->assertSame(0, $this->bal('7900'));
     }
 
@@ -638,8 +653,7 @@ class WalletTest extends TestCase
         // A carries the closing rate (11_000), B its own (12_000).
         $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
         $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
-        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([100_000000, 12_000], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame([100_000000, 12_000], $this->heldFor($b));
 
         // A later run sorts after every entry, a lagging clock's included.
         $this->freezeAt('2026-03-16 10:00:00');
@@ -665,16 +679,16 @@ class WalletTest extends TestCase
         // The run re-measures B alone (to 11_000); A's release is reversed after it.
         $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
         $this->accounting->reverse($released, 'chain tx failed');
-        $pending = fn () => $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([200_000000, 21_000], [$pending()->amount, $pending()->baseAmount]);
+        $this->assertSame([200_000000, 21_000], $this->pending('2161'));
+        $this->assertSame([100_000000, 10_000], $this->heldFor($a));
 
         // A came back at 10_000 and leaves at it; B keeps its closing-rate value.
         $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 10_000);
         $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
-        $this->assertSame([100_000000, 11_000], [$pending()->amount, $pending()->baseAmount]);
+        $this->assertSame([100_000000, 11_000], $this->pending('2161'));
     }
 
-    public function test_a_revaluation_that_posted_nothing_on_the_held_balance_still_measured_it(): void
+    public function test_each_hold_is_revalued_on_its_own(): void
     {
         $this->revaluableHolds();
         $this->revaluableDeposit('1', 10_000);
@@ -684,14 +698,16 @@ class WalletTest extends TestCase
         [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
         $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
         $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 12_000);
-        // 22_000 is already the closing value of 200 USDT at 1.10: no row on 2161.
+        // At 1.10 the run takes A up by 1_000 and B down by 1_000, apart.
         $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
-        $this->assertSame(22_000, $this->bal('2161'));
+        $this->assertSame([[100_000000, 11_000], [100_000000, 11_000]], [$this->heldFor($a), $this->heldFor($b)]);
 
         $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
         $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
-        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([100_000000, 11_000], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame([100_000000, 11_000], $this->pending('2161'));
+        $holds->release($b);
+        $this->assertSame([0, 0], $this->pending('2161'));
+        $this->assertTrue($this->accounting->verify()->ok());
     }
 
     public function test_a_revalued_hold_is_released_not_reversed(): void
@@ -711,9 +727,35 @@ class WalletTest extends TestCase
             $this->assertStringContainsString('release the hold', $e->getMessage());
         }
         $holds->release($a);
-        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
-        $this->assertSame([0, 0], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame([0, 0], $this->pending('2161'));
         $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
         $this->assertSame([100_000000, 12_000], [$user->amount, $user->baseAmount]);
+    }
+
+    public function test_a_held_account_must_take_the_document_as_party(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2162', 'name' => 'Pending, no parties', 'type' => 'liability', 'fixed_currency' => 'USDT'],
+        ]);
+        $this->deposit('1', 100_000000);
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('takes no party');
+        $this->accounting->holds($this->ledger)->place(Invoice::query()->create(['number' => 'WD-1']), '2150', '2162', 100, $this->customer, 'USDT', 1);
+    }
+
+    public function test_a_hold_does_not_end_when_other_rows_sit_under_its_document(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'stray', '2026-03-10', 'Stray')
+            ->increase('1150', 10_000000, currency: 'USDT', baseAmount: 1_000)
+            ->increase('2160', 10_000000, $withdrawal, 'USDT', 1_000));
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('something other than Holds posted under the held document');
+        $holds->settle($withdrawal, paidFrom: '1150');
     }
 }

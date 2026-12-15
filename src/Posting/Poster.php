@@ -383,8 +383,8 @@ final class Poster
                 if (Holds::standingOutcome($reversed) !== null) {
                     throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
                 }
-                if (Holds::revalued($reversed, $ledger)) {
-                    throw new CannotReverse('A revaluation re-measured this hold after it was placed; release the hold instead of reversing it.');
+                if (! Holds::keepsPlacedValue($reversed)) {
+                    throw new CannotReverse('A revaluation changed this hold\'s value after it was placed; release the hold instead of reversing it.');
                 }
             } elseif (Holds::isOutcome($reversed->purpose)) {
                 // Reopens the hold: serialize with settle()/release(), which
