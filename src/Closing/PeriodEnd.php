@@ -283,8 +283,10 @@ final class PeriodEnd
         }
 
         $n = $previous->count();
+        // Poster::postSystem() is private: no application code posts a system entry.
+        $postSystem = \Closure::bind(fn (Ledger $l, SystemEntry $e) => $this->postSystem($l, $e), $this->poster, Poster::class);
 
-        return $this->poster->postSystem($ledger, new SystemEntry(
+        return $postSystem($ledger, new SystemEntry(
             $sourceType,
             $sourceId,
             $n === 0 ? $purpose : "{$purpose}:".($n + 1),

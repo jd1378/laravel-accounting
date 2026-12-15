@@ -25,12 +25,8 @@ final class CurrencyBook
      */
     public function define(string $code, int $decimals, ?string $name = null): Currency
     {
-        if (! preg_match('/\A[A-Z0-9]{2,10}\z/', $code)) {
-            throw new InvalidArgumentException("Currency code must be 2-10 upper-case letters or digits (got {$code}).");
-        }
-        if ($decimals < 0 || $decimals > 8) {
-            throw new InvalidArgumentException('Currency decimals must be 0..8: 64-bit amounts must still hold billions of units.');
-        }
+        // Before the lookup: a case-insensitive collation would find 'USD' for 'usd'.
+        Currency::assertDefinable($code, $decimals);
         if ($name !== null && ! mb_check_encoding($name, 'UTF-8')) {
             throw new InvalidArgumentException('A currency name is not valid UTF-8.');
         }

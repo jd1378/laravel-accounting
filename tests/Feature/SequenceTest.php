@@ -51,6 +51,15 @@ class SequenceTest extends TestCase
         DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'JE', '2026'));
     }
 
+    public function test_the_allocator_refuses_the_entry_series_too(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        // A number taken there would leave a gap in the journal for good.
+        $this->expectException(\InvalidArgumentException::class);
+        DB::transaction(fn () => app(\Jd1378\Accounting\Sequences\SequenceAllocator::class)->next($this->ledger, 'JE', '2026'));
+    }
+
     public function test_an_unsaved_ledger_has_no_numbers(): void
     {
         $this->expectException(LogicException::class);

@@ -159,6 +159,24 @@ class PostingTest extends TestCase
         $this->accounting->post($this->ledger->fresh(), $this->sale('S3', 100, '2026-02-28'));
     }
 
+    public function test_sqlite_posts_only_with_foreign_keys_enforced(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('SQLite only.');
+        }
+        // Off, the composite keys would let a transfer name another ledger's account or period.
+        DB::statement('PRAGMA foreign_keys = OFF');
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S1'));
+            $this->fail('posted with foreign keys off');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('foreign_key_constraints', $e->getMessage());
+        } finally {
+            DB::statement('PRAGMA foreign_keys = ON');
+        }
+        $this->assertSame(0, $this->entryCount());
+    }
+
     public function test_a_party_type_with_a_colon_is_refused(): void
     {
         \Illuminate\Database\Eloquent\Relations\Relation::morphMap(['crm:customer' => \Jd1378\Accounting\Tests\Fixtures\Customer::class]);

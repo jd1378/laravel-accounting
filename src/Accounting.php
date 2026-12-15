@@ -191,18 +191,6 @@ final class Accounting
      */
     public function nextNumber(Ledger $ledger, string $series, string $scope): int
     {
-        SequenceAllocator::assertSeries($series);
-        // Entries are numbered per fiscal year, from 1: a series that numbered
-        // entries has a first number in one of the ledger's fiscal years.
-        $firsts = $ledger->periods()->distinct()->pluck('fiscal_year')
-            ->map(fn ($year) => SequenceAllocator::format($series, (string) $year, 1));
-        if ($series === (string) config('accounting.numbering.series', 'JE')
-            || $ledger->entries()->whereIn('number', $firsts->all())->exists()) {
-            throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
-        }
-        self::fits($series, 32, 'A series');
-        self::fits($scope, 32, 'A scope');
-
         return $this->sequences->next($ledger, $series, $scope);
     }
 

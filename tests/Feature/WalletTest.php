@@ -659,6 +659,49 @@ class WalletTest extends TestCase
         $this->assertSame(95_00, $this->bal('2260', party: $withdrawal));
     }
 
+    public function test_a_hold_does_not_end_when_another_currency_sits_under_its_document(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2170', 'name' => 'Withdrawals pending, any currency', 'type' => 'liability', 'parties' => 'required'],
+        ]);
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2170', 70_000000, $this->customer, 'USDT', 7_000);
+        // A fee in EUR under the withdrawal: settling would leave it owed on an ended hold.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('fee', '1', 'fee', '2026-03-15', 'Fee')
+            ->increase('1100', 5_00, currency: 'EUR', baseAmount: 550)
+            ->increase('2170', 5_00, $withdrawal, 'EUR', 550));
+
+        try {
+            $holds->settle($withdrawal, paidFrom: '1150');
+            $this->fail('a hold ended with another currency under its document');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('also has 500 EUR', $e->getMessage());
+        }
+        $this->assertSame('held', $holds->status($withdrawal));
+    }
+
+    public function test_a_hold_whose_party_alias_is_gone_says_so(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        \Illuminate\Database\Eloquent\Relations\Relation::morphMap(['wallet_user' => Customer::class]);
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'alias', 'deposit', '2026-03-10', 'Deposit')
+                ->increase('1150', 10_000000, currency: 'USDT', baseAmount: 1_000)
+                ->increase('2150', 10_000000, $this->customer, 'USDT', 1_000));
+            $holds->place($withdrawal, '2150', '2160', 10_000000, $this->customer, 'USDT', 1_000);
+        } finally {
+            \Illuminate\Database\Eloquent\Relations\Relation::morphMap([], false);
+        }
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('names no model');
+        $holds->release($withdrawal);
+    }
+
     public function test_reversing_a_run_dated_before_an_earlier_written_outcome_clears_what_it_left(): void
     {
         $this->revaluableHolds();

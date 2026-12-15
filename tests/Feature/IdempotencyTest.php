@@ -198,14 +198,31 @@ class IdempotencyTest extends TestCase
 
     public function test_a_system_entry_replayed_with_another_kind_is_a_conflict(): void
     {
-        $poster = $this->app->make(Poster::class);
+        $ledger = $this->ledger;
+        $postSystem = \Closure::bind(fn (SystemEntry $e) => $this->postSystem($ledger, $e), $this->app->make(Poster::class), Poster::class);
         $entry = fn (TransferKind $kind) => new SystemEntry('accounting_test', '1', 'p', CarbonImmutable::parse('2026-03-10'), 'x', lines: [
             new ResolvedLine('1100', 'USD', 100, 100, kind: $kind), new ResolvedLine('4000', 'USD', -100, -100, kind: $kind),
         ]);
-        $poster->postSystem($this->ledger, $entry(TransferKind::Rounding));
+        $postSystem($entry(TransferKind::Rounding));
 
         $this->expectException(IdempotencyConflict::class);
-        $poster->postSystem($this->ledger, $entry(TransferKind::ExchangeResult));
+        $postSystem($entry(TransferKind::ExchangeResult));
+    }
+
+    public function test_application_code_cannot_post_a_system_entry(): void
+    {
+        // It skips the draft checks: a forged hold outcome, reversal or year-end close would pass.
+        $entry = new SystemEntry(Poster::FISCAL_YEAR_SOURCE, 'x', 'hold_end', CarbonImmutable::parse('2026-03-10'), 'x', lines: [
+            new ResolvedLine('1100', 'USD', 100, 100), new ResolvedLine('4000', 'USD', -100, -100),
+        ]);
+
+        try {
+            $this->app->make(Poster::class)->postSystem($this->ledger, $entry);
+            $this->fail('application code posted a system entry');
+        } catch (\Error $e) {
+            $this->assertStringContainsString('private method', $e->getMessage());
+        }
+        $this->assertSame(0, $this->entryCount());
     }
 
     public function test_an_account_model_of_another_ledger_is_refused(): void

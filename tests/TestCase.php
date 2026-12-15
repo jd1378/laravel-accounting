@@ -39,12 +39,17 @@ abstract class TestCase extends Orchestra
     protected function defineEnvironment($app): void
     {
         if (self::usingPgsql()) {
+            // Every test runs migrate:fresh, which drops every table: never on a database that is not a test one.
+            $database = getenv('PGDATABASE') ?: 'accounting_test';
+            if (! str_contains($database, 'test')) {
+                throw new \RuntimeException("Refusing to run the suite against PostgreSQL database {$database}: it drops every table, so its name must contain 'test'.");
+            }
             $app['config']->set('database.default', 'pgsql');
             $app['config']->set('database.connections.pgsql', [
                 'driver' => 'pgsql',
                 'host' => getenv('PGHOST') ?: '127.0.0.1',
                 'port' => getenv('PGPORT') ?: '5432',
-                'database' => getenv('PGDATABASE') ?: 'accounting_test',
+                'database' => $database,
                 'username' => getenv('PGUSER') ?: 'postgres',
                 'password' => getenv('PGPASSWORD') ?: '',
                 'charset' => 'utf8',

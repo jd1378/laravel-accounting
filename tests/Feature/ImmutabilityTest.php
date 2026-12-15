@@ -2,7 +2,12 @@
 
 namespace Jd1378\Accounting\Tests\Feature;
 
+use Illuminate\Support\Facades\DB;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
+use Jd1378\Accounting\Models\Currency;
+use Jd1378\Accounting\Models\Entry;
+use Jd1378\Accounting\Models\PeriodBalance;
+use Jd1378\Accounting\Models\Transfer;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Tests\TestCase;
 
@@ -19,6 +24,45 @@ class ImmutabilityTest extends TestCase
         }
         $this->expectException(ImmutableRecord::class);
         $entry->transfers->first()->delete();
+    }
+
+    public function test_journal_rows_are_never_created_through_eloquent(): void
+    {
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+        $transfer = DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->first();
+        $period = $entry->period;
+
+        // Mass-assigned attributes would skip every posting rule the database does not hold.
+        foreach ([
+            'entry' => fn () => Entry::query()->create(['ledger_id' => $this->ledger->getKey(), 'period_id' => $period->getKey(), 'entry_date' => '2026-03-10',
+                'description' => 'forged', 'source_type' => 'accounting_entry', 'source_id' => $entry->getKey(), 'purpose' => 'reversal',
+                'fingerprint' => str_repeat('0', 64), 'transfer_count' => 0, 'is_reversal' => false, 'created_at' => now()]),
+            'transfer' => fn () => Transfer::query()->forceCreate(array_merge((array) $transfer, ['id' => null, 'seq' => 2])),
+            'period balance' => fn () => PeriodBalance::query()->create(['period_id' => $period->getKey(), 'account_id' => $transfer->debit_account_id,
+                'currency' => 'USD', 'party_key' => '', 'net_amount' => 1, 'base_debit' => 1, 'base_credit' => 0]),
+        ] as $what => $create) {
+            try {
+                $create();
+                $this->fail("created a {$what} through Eloquent");
+            } catch (ImmutableRecord $e) {
+                $this->assertStringContainsString('written by the package only', $e->getMessage(), $what);
+            }
+        }
+        $this->assertSame(1, $this->entryCount());
+        $this->assertSame(1, DB::table('accounting_transfers')->count());
+        $this->assertSame(0, DB::table('accounting_period_balances')->count());
+    }
+
+    public function test_a_currency_created_through_eloquent_is_checked_like_a_defined_one(): void
+    {
+        foreach ([['usd', 2], ['XYZ', 20], ['XYZ', -1], ['XYZ', 'two']] as [$code, $decimals]) {
+            try {
+                Currency::query()->create(['code' => $code, 'decimals' => $decimals]);
+                $this->fail("created currency {$code} with {$decimals} decimals");
+            } catch (\InvalidArgumentException) {
+            }
+        }
+        $this->assertSame(8, Currency::query()->create(['code' => 'XYZ', 'decimals' => 8])->decimals);
     }
 
     public function test_an_account_type_never_changes(): void

@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
@@ -48,23 +49,49 @@ class Period extends Model
         ];
     }
 
+    private const IDENTITY = ['ledger_id', 'key', 'fiscal_year', 'starts_on', 'ends_before'];
+
     protected static function booted(): void
     {
+        // Checked against the stored row, locked: this model may have been
+        // loaded before another process closed the period.
         static::updating(function (Period $period) {
-            if ($period->getOriginal('status') === PeriodStatus::Closed) {
-                throw new ImmutableRecord("Period {$period->key} is closed and final.");
+            $live = $period->live();
+            if ($live->status === PeriodStatus::Closed) {
+                throw new ImmutableRecord("Period {$live->key} is closed and final.");
+            }
+            // Periods tile time: moved bounds would put a closed month's dates in an open period.
+            if ($period->isDirty(self::IDENTITY)) {
+                throw new ImmutableRecord("Period {$live->key}: its ledger, key, fiscal year and bounds never change.");
             }
         });
         static::deleting(function (Period $period) {
             // Only an open period may go (it holds nothing a close relied on),
             // and not one whose soft close and reopen are on record.
-            if ($period->getOriginal('status') !== PeriodStatus::Open) {
-                throw new ImmutableRecord("Period {$period->key} is {$period->getOriginal('status')->value}; only an open period can be deleted.");
+            $live = $period->live();
+            if ($live->status !== PeriodStatus::Open) {
+                throw new ImmutableRecord("Period {$live->key} is {$live->status->value}; only an open period can be deleted.");
             }
-            if ($period->getOriginal('soft_closed_at') !== null || $period->getOriginal('reopened_at') !== null) {
-                throw new ImmutableRecord("Period {$period->key} was soft-closed and reopened; it keeps that record and cannot be deleted.");
+            if ($live->soft_closed_at !== null || $live->reopened_at !== null) {
+                throw new ImmutableRecord("Period {$live->key} was soft-closed and reopened; it keeps that record and cannot be deleted.");
             }
         });
+    }
+
+    /** In a transaction, so the hooks' row lock is held through the write. */
+    public function save(array $options = []): bool
+    {
+        return $this->exists ? AccountingDb::connection()->transaction(fn () => parent::save($options)) : parent::save($options);
+    }
+
+    public function delete(): ?bool
+    {
+        return AccountingDb::connection()->transaction(fn () => parent::delete());
+    }
+
+    private function live(): self
+    {
+        return static::query()->whereKey($this->getKey())->lockForUpdate()->firstOrFail();
     }
 
     public function ledger(): BelongsTo

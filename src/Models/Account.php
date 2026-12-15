@@ -100,10 +100,10 @@ class Account extends Model
         });
     }
 
-    /** A rule change runs in a transaction, so the updating hook's lock is held through the write. */
+    /** A rule or parent change runs in a transaction, so the hooks' locks are held through the write. */
     public function save(array $options = []): bool
     {
-        if ($this->exists && $this->isDirty(self::RULES)) {
+        if (($this->exists && $this->isDirty(self::RULES)) || ($this->parent_id !== null && $this->isDirty('parent_id'))) {
             return AccountingDb::connection()->transaction(fn () => parent::save($options));
         }
 
@@ -145,10 +145,15 @@ class Account extends Model
         return $this->increasesOnDebit() ? $signedSum : Ints::neg($signedSum);
     }
 
-    /** The parent is a group account of the same ledger and type, not a descendant, and the tree stays at most 64 deep. */
+    /**
+     * The parent is a group account of the same ledger and type, not a
+     * descendant, and the tree stays at most 64 deep. Ancestors are
+     * share-locked (as the PostgreSQL guard does): a concurrent move or
+     * postable flip of one waits for this change, or this one for it.
+     */
     private function assertValidParent(): void
     {
-        $parent = self::query()->find($this->parent_id);
+        $parent = self::query()->sharedLock()->find($this->parent_id);
         if ($parent === null || $parent->ledger_id !== $this->ledger_id) {
             throw new InvalidArgumentException('An account\'s parent must be an account of the same ledger.');
         }
@@ -158,7 +163,7 @@ class Account extends Model
         if ($parent->type !== $this->type) {
             throw new InvalidArgumentException("Parent {$parent->code} is {$parent->type->value}; a child must have the same type.");
         }
-        for ($seen = 0, $node = $parent; $node !== null; $node = $node->parent_id ? self::query()->find($node->parent_id) : null) {
+        for ($seen = 0, $node = $parent; $node !== null; $node = $node->parent_id ? self::query()->sharedLock()->find($node->parent_id) : null) {
             if ($this->exists && $node->getKey() === $this->getKey()) {
                 throw new InvalidArgumentException('Account parents may not form a cycle.');
             }

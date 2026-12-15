@@ -40,7 +40,8 @@ use Jd1378\Accounting\Support\Ints;
  * exactly once: the database refuses the second outcome, even when two
  * requests race, and a retry of the same outcome returns it. Nothing else
  * is posted under a held document on the held account: an outcome is
- * refused unless the hold's balance there is exactly its units.
+ * refused unless the hold's balance there is exactly its units, with
+ * nothing in another currency.
  *
  * A hold's entries are never reversed: a reversal would reopen or undo a
  * hold whose value revaluations and dates have moved on since. Cancel with
@@ -175,7 +176,7 @@ final class Holds
     /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model}, string): EntryDraft  $draft */
     private function end(Model $source, callable $draft): Entry
     {
-        // Lock order as in posting: the ledger (shared), then the placement.
+        // Lock order as in posting: the ledger (shared), then the placement and the held account.
         return AccountingDb::connection()->transaction(function () use ($source, $draft) {
             Ledger::query()->whereKey($this->ledger->getKey())->sharedLock()->firstOrFail();
             try {
@@ -206,13 +207,19 @@ final class Holds
         $t = $transfers->first();
         // Liabilities: placing the hold debited `from` and credited `heldIn`.
         $from = Account::query()->findOrFail($t->debit_account_id);
-        $heldIn = Account::query()->findOrFail($t->credit_account_id);
+        // Postings share-lock their accounts: wait for one in flight on the
+        // held account, so the balance below sees it, and keep new ones out
+        // until this outcome commits.
+        $heldIn = Account::query()->whereKey($t->credit_account_id)->lockForUpdate()->firstOrFail();
         if ($t->credit_party_type !== $source->getMorphClass() || $t->credit_party_id !== (string) $source->getKey()) {
             throw new InvalidEntry("Entry {$hold->getKey()} was not placed by Holds::place(): the held side names the document as party.");
         }
         $party = null;
         if ($t->debit_party_id !== null) {
             $class = Relation::getMorphedModel($t->debit_party_type) ?? $t->debit_party_type;
+            if (! is_subclass_of($class, Model::class)) {
+                throw new InvalidEntry("The hold's party type {$t->debit_party_type} names no model: restore its morph map alias to end the hold.");
+            }
             // Only its type and key are used, so the row is not loaded: a
             // deleted or scoped-out party still ends its hold.
             $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->debit_party_id]);
@@ -238,32 +245,43 @@ final class Holds
         if ($outcome !== null) {
             return Ints::sum($outcome->transfers()->where('debit_account_id', $heldIn->getKey())->pluck('base_amount')->map(fn ($b) => Ints::fromDb($b)));
         }
-        [$heldUnits, $base] = self::heldBalance($heldIn, $currency, $party);
+        $balances = self::heldBalances($heldIn, $party);
+        [$heldUnits, $base] = $balances[$currency] ?? [0, 0];
         if ($heldUnits !== $units) {
             throw new InvalidEntry("The hold's balance on account {$heldIn->code} is {$heldUnits} units, not the {$units} it holds: something other than Holds posted under the held document.");
+        }
+        unset($balances[$currency]);
+        foreach ($balances as $other => [$otherUnits, $otherBase]) {
+            if ($otherUnits !== 0 || $otherBase !== 0) {
+                throw new InvalidEntry("The hold's document also has {$otherUnits} {$other} (base {$otherBase}) on account {$heldIn->code}: something other than Holds posted under the held document.");
+            }
         }
 
         return $base;
     }
 
     /**
-     * Units and base value of a hold's balance on the held account, over all
-     * dates: everything under the held document, in natural sign.
+     * Units and base value under a held document on the held account, per
+     * currency, over all dates, in natural sign.
      *
      * @param  array{0: ?string, 1: ?string}  $party
-     * @return array{0: int, 1: int}
+     * @return array<string, array{0: int, 1: int}>
      */
-    private static function heldBalance(Account $heldIn, string $currency, array $party): array
+    private static function heldBalances(Account $heldIn, array $party): array
     {
-        $sum = AccountingDb::connection()->table('accounting_transfer_sides as s')
+        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->where('s.account_id', $heldIn->getKey())
-            ->where('s.currency', $currency)
             ->where('s.party_type', $party[0])
             ->where('s.party_id', $party[1])
-            ->selectRaw('sum(s.amount) as amount, sum(s.base_amount) as base_amount')
-            ->first();
+            ->groupBy('s.currency')
+            ->selectRaw('s.currency as currency, sum(s.amount) as amount, sum(s.base_amount) as base_amount')
+            ->get();
+        $balances = [];
+        foreach ($rows as $r) {
+            $balances[(string) $r->currency] = [$heldIn->natural(Ints::fromDb($r->amount ?? 0)), $heldIn->natural(Ints::fromDb($r->base_amount ?? 0))];
+        }
 
-        return [$heldIn->natural(Ints::fromDb($sum->amount ?? 0)), $heldIn->natural(Ints::fromDb($sum->base_amount ?? 0))];
+        return $balances;
     }
 
     private function entry(Model $source, string $purpose): ?Entry

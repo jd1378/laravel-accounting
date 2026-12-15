@@ -858,6 +858,47 @@ PHP;
         DB::rollBack();
     }
 
+    public function test_a_hold_outcome_waits_for_postings_on_the_held_account(): void
+    {
+        $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required'],
+            ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
+        ]);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
+        $heldIn = $this->ledger->account('2160')->getKey();
+
+        // A posting share-locks its accounts: one under the document that
+        // commits while the outcome reads the hold's balance must not slip by.
+        DB::beginTransaction();
+        try {
+            $holds->release($withdrawal);
+            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+                "select 1 from accounting_accounts where id = '{$heldIn}' for share",
+            )));
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_period_keeps_its_bounds_and_never_reopens_behind_a_close(): void
+    {
+        $manager = app(PeriodManager::class);
+        $this->accounting->softClosePeriod($this->ledger, '2026-01');
+        config(['accounting.periods.sequential_close' => false]);
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+        $jan = $manager->ensure($this->ledger, '2026-01')->getKey();
+        $apr = $manager->ensure($this->ledger, '2026-04')->getKey();
+
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $jan)->update(['status' => 'open']),
+            'raw reopen behind a hard close', 'cannot reopen behind a closed period');
+        foreach (['starts_on' => '2026-03-15', 'ends_before' => '2026-05-15', 'key' => '2026-13', 'fiscal_year' => '2025'] as $column => $value) {
+            $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $apr)->update([$column => $value]),
+                "period {$column} changed", 'identity and bounds never change');
+        }
+    }
+
     private function otherConnection(): \PDO
     {
         $cfg = config('database.connections.pgsql');

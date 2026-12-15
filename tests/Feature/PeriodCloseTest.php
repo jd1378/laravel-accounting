@@ -125,6 +125,66 @@ class PeriodCloseTest extends TestCase
         $period->update(['status' => 'open']);
     }
 
+    public function test_a_period_model_loaded_before_a_close_cannot_undo_it(): void
+    {
+        $stale = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        foreach ([
+            'soft-closed' => fn () => $stale->update(['status' => 'soft_closed']),
+            'deleted' => fn () => $stale->delete(),
+        ] as $what => $write) {
+            try {
+                $write();
+                $this->fail("a stale model {$what} a hard-closed period");
+            } catch (ImmutableRecord $e) {
+                $this->assertStringContainsString('closed', $e->getMessage(), $what);
+            }
+        }
+        $this->assertSame('closed', DB::table('accounting_periods')->where('id', $stale->getKey())->value('status'));
+    }
+
+    public function test_a_period_keeps_its_identity_and_bounds(): void
+    {
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-02');
+
+        // Moved back over January, it would take dates of a hard-closed month.
+        foreach (['starts_on' => '2026-01-15', 'ends_before' => '2026-03-15', 'key' => '2026-13', 'fiscal_year' => '2025'] as $column => $value) {
+            try {
+                $period->fresh()->update([$column => $value]);
+                $this->fail("changed a period's {$column}");
+            } catch (ImmutableRecord $e) {
+                $this->assertStringContainsString('never change', $e->getMessage(), $column);
+            }
+        }
+        $this->assertSame('2026-02-01', substr((string) DB::table('accounting_periods')->where('id', $period->getKey())->value('starts_on'), 0, 10));
+    }
+
+    public function test_a_stray_entry_dated_far_back_does_not_make_a_close_create_a_row_per_month(): void
+    {
+        $ledger = $this->accounting->createLedger('No start', 'USD');
+        $this->accounting->seedChart($ledger, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
+            ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $this->accounting->post($ledger, $this->sale('old', 100, '1901-01-10'));
+        $this->accounting->post($ledger, $this->sale('S1', 100, '2026-01-10'));
+
+        $queries = 0;
+        DB::listen(function () use (&$queries) {
+            $queries++;
+        });
+        try {
+            $this->accounting->hardClosePeriod($ledger, '2026-01');
+            $this->fail('closed a period behind an open one');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('1901-01 before 2026-01', $e->getMessage());
+        }
+        $this->assertLessThan(50, $queries);
+        $this->assertSame(2, DB::table('accounting_periods')->where('ledger_id', $ledger->getKey())->count());
+    }
+
     public function test_a_month_nobody_posted_in_still_closes_in_order(): void
     {
         $this->freezeAt('2026-05-01 10:00:00');

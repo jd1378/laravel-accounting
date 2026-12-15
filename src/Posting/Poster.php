@@ -97,8 +97,13 @@ final class Poster
         return new EntryPreview($lines, self::pairOrRefuse($lines));
     }
 
-    /** @internal for reversal, revaluation and the year-end close; never call it from application code */
-    public function postSystem(Ledger $ledger, SystemEntry $entry): Entry
+    /**
+     * Reversal, revaluation and the year-end close: entries the package builds
+     * itself, without the draft and account checks of post(). Private, so no
+     * application code can post one; PeriodEnd reaches it like Holds reaches
+     * EntryDraft::forHold().
+     */
+    private function postSystem(Ledger $ledger, SystemEntry $entry): Entry
     {
         self::assertDescription($entry->description);
         Actor::assertStorable($entry->actor);
@@ -257,7 +262,7 @@ final class Poster
         $first = false;
         if (($number = $numbered()) === null && ! $inYear()->exists()) {
             // Read again once the lock is ours: a first posting that held it committed meanwhile.
-            $this->sequences->next($ledger, self::YEAR_LOCK, $fiscalYear);
+            $this->takeNumber($ledger, self::YEAR_LOCK, $fiscalYear);
             $number = $numbered();
             $first = ! $inYear()->exists();
         }
@@ -280,6 +285,12 @@ final class Poster
         }
 
         return [$series, true];
+    }
+
+    /** A number of the journal's own counters, which SequenceAllocator::next() refuses to application code. */
+    private function takeNumber(Ledger $ledger, string $series, string $scope): int
+    {
+        return \Closure::bind(fn () => $this->take($ledger, $series, $scope), $this->sequences, SequenceAllocator::class)();
     }
 
     /**
@@ -355,6 +366,7 @@ final class Poster
         // guard locks the period); MySQL would let an entry into a period
         // closed after the snapshot, and a stale never_negative check pass.
         AccountingDb::assertReadCommitted('Posting', ['mysql', 'mariadb']);
+        AccountingDb::assertForeignKeys();
         [$transfers, $ordinary] = $build($ledger);
         if ($transfers === []) {
             throw new InvalidEntry('An entry needs at least one transfer.');
@@ -392,7 +404,7 @@ final class Poster
         $fiscalYear = $calendar->fiscalYear($calendar->key($date));
         [$series, $first] = $this->seriesOfYear($ledger, $fiscalYear);
         if ($series !== null) {
-            $value = $this->sequences->next($ledger, $series, $fiscalYear);
+            $value = $this->takeNumber($ledger, $series, $fiscalYear);
             if ($first && $value !== 1) {
                 throw new InvalidEntry("Counter {$series}/{$fiscalYear} already issued ".($value - 1)." numbers to other documents; a fiscal year's entries are numbered from 1 in a series of their own (numbering.series).");
             }

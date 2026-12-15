@@ -35,6 +35,19 @@ final class AccountingDb
         }
     }
 
+    /**
+     * SQLite enforces foreign keys, among them the composite ones that keep
+     * a transfer's accounts and period in its ledger, only with the
+     * foreign_keys pragma on (Laravel's foreign_key_constraints option).
+     */
+    public static function assertForeignKeys(): void
+    {
+        $db = self::connection();
+        if ($db->getDriverName() === 'sqlite' && (int) $db->selectOne('PRAGMA foreign_keys')->foreign_keys !== 1) {
+            throw new LogicException('SQLite enforces the accounting foreign keys only with foreign_key_constraints on: enable it on the accounting connection.');
+        }
+    }
+
     /** The current isolation level, lower-case with spaces ('read committed'); null where it does not apply (SQLite). */
     public static function isolationLevel(): ?string
     {

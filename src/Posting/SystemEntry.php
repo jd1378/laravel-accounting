@@ -10,9 +10,9 @@ use Illuminate\Database\Eloquent\Model;
  * Internal: it skips the draft checks (account rules such as postable,
  * archived, party and the exchange account are not checked here; the
  * package builds the lines, and a revaluation or a year-end close must still
- * reach archived and exchange accounts), so application code must not
- * construct one or call Poster::postSystem(). The public API cannot reach
- * it: EntryDraft refuses the reserved source types.
+ * reach archived and exchange accounts). Only the package posts one:
+ * Poster::postSystem() is private, and EntryDraft refuses the reserved
+ * source types.
  *
  * @internal
  */

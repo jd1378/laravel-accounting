@@ -326,6 +326,10 @@ final class PeriodManager
         if (! config('accounting.periods.sequential_close', true)) {
             return;
         }
+        // An earlier row that blocks is refused before any gap gets a row: a
+        // stray entry dated far back (no books start) would otherwise make
+        // every close create a row per month since then under the ledger lock.
+        $this->refuseEarlier($ledger, $period, $blocking, $verb);
         // A month nobody posted in has no row yet; give every period between
         // the books' start (or first period) and this one a row, so an
         // earlier open month cannot be skipped by its absence.
@@ -336,6 +340,12 @@ final class PeriodManager
         if ($first < $period->starts_on->toDateString()) {
             $this->ensureRange($ledger, CarbonImmutable::parse($first, 'UTC'), $period->starts_on->subDay());
         }
+        $this->refuseEarlier($ledger, $period, $blocking, $verb);
+    }
+
+    /** @param  list<PeriodStatus>  $blocking */
+    private function refuseEarlier(Ledger $ledger, Period $period, array $blocking, string $verb): void
+    {
         // A row wholly before the books start holds nothing and can never
         // close (rows made before the start was set or moved later): skip it.
         $earlier = Period::query()
