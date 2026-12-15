@@ -16,6 +16,7 @@ class FiscalYearTest extends TestCase
 
     public function test_a_july_year_closes_on_june_30_and_its_last_period_after_that(): void
     {
+        $this->startBooksOn('2026-10-01');
         $this->freezeAt('2027-07-20 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-10-10'));
         $this->accounting->post($this->ledger, $this->sale('S2', 500, '2027-03-10'));

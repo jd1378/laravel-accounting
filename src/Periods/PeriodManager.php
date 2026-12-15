@@ -55,7 +55,7 @@ final class PeriodManager
         $day = $date->toDateString();
         // Accounting dates are calendar dates: compare Y-m-d strings, never
         // instants (the ledger, app and UTC timezones may all differ).
-        if ($locked->starts_on !== null && $day < $locked->starts_on->toDateString()) {
+        if ($day < $locked->starts_on->toDateString()) {
             throw new PeriodClosed("{$day} is before the books start ({$locked->starts_on->toDateString()}).");
         }
         if ($this->closedThrough($locked) > $day) {
@@ -67,13 +67,6 @@ final class PeriodManager
         }
 
         $key = $this->calendar->key($date);
-        // A period created behind a soft close would be open there: it would
-        // take no ordinary posting and, with sequential closing, block every
-        // later close until closed. Without it, a fixed-date adjustment (the
-        // year-end close, a revaluation) may need that row.
-        if ($behindSoftClose && config('accounting.periods.sequential_close', true) && ! Period::query()->where('ledger_id', $locked->getKey())->where('key', $key)->exists()) {
-            throw new PeriodClosed("{$day} is behind a soft close, in a period ({$key}) the books never had; date the adjustment in an existing period.");
-        }
         $period = $this->ensure($locked, $key);
         if ($period->isClosed() || ($period->isSoftClosed() && ! $adjustment)) {
             throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
@@ -91,7 +84,7 @@ final class PeriodManager
     /** Whether an entry (an adjustment when $adjustment) may be dated $day. */
     public function accepts(Ledger $ledger, string $day, bool $adjustment): bool
     {
-        return ($ledger->starts_on === null || $ledger->starts_on->toDateString() <= $day)
+        return $ledger->starts_on->toDateString() <= $day
             && ($adjustment ? $this->closedThrough($ledger) : $this->lockedThrough($ledger)) <= $day;
     }
 
@@ -108,7 +101,7 @@ final class PeriodManager
         if ($from->toDateString() > $to->toDateString()) {
             throw new InvalidArgumentException("Period range starts after it ends ({$from->toDateString()} > {$to->toDateString()}).");
         }
-        $first = max($from->toDateString(), $ledger->starts_on?->toDateString() ?? '', $this->lockedThrough($ledger));
+        $first = max($from->toDateString(), $ledger->starts_on->toDateString(), $this->lockedThrough($ledger));
         if ($first > $to->toDateString()) {
             return;
         }
@@ -307,7 +300,7 @@ final class PeriodManager
     /** A period wholly before the books start holds nothing to close, and its row would block later closes. */
     private function assertAfterStart(Ledger $ledger, string $key): void
     {
-        if ($ledger->starts_on !== null && $this->calendar->bounds($key)[1]->toDateString() <= $ledger->starts_on->toDateString()) {
+        if ($this->calendar->bounds($key)[1]->toDateString() <= $ledger->starts_on->toDateString()) {
             throw new PeriodNotClosable("Period {$key} is before the books start ({$ledger->starts_on->toDateString()}).");
         }
     }
@@ -326,17 +319,12 @@ final class PeriodManager
         if (! config('accounting.periods.sequential_close', true)) {
             return;
         }
-        // An earlier row that blocks is refused before any gap gets a row: a
-        // stray entry dated far back (no books start) would otherwise make
-        // every close create a row per month since then under the ledger lock.
+        // An earlier row that blocks is refused before any gap gets a row.
         $this->refuseEarlier($ledger, $period, $blocking, $verb);
         // A month nobody posted in has no row yet; give every period between
-        // the books' start (or first period) and this one a row, so an
-        // earlier open month cannot be skipped by its absence.
-        $first = substr((string) Period::query()->where('ledger_id', $ledger->getKey())->min('starts_on'), 0, 10);
-        if ($ledger->starts_on !== null && $ledger->starts_on->toDateString() < $first) {
-            $first = $ledger->starts_on->toDateString();
-        }
+        // the books' start and this one a row, so an earlier open month
+        // cannot be skipped by its absence.
+        $first = $ledger->starts_on->toDateString();
         if ($first < $period->starts_on->toDateString()) {
             $this->ensureRange($ledger, CarbonImmutable::parse($first, 'UTC'), $period->starts_on->subDay());
         }
@@ -352,7 +340,7 @@ final class PeriodManager
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $blocking))
             ->where('starts_on', '<', $period->starts_on->toDateString())
-            ->when($ledger->starts_on !== null, fn ($q) => $q->where('ends_before', '>', $ledger->starts_on->toDateString()))
+            ->where('ends_before', '>', $ledger->starts_on->toDateString())
             ->orderBy('starts_on')
             ->value('key');
         if ($earlier !== null) {

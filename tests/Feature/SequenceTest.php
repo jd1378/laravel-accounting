@@ -10,6 +10,7 @@ class SequenceTest extends TestCase
 {
     public function test_entry_numbers_restart_each_fiscal_year(): void
     {
+        $this->startBooksOn('2025-12-01');
         $a = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));
         $b = $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-02'));
         $c = $this->accounting->post($this->ledger, $this->sale('S3', 100, '2025-12-31'));
@@ -85,6 +86,7 @@ class SequenceTest extends TestCase
 
     public function test_a_fiscal_year_keeps_the_series_it_started_with(): void
     {
+        $this->startBooksOn('2025-12-01');
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));
         config(['accounting.numbering.series' => 'GL']);
         $this->assertSame('GL-2026-000001', $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-02'))->number);
@@ -107,6 +109,7 @@ class SequenceTest extends TestCase
 
     public function test_a_fiscal_year_keeps_whether_it_is_numbered(): void
     {
+        $this->startBooksOn('2024-12-01');
         config(['accounting.numbering.enabled' => false]);
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2024-12-30'));
         config(['accounting.numbering.enabled' => true]);
@@ -189,6 +192,7 @@ class SequenceTest extends TestCase
 
     public function test_a_years_first_posting_takes_the_lock_every_setting_shares(): void
     {
+        $this->startBooksOn('2025-12-01');
         $lock = fn (string $year) => DB::table('accounting_sequences')->where('series', \Jd1378\Accounting\Posting\Poster::YEAR_LOCK)->where('scope', $year)->value('next_value');
         config(['accounting.numbering.enabled' => false]);
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));

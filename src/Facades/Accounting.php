@@ -6,7 +6,7 @@ use Illuminate\Support\Facades\Facade;
 
 /**
  * @method static \Jd1378\Accounting\Models\Currency defineCurrency(string $code, int $decimals, ?string $name = null)
- * @method static \Jd1378\Accounting\Models\Ledger createLedger(string $name, string $baseCurrency, string $timezone = 'UTC', ?\Illuminate\Database\Eloquent\Model $owner = null, \DateTimeInterface|string|null $startsOn = null)
+ * @method static \Jd1378\Accounting\Models\Ledger createLedger(string $name, string $baseCurrency, \DateTimeInterface|string $startsOn, string $timezone = 'UTC', ?\Illuminate\Database\Eloquent\Model $owner = null)
  * @method static void seedChart(\Jd1378\Accounting\Models\Ledger $ledger, array $chart)
  * @method static \Jd1378\Accounting\Models\Entry post(\Jd1378\Accounting\Models\Ledger $ledger, \Jd1378\Accounting\Posting\EntryDraft $draft)
  * @method static \Jd1378\Accounting\Posting\EntryPreview preview(\Jd1378\Accounting\Models\Ledger $ledger, \Jd1378\Accounting\Posting\EntryDraft $draft)

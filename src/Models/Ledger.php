@@ -16,7 +16,7 @@ use Jd1378\Accounting\Support\AccountingDb;
  * @property string $name
  * @property string $base_currency the currency the books balance in (IAS 21 "functional currency")
  * @property string $timezone
- * @property CarbonImmutable|null $starts_on
+ * @property CarbonImmutable $starts_on the books start: no entry is dated before it
  */
 class Ledger extends Model
 {

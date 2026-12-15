@@ -161,28 +161,18 @@ class PeriodCloseTest extends TestCase
         $this->assertSame('2026-02-01', substr((string) DB::table('accounting_periods')->where('id', $period->getKey())->value('starts_on'), 0, 10));
     }
 
-    public function test_a_stray_entry_dated_far_back_does_not_make_a_close_create_a_row_per_month(): void
+    public function test_no_entry_is_dated_before_the_books_start(): void
     {
-        $ledger = $this->accounting->createLedger('No start', 'USD');
+        $ledger = $this->accounting->createLedger('Started', 'USD', '2026-01-01');
         $this->accounting->seedChart($ledger, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
         ]);
-        $this->accounting->post($ledger, $this->sale('old', 100, '1901-01-10'));
-        $this->accounting->post($ledger, $this->sale('S1', 100, '2026-01-10'));
 
-        $queries = 0;
-        DB::listen(function () use (&$queries) {
-            $queries++;
-        });
-        try {
-            $this->accounting->hardClosePeriod($ledger, '2026-01');
-            $this->fail('closed a period behind an open one');
-        } catch (PeriodNotClosable $e) {
-            $this->assertStringContainsString('1901-01 before 2026-01', $e->getMessage());
-        }
-        $this->assertLessThan(50, $queries);
-        $this->assertSame(2, DB::table('accounting_periods')->where('ledger_id', $ledger->getKey())->count());
+        // A typo for 2026 cannot open a period decades back that every later close would have to close first.
+        $this->expectException(PeriodClosed::class);
+        $this->expectExceptionMessage('before the books start');
+        $this->accounting->post($ledger, $this->sale('old', 100, '1901-01-10'));
     }
 
     public function test_a_month_nobody_posted_in_still_closes_in_order(): void
@@ -202,28 +192,6 @@ class PeriodCloseTest extends TestCase
         $this->accounting->hardClosePeriod($this->ledger, '2026-02');
         $this->accounting->hardClosePeriod($this->ledger, '2026-03');
         $this->assertSame(300, $this->bal('1100'));
-    }
-
-    public function test_an_adjustment_cannot_create_an_open_period_behind_a_soft_close(): void
-    {
-        $this->freezeAt('2026-04-15 10:00:00');
-        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
-        $this->accounting->softClosePeriod($this->ledger, '2026-03');
-
-        try {
-            $this->accounting->post($this->ledger, EntryDraft::forRef('adj', 'x', 'accrue', '2019-01-15', 'Old accrual')
-                ->increase('5000', 100)->increase('2300', 100)->asAdjustingEntry());
-            $this->fail('created an open period behind a soft close');
-        } catch (PeriodClosed $e) {
-            $this->assertStringContainsString('never had', $e->getMessage());
-        }
-        $this->assertSame(['2026-03'], $this->ledger->periods()->pluck('key')->all());
-
-        // An existing period behind the soft close still takes adjustments, and the next close is not blocked.
-        $this->accounting->post($this->ledger, EntryDraft::forRef('adj', 'y', 'accrue', '2026-03-31', 'Accrual')
-            ->increase('5000', 100)->increase('2300', 100)->asAdjustingEntry());
-        $this->accounting->hardClosePeriod($this->ledger, '2026-03');
-        $this->assertSame(1, $this->ledger->periods()->where('status', 'closed')->count());
     }
 
     public function test_prepared_periods_skip_closed_history_and_refuse_a_reversed_range(): void
@@ -249,6 +217,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_only_an_open_period_can_be_deleted(): void
     {
+        $this->startBooksOn('2026-02-01');
         $period = $this->accounting->softClosePeriod($this->ledger, '2026-02');
 
         $this->expectException(ImmutableRecord::class);
@@ -257,6 +226,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_a_reopened_period_keeps_its_close_record_and_cannot_be_deleted(): void
     {
+        $this->startBooksOn('2026-02-01');
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
         $period = $this->accounting->reopenPeriod($this->ledger, '2026-02');
 
@@ -421,7 +391,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_rows_left_before_a_moved_start_do_not_block_closes(): void
     {
-        $ledger = $this->accounting->createLedger('Moved start', 'USD');
+        $ledger = $this->accounting->createLedger('Moved start', 'USD', '2026-01-01');
         $this->accounting->preparePeriods($ledger, new \DateTimeImmutable('2025-01-01'), new \DateTimeImmutable('2026-02-28'));
         $ledger->update(['starts_on' => '2026-01-01']);     // allowed: nothing is posted yet
 
@@ -486,19 +456,20 @@ class PeriodCloseTest extends TestCase
 
         try {
             $this->accounting->reopenPeriod($this->ledger, '2025-06');
-            $this->fail('reopened a month behind a hard close');
+            $this->fail('reopened a month before the books start');
         } catch (PeriodNotClosable $e) {
-            $this->assertStringContainsString('behind a hard close', $e->getMessage());
+            $this->assertStringContainsString('before the books start', $e->getMessage());
         }
 
         $this->assertFalse($this->ledger->periods()->where('key', '2025-06')->exists());
         $this->assertSame('2026-02', $this->accounting->hardClosePeriod($this->ledger, '2026-02')->key);
     }
 
-    public function test_reopening_a_month_with_no_row_reopens_the_later_soft_closes(): void
+    public function test_reopening_an_idle_month_reopens_the_later_soft_closes(): void
     {
         $this->freezeAt('2026-04-15 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
+        $this->accounting->softClosePeriod($this->ledger, '2026-01');
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
         $this->accounting->softClosePeriod($this->ledger, '2026-03');
 
@@ -511,6 +482,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_no_period_past_a_year_end_closes_before_that_year_is_closed(): void
     {
+        $this->startBooksOn('2025-12-01');
         config(['accounting.periods.sequential_close' => false]);
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-10'));
 

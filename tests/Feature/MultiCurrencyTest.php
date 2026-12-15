@@ -345,6 +345,7 @@ class MultiCurrencyTest extends TestCase
 
     public function test_base_reads_do_not_add_up_units_of_different_currencies(): void
     {
+        $this->startBooksOn('2026-02-01');
         // Each currency's units fit 64 bits; their meaningless sum does not.
         foreach (['USDT', 'EUR'] as $i => $currency) {
             foreach (['2026-02-10', '2026-03-10'] as $j => $date) {
@@ -409,6 +410,7 @@ class MultiCurrencyTest extends TestCase
 
     public function test_a_redo_after_reversing_a_revaluation_in_a_soft_closed_month(): void
     {
+        $this->startBooksOn('2026-03-01');
         $this->freezeAt('2026-04-10 10:00:00');
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
         $this->accounting->softClosePeriod($this->ledger, '2026-03');

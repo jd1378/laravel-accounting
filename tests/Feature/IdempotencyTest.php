@@ -180,7 +180,7 @@ class IdempotencyTest extends TestCase
     public function test_ledger_chart_and_currency_text_that_is_not_utf8_is_refused(): void
     {
         foreach ([
-            'ledger name' => fn () => $this->accounting->createLedger("Books \xFF", 'USD'),
+            'ledger name' => fn () => $this->accounting->createLedger("Books \xFF", 'USD', '2026-01-01'),
             'account code' => fn () => $this->accounting->seedChart($this->ledger, [['code' => "11\xFF", 'name' => 'x', 'type' => 'asset']]),
             'account name' => fn () => $this->accounting->seedChart($this->ledger, [['code' => '1190', 'name' => "x\xFF", 'type' => 'asset']]),
             'currency name' => fn () => $this->accounting->defineCurrency('XYZ', 2, "X\xFF"),
@@ -227,7 +227,7 @@ class IdempotencyTest extends TestCase
 
     public function test_an_account_model_of_another_ledger_is_refused(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
         $draft = EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')->increase($other->account('1100'), 500)->increase('4000', 500);
 

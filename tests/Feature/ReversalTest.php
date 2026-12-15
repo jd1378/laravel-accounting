@@ -79,7 +79,7 @@ class ReversalTest extends TestCase
     {
         // 21:00 UTC on the 14th is 00:30 on the 15th in Tehran.
         $this->freezeAt('2026-03-14 21:00:00');
-        $tehran = $this->accounting->createLedger('Tehran books', 'USD', 'Asia/Tehran');
+        $tehran = $this->accounting->createLedger('Tehran books', 'USD', '2026-01-01', 'Asia/Tehran');
         $this->accounting->seedChart($tehran, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],

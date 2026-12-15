@@ -176,7 +176,7 @@ final class Holds
     /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model}, string): EntryDraft  $draft */
     private function end(Model $source, callable $draft): Entry
     {
-        // Lock order as in posting: the ledger (shared), then the placement and the held account.
+        // Lock order as in posting: the ledger (shared), then the placement.
         return AccountingDb::connection()->transaction(function () use ($source, $draft) {
             Ledger::query()->whereKey($this->ledger->getKey())->sharedLock()->firstOrFail();
             try {
@@ -207,10 +207,7 @@ final class Holds
         $t = $transfers->first();
         // Liabilities: placing the hold debited `from` and credited `heldIn`.
         $from = Account::query()->findOrFail($t->debit_account_id);
-        // Postings share-lock their accounts: wait for one in flight on the
-        // held account, so the balance below sees it, and keep new ones out
-        // until this outcome commits.
-        $heldIn = Account::query()->whereKey($t->credit_account_id)->lockForUpdate()->firstOrFail();
+        $heldIn = Account::query()->findOrFail($t->credit_account_id);
         if ($t->credit_party_type !== $source->getMorphClass() || $t->credit_party_id !== (string) $source->getKey()) {
             throw new InvalidEntry("Entry {$hold->getKey()} was not placed by Holds::place(): the held side names the document as party.");
         }

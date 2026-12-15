@@ -156,7 +156,7 @@ class InvariantsTest extends TestCase
         if (self::usingPgsql()) {
             $this->markTestSkipped('PostgreSQL refuses a cross-ledger reversal itself.');
         }
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
         ]);
@@ -251,7 +251,7 @@ class InvariantsTest extends TestCase
 
     public function test_rows_stay_in_their_ledger_on_every_driver(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false]]);
         $theirPeriod = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($other, '2026-03');
 
@@ -262,6 +262,14 @@ class InvariantsTest extends TestCase
                 'created_at' => now()]),
             'parent in another ledger' => fn () => DB::table('accounting_accounts')->insert(['id' => (string) \Illuminate\Support\Str::ulid(),
                 'ledger_id' => $this->ledger->getKey(), 'code' => '1999', 'name' => 'x', 'type' => 'asset', 'parent_id' => $other->account('1000')->getKey()]),
+            'reversal of a reversal' => function () {
+                $original = $this->accounting->post($this->ledger, $this->sale('S1'));
+                $reversal = $this->accounting->reverse($original, 'typo');
+                DB::table('accounting_entries')->insert(['id' => (string) \Illuminate\Support\Str::ulid(),
+                    'ledger_id' => $this->ledger->getKey(), 'period_id' => $reversal->period_id, 'entry_date' => '2026-03-10', 'description' => 'x',
+                    'source_type' => 'raw', 'source_id' => '2', 'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1,
+                    'reverses_entry_id' => $reversal->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
+            },
             'balance lock in an undefined currency' => fn () => DB::table('accounting_balance_locks')->insert([
                 'account_id' => $this->ledger->account('1100')->getKey(), 'currency' => 'QQQ', 'party_key' => '', 'version' => 0]),
         ] as $what => $write) {

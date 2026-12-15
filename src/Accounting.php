@@ -60,13 +60,15 @@ final class Accounting
     /**
      * @param  string  $baseCurrency  the currency the books balance and report in
      *                                (IAS 21 "functional currency"); define it first
+     * @param  DateTimeInterface|string  $startsOn  the books start (Y-m-d): no entry is dated
+     *                                              before it, and closes never reach behind it
      */
     public function createLedger(
         string $name,
         string $baseCurrency,
+        DateTimeInterface|string $startsOn,
         string $timezone = 'UTC',
         ?Model $owner = null,
-        DateTimeInterface|string|null $startsOn = null,
     ): Ledger {
         $this->currencies->decimals($baseCurrency);
         if (! in_array($timezone, timezone_identifiers_list(), true)) {
@@ -87,7 +89,7 @@ final class Accounting
             'timezone' => $timezone,
             'owner_type' => $owner?->getMorphClass(),
             'owner_id' => $owner === null ? null : (string) $owner->getKey(),
-            'starts_on' => $startsOn === null ? null : Dates::ymd($startsOn),
+            'starts_on' => Dates::ymd($startsOn),
         ]);
     }
 

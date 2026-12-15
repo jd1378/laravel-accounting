@@ -224,7 +224,7 @@ BEGIN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
   SELECT starts_on INTO l FROM accounting_ledgers WHERE id = NEW.ledger_id FOR SHARE;
-  IF l.starts_on IS NOT NULL AND NEW.entry_date < l.starts_on THEN
+  IF NEW.entry_date < l.starts_on THEN
     RAISE EXCEPTION 'accounting: entry date % is before the books start (%)', NEW.entry_date, l.starts_on;
   END IF;
 

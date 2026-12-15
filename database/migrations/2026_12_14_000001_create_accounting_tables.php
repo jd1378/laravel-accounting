@@ -61,7 +61,7 @@ return new class extends Migration
             $t->string('base_currency', 10);
             $t->string('timezone', 64);
             // Nothing may be posted before this date (books start).
-            $t->date('starts_on')->nullable();
+            $t->date('starts_on');
             $t->timestamps();
 
             $t->foreign('base_currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
@@ -106,9 +106,8 @@ return new class extends Migration
             $t->unique(['ledger_id', 'id']); // target of transfers' account FKs
             $t->index(['ledger_id', 'type']);
             $t->foreign('fixed_currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
-        });
-        // Self-references go in a second statement: the primary key must exist first.
-        $schema->table('accounting_accounts', function (Blueprint $t) {
+            // Declared with the table: SQLite cannot add a foreign key later,
+            // and older Laravel versions silently skip it there.
             $t->foreign(['ledger_id', 'parent_id'], 'accounting_accounts_parent_fk')
                 ->references(['ledger_id', 'id'])->on('accounting_accounts')->restrictOnDelete();
         });
@@ -184,8 +183,7 @@ return new class extends Migration
             $t->index('period_id');                        // close certificates, roll-forward checks
             $t->foreign(['period_id', 'ledger_id'], 'accounting_entries_period_fk')
                 ->references(['id', 'ledger_id'])->on('accounting_periods')->restrictOnDelete();
-        });
-        $schema->table('accounting_entries', function (Blueprint $t) {
+            // With the table, as for the accounts' parent key.
             $t->foreign(['reverses_entry_id', 'reversed_is_reversal'], 'accounting_entries_reverses_fk')
                 ->references(['id', 'is_reversal'])->on('accounting_entries')->restrictOnDelete();
         });

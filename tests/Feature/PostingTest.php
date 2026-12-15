@@ -209,7 +209,7 @@ class PostingTest extends TestCase
 
     public function test_ledgers_are_isolated(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
@@ -297,7 +297,7 @@ class PostingTest extends TestCase
     public function test_a_ledger_needs_a_saved_owner_and_a_real_start_date(): void
     {
         foreach ([
-            fn () => $this->accounting->createLedger('x', 'USD', owner: new \Jd1378\Accounting\Tests\Fixtures\Customer(['name' => 'x'])),
+            fn () => $this->accounting->createLedger('x', 'USD', '2026-01-01', owner: new \Jd1378\Accounting\Tests\Fixtures\Customer(['name' => 'x'])),
             fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-02-30'),
             fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-12-14T23:00:00-05:00'),
         ] as $create) {
@@ -386,7 +386,7 @@ class PostingTest extends TestCase
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
             ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
         ];
-        $ledger = $this->accounting->createLedger('Tenant', 'USD');
+        $ledger = $this->accounting->createLedger('Tenant', 'USD', '2026-01-01');
         $this->accounting->seedChart($ledger, $chart);
         $this->accounting->post($ledger, $this->sale('S1', 100, '2026-01-10'));
         $this->accounting->hardClosePeriod($ledger, '2026-01');
@@ -409,7 +409,7 @@ class PostingTest extends TestCase
         $this->assertSame(0, DB::table('accounting_balance_locks')->whereIn('account_id', $accounts)->count());
         $this->assertSame(0, DB::table('accounting_period_balances')->whereIn('period_id', $periods)->count());
 
-        $again = $this->accounting->createLedger('Tenant', 'USD');
+        $again = $this->accounting->createLedger('Tenant', 'USD', '2026-01-01');
         $this->accounting->seedChart($again, $chart);
         $this->assertSame(0, $this->accounting->baseBalance($again->account('1100')));
         $this->assertSame(1, DB::transaction(fn () => $this->accounting->nextNumber($again, 'INV', '2026')));

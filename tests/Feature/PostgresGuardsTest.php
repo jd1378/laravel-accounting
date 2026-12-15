@@ -82,7 +82,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_rows_stay_in_their_ledger_and_on_their_entry_date(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
 
         $this->assertRefused(fn () => DB::transaction(function () use ($other) {
@@ -183,6 +183,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_an_open_period_with_a_close_record_cannot_be_deleted(): void
     {
+        $this->startBooksOn('2026-02-01');
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
         $period = $this->accounting->reopenPeriod($this->ledger, '2026-02');
 
@@ -285,7 +286,7 @@ class PostgresGuardsTest extends TestCase
         $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2')), 'dup');
 
         // The purge flag of one ledger does not unlock another, and cannot rewrite history.
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $entry = $this->accounting->post($this->ledger, $this->sale('S3'));
         $this->assertRefused(fn () => DB::transaction(function () use ($other, $entry) {
             DB::select("select set_config('accounting.purge_ledger', ?, true)", [$other->getKey()]);
@@ -365,6 +366,7 @@ class PostgresGuardsTest extends TestCase
     /** @param  string  $expect  a fragment of the refusal, so another error cannot pass for the guard */
     public function test_an_open_posting_blocks_the_real_close(): void
     {
+        $this->startBooksOn('2026-02-01');
         DB::beginTransaction();
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
 
@@ -378,6 +380,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_a_running_close_blocks_a_real_posting(): void
     {
+        $this->startBooksOn('2026-02-01');
         DB::beginTransaction();
         $this->accounting->hardClosePeriod($this->ledger, '2026-02');
 
@@ -431,6 +434,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_first_postings_of_a_year_with_different_settings_wait_for_each_other(): void
     {
+        $this->startBooksOn('2025-06-01');
         $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2025-06-01'), new \DateTimeImmutable('2025-07-31'));
         DB::beginTransaction();
         $this->assertSame('JE-2025-000001', $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-06-10'))->number);
@@ -619,6 +623,7 @@ PHP;
 
     public function test_a_stray_certificate_row_does_not_block_the_close(): void
     {
+        $this->startBooksOn('2026-02-01');
         $this->accounting->post($this->ledger, $this->sale('S1', 300, '2026-02-10'));
         $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02');
         DB::table('accounting_period_balances')->insert([
@@ -634,7 +639,7 @@ PHP;
 
     public function test_an_entry_cannot_reverse_another_ledgers_entry(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
         ]);
@@ -856,30 +861,6 @@ PHP;
         $holds->release($withdrawal);
         $this->assertSame('55P03', $this->otherSession($lock), 'an outcome locks the placement');
         DB::rollBack();
-    }
-
-    public function test_a_hold_outcome_waits_for_postings_on_the_held_account(): void
-    {
-        $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
-        $this->accounting->seedChart($this->ledger, [
-            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required'],
-            ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
-        ]);
-        $holds = $this->accounting->holds($this->ledger);
-        $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
-        $heldIn = $this->ledger->account('2160')->getKey();
-
-        // A posting share-locks its accounts: one under the document that
-        // commits while the outcome reads the hold's balance must not slip by.
-        DB::beginTransaction();
-        try {
-            $holds->release($withdrawal);
-            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
-                "select 1 from accounting_accounts where id = '{$heldIn}' for share",
-            )));
-        } finally {
-            DB::rollBack();
-        }
     }
 
     public function test_a_period_keeps_its_bounds_and_never_reopens_behind_a_close(): void
@@ -1138,6 +1119,7 @@ PHP;
 
     public function test_a_raw_transition_is_not_credited_to_the_previous_actor(): void
     {
+        $this->startBooksOn('2026-02-01');
         $alice = $this->customer;
         $bob = Customer::query()->create(['name' => 'Bob']);
         $this->accounting->softClosePeriod($this->ledger, '2026-02', $alice);

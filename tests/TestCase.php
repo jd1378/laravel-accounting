@@ -87,7 +87,7 @@ abstract class TestCase extends Orchestra
         $this->accounting->defineCurrency('USD', 2);
         $this->accounting->defineCurrency('USDT', 6);
         $this->accounting->defineCurrency('EUR', 2);
-        $this->ledger = $this->accounting->createLedger('Test books', 'USD', 'UTC');
+        $this->ledger = $this->accounting->createLedger('Test books', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($this->ledger, [
             ['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false],
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset', 'parent' => '1000'],
@@ -103,6 +103,13 @@ abstract class TestCase extends Orchestra
 
     protected function tearDown(): void
     {
+        // A test that failed inside DB::beginTransaction() would otherwise
+        // leave its locks held, and the next migrate:fresh would wait forever.
+        if (isset($this->app)) {
+            while (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
+        }
         Carbon::setTestNow();
         CarbonImmutable::setTestNow();
         parent::tearDown();
@@ -111,6 +118,13 @@ abstract class TestCase extends Orchestra
     protected static function usingPgsql(): bool
     {
         return getenv('ACCOUNTING_TEST_DB') === 'pgsql';
+    }
+
+    /** Move the test ledger's books start; allowed while it has no entries. */
+    protected function startBooksOn(string $day): void
+    {
+        $this->ledger->update(['starts_on' => $day]);
+        $this->ledger->refresh();
     }
 
     protected function freezeAt(string $now): void

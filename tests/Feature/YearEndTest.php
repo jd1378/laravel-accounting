@@ -19,6 +19,7 @@ class YearEndTest extends TestCase
 
     public function test_soft_close_allows_only_adjusting_entries(): void
     {
+        $this->startBooksOn('2026-02-01');
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
 
         try {
@@ -56,6 +57,7 @@ class YearEndTest extends TestCase
 
     public function test_reversal_dating_and_adjustments(): void
     {
+        $this->startBooksOn('2026-02-01');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
         $this->assertSame('2026-03-15', $this->accounting->reverse($sale, 'refund')->entry_date->toDateString());
@@ -68,6 +70,7 @@ class YearEndTest extends TestCase
 
     public function test_closing_a_year_moves_profit_into_retained_earnings(): void
     {
+        $this->startBooksOn('2025-06-01');
         $this->freezeAt('2026-01-15 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 10_000, '2025-06-10'));
         $this->accounting->post($this->ledger, $this->expense('rent', 3_000, '2025-07-01'));
@@ -96,6 +99,7 @@ class YearEndTest extends TestCase
 
     public function test_years_close_in_order_and_are_never_reversed(): void
     {
+        $this->startBooksOn('2025-06-01');
         $this->freezeAt('2027-01-15 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-10'));
         $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-06-10'));
@@ -116,6 +120,7 @@ class YearEndTest extends TestCase
 
     public function test_a_year_with_nothing_to_close_does_not_block_the_next(): void
     {
+        $this->startBooksOn('2025-06-01');
         $this->freezeAt('2027-01-15 10:00:00');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-02'));
         $this->accounting->reverse($sale, 'cancelled');
@@ -150,6 +155,7 @@ class YearEndTest extends TestCase
 
     public function test_soft_close_and_reopen_record_who_did_them(): void
     {
+        $this->startBooksOn('2026-02-01');
         $this->accounting->softClosePeriod($this->ledger, '2026-02', $this->customer);
         $period = $this->ledger->periods()->where('key', '2026-02')->first();
         $this->assertSame((string) $this->customer->getKey(), $period->soft_closed_by_id);
@@ -179,6 +185,7 @@ class YearEndTest extends TestCase
 
     public function test_offsetting_years_still_close_in_order(): void
     {
+        $this->startBooksOn('2024-05-01');
         $this->freezeAt('2027-01-15 10:00:00');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2024-05-01'));
         $this->accounting->reverse($sale, 'returned', null, '2025-03-01');
@@ -197,6 +204,7 @@ class YearEndTest extends TestCase
 
     public function test_a_hard_close_out_of_order_checks_every_year_it_covers(): void
     {
+        $this->startBooksOn('2024-05-01');
         config(['accounting.periods.sequential_close' => false]);
         $this->freezeAt('2026-01-15 10:00:00');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2024-05-01'));
@@ -230,6 +238,7 @@ class YearEndTest extends TestCase
 
     public function test_the_last_period_of_a_year_closes_only_after_the_year_end_close(): void
     {
+        $this->startBooksOn('2025-12-01');
         $this->freezeAt('2026-01-15 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-12-10'));
 

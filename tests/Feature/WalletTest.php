@@ -255,7 +255,7 @@ class WalletTest extends TestCase
 
     public function test_a_hold_refuses_accounts_of_another_ledger(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
         $this->accounting->seedChart($other, [['code' => '2150', 'name' => 'Balances', 'type' => 'liability', 'parties' => 'required']]);
         $this->deposit('1', 100_000000);
 
