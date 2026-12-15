@@ -20,8 +20,9 @@ return [
 
     /*
     | The period calendar. Must implement Periods\PeriodCalendar.
-    | MonthlyCalendar: Gregorian months, fiscal year starting at
-    | `fiscal_year_start_month`. JalaliMonthlyCalendar: Persian months (ext-intl).
+    | MonthlyCalendar: Gregorian months. JalaliMonthlyCalendar: Persian months
+    | (ext-intl). Both start the fiscal year at `fiscal_year_start_month`
+    | (1 = January or Farvardin); a custom calendar is built by the container.
     */
     'calendar' => MonthlyCalendar::class,
     'fiscal_year_start_month' => 1,

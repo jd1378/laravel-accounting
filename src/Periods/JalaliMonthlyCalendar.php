@@ -8,14 +8,18 @@ use InvalidArgumentException;
 use RuntimeException;
 
 /**
- * Persian (Solar Hijri) months via ICU; the fiscal year starts on 1 Farvardin.
- * Keys look like "1405-09". Bounds are Gregorian dates, so the database
- * never needs to know the Persian calendar.
+ * Persian (Solar Hijri) months via ICU. Keys look like "1405-09". Bounds are
+ * Gregorian dates, so the database never needs to know the Persian calendar.
+ * The fiscal year is named after the Persian year it starts in: with a start
+ * month of 7 (Mehr), 1405-07 .. 1406-06 is fiscal year "1405".
  */
 final class JalaliMonthlyCalendar implements PeriodCalendar
 {
-    public function __construct()
+    public function __construct(private readonly int $fiscalYearStartMonth = 1)
     {
+        if ($fiscalYearStartMonth < 1 || $fiscalYearStartMonth > 12) {
+            throw new InvalidArgumentException('fiscal_year_start_month must be 1..12');
+        }
         if (! class_exists(IntlCalendar::class)) {
             throw new RuntimeException('JalaliMonthlyCalendar needs ext-intl.');
         }
@@ -41,7 +45,9 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
 
     public function fiscalYear(string $key): string
     {
-        return sprintf('%04d', $this->parse($key)[0]);
+        [$y, $m] = $this->parse($key);
+
+        return sprintf('%04d', $m >= $this->fiscalYearStartMonth ? $y : $y - 1);
     }
 
     public function fiscalYearBounds(string $fiscalYear): array
@@ -50,7 +56,9 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
             throw new InvalidArgumentException("Not a fiscal year: {$fiscalYear}");
         }
 
-        return [$this->gregorian((int) $fiscalYear, 1), $this->gregorian((int) $fiscalYear + 1, 1)];
+        $start = $this->fiscalYearStartMonth;
+
+        return [$this->gregorian((int) $fiscalYear, $start), $this->gregorian((int) $fiscalYear + 1, $start)];
     }
 
     private function gregorian(int $year, int $month): CarbonImmutable

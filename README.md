@@ -106,7 +106,14 @@ There is no `debit()` / `credit()`: one way to write leaves one way to be wrong,
 
 Source, party and actor types are stored as morph class strings. Set up your morph map (`Relation::enforceMorphMap()`) before the first posting and never change an alias afterwards: a changed alias is a different idempotency key (a retry would post twice) and a different party. `preview()` checks the draft, its accounts and `max_line_amount`: the period, `never_negative` balances and an existing entry under the same key are checked by `post()`.
 
-A `DateTimeInterface` date counts by its own wall date, in its own timezone: convert it to the ledger's timezone first (or pass a `Y-m-d` string).
+A `DateTimeInterface` date counts by its own wall date, in its own timezone: convert it to the ledger's timezone first (or pass a `Y-m-d` string). Near midnight this decides the period, and on the first or last day of a year the fiscal year. A sale at 01:00 on 1 Farvardin in Tehran is still 29 Esfand in UTC, so a UTC timestamp would book it in the previous year:
+
+```php
+$ledger = Accounting::createLedger('Shop', 'IRR', 'Asia/Tehran');
+$date = $order->paid_at->setTimezone($ledger->timezone);   // not the UTC instant
+```
+
+Leave the date out to use today in the ledger's timezone.
 
 Run posting transactions under **READ COMMITTED** (the PostgreSQL default). Retry the whole transaction on `DeadlockException` (also a serialization failure under REPEATABLE READ, or two transactions that each post several entries touching the same `never_negative` balances in opposite order), or on a `UniqueConstraintViolationException` raised under REPEATABLE READ. Soft close, reopen, hard close, revaluation, the year-end close, ending a hold, reversing a hold's placement and reversing a revaluation refuse to run under any other level. **On MySQL and MariaDB**, which default to REPEATABLE READ, set the accounting connection to READ COMMITTED (`'isolation_level' => 'READ COMMITTED'` in its `config/database.php` entry); closes and postings that decrease a `never_negative` balance refuse to run otherwise, because there a stale snapshot would pass silently. See ARCHITECTURE.md.
 
@@ -229,9 +236,12 @@ A write that bypasses the package and breaks a row rule fails with a `QueryExcep
 'calendar' => \Jd1378\Accounting\Periods\MonthlyCalendar::class,
 'fiscal_year_start_month' => 7,   // FY "2026" = 2026-07 .. 2027-06
 
-// or Persian months, FY from 1 Farvardin, keys like "1405-01"
+// or Persian months, keys like "1405-01"
 'calendar' => \Jd1378\Accounting\Periods\JalaliMonthlyCalendar::class,
+'fiscal_year_start_month' => 1,   // FY "1405" from 1 Farvardin; 7 makes FY "1405" = 1405-07 .. 1406-06
 ```
+
+A fiscal year is named after the year it starts in. `JalaliMonthlyCalendar` takes its dates from ICU (`ext-intl`); the tests compare it with the official (astronomical) calendar for 1300 to 1500, so run them on the server's PHP build. Ledger dates and the database stay Gregorian.
 
 Pick the calendar before the first posting and never change it: period rows store the bounds it computed.
 

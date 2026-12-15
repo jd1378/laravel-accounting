@@ -41,6 +41,66 @@ class CalendarTest extends TestCase
         $this->assertSame('1405', $cal->fiscalYear('1405-01'));
     }
 
+    /**
+     * ICU's Persian calendar against Borkowski's algorithm (the one jalaali-js
+     * uses, matching the official astronomical calendar): every Nowruz and
+     * month start from 1300 to 1500. Fails on an ICU build with bad data.
+     */
+    public function test_jalali_matches_the_reference_calendar(): void
+    {
+        $cal = $this->jalali();
+        for ($jy = 1300; $jy <= 1500; $jy++) {
+            $day = self::nowruz($jy);
+            $this->assertSame([$day->toDateString(), self::nowruz($jy + 1)->toDateString()],
+                array_map(fn ($d) => $d->toDateString(), $cal->fiscalYearBounds((string) $jy)), "year {$jy}");
+            for ($m = 1; $m <= 12; $m++) {
+                $key = sprintf('%04d-%02d', $jy, $m);
+                $this->assertSame($day->toDateString(), $cal->bounds($key)[0]->toDateString(), $key);
+                $this->assertSame($key, $cal->key($day), $day->toDateString());
+                $day = $day->addDays($m <= 6 ? 31 : 30);
+            }
+        }
+    }
+
+    /** 1 Farvardin of $jy in the Gregorian calendar, by Borkowski's breaks table (valid -61..3177). */
+    private static function nowruz(int $jy): CarbonImmutable
+    {
+        $breaks = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178];
+        $gy = $jy + 621;
+        $leapJ = -14;
+        $jp = $breaks[0];
+        $jump = 0;
+        for ($i = 1; $i < count($breaks); $i++) {
+            $jm = $breaks[$i];
+            $jump = $jm - $jp;
+            if ($jy < $jm) {
+                break;
+            }
+            $leapJ += intdiv($jump, 33) * 8 + intdiv($jump % 33, 4);
+            $jp = $jm;
+        }
+        $n = $jy - $jp;
+        $leapJ += intdiv($n, 33) * 8 + intdiv($n % 33 + 3, 4);
+        if ($jump % 33 === 4 && $jump - $n === 4) {
+            $leapJ++;
+        }
+        $leapG = intdiv($gy, 4) - intdiv((intdiv($gy, 100) + 1) * 3, 4) - 150;
+
+        return CarbonImmutable::create($gy, 3, 20 + $leapJ - $leapG, 0, 0, 0, 'UTC');
+    }
+
+    public function test_jalali_fiscal_year_starting_in_mehr(): void
+    {
+        if (! class_exists(\IntlCalendar::class)) {
+            $this->markTestSkipped('ext-intl not installed');
+        }
+        $cal = new JalaliMonthlyCalendar(7);
+
+        $this->assertSame('1404', $cal->fiscalYear('1405-06'));
+        $this->assertSame('1405', $cal->fiscalYear('1405-07'));
+        $this->assertSame(['2026-09-23', '2027-09-23'], array_map(fn ($d) => $d->toDateString(), $cal->fiscalYearBounds('1405')));
+    }
+
     public function test_account_type_directions(): void
     {
         $this->assertTrue(AccountType::Asset->isDebitNormal());
@@ -92,7 +152,7 @@ class CalendarTest extends TestCase
 
     public function test_fiscal_year_bounds_contain_their_periods(): void
     {
-        foreach ([new MonthlyCalendar(1), new MonthlyCalendar(7), new JalaliMonthlyCalendar()] as $cal) {
+        foreach ([new MonthlyCalendar(1), new MonthlyCalendar(7), new JalaliMonthlyCalendar(), new JalaliMonthlyCalendar(7), new JalaliMonthlyCalendar(12)] as $cal) {
             $day = CarbonImmutable::parse('2026-01-01', 'UTC');
             for ($i = 0; $i < 1200; $i += 9) {
                 $d = $day->addDays($i);
@@ -116,7 +176,7 @@ class CalendarTest extends TestCase
     public function test_malformed_keys_and_years_are_refused(): void
     {
         foreach ([fn () => (new MonthlyCalendar())->bounds('2026-13'), fn () => (new MonthlyCalendar())->fiscalYearBounds('26'),
-            fn () => new MonthlyCalendar(13),
+            fn () => new MonthlyCalendar(13), fn () => new JalaliMonthlyCalendar(0), fn () => new JalaliMonthlyCalendar(13),
             // A trailing newline would make a second idempotency key for one year-end close.
             fn () => (new MonthlyCalendar())->fiscalYearBounds("2026\n"), fn () => (new MonthlyCalendar())->bounds("2026-07\n"),
             fn () => (new JalaliMonthlyCalendar())->fiscalYearBounds("1405\n"), fn () => (new JalaliMonthlyCalendar())->bounds("1405-07\n")] as $call) {
