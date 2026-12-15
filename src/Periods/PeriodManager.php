@@ -167,8 +167,13 @@ final class PeriodManager
         Actor::assertStorable($actor);
 
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
-            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A soft close');
+            if (($done = $this->alreadyIn($ledger, $key, PeriodStatus::SoftClosed)) !== null) {
+                $this->assertAfterStart($ledger, $key);
+
+                return $done;
+            }
+            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {
@@ -271,21 +276,81 @@ final class PeriodManager
         $yearEnds = array_unique(array_filter($yearEnds, fn (string $end) => $end > $closedThrough && $end <= $latest));
         sort($yearEnds);
 
-        foreach ($yearEnds as $end) {
-            $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
-                ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
-                ->where('s.ledger_id', $ledger->getKey())
-                ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-                ->where('s.entry_date', '<', $end)
-                ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
-                ->havingRaw('sum(s.base_amount) <> 0')
-                ->selectRaw('1')
-                ->exists();
-            if ($unclosed) {
-                $year = $calendar->fiscalYear($calendar->key(CarbonImmutable::parse($end, 'UTC')->subDay()));
-                throw new PeriodNotClosable("Post the year-end close of fiscal year {$year} before hard-closing {$period->key}.");
-            }
+        $end = $this->firstUnclosedYearEnd($ledger, $yearEnds);
+        if ($end !== null) {
+            $year = $calendar->fiscalYear($calendar->key(CarbonImmutable::parse($end, 'UTC')->subDay()));
+            throw new PeriodNotClosable("Post the year-end close of fiscal year {$year} before hard-closing {$period->key}.");
         }
+    }
+
+    /**
+     * The first of $yearEnds (ascending exclusive dates) at which a revenue
+     * or expense balance, per account, currency and party, is not zero; null
+     * if none. One pass over the rows, bucketed by year. Year ends behind the
+     * last hard close were checked by the close that covered them, and
+     * nothing posts behind it since, so every such balance is zero at the
+     * latest of them: the pass starts there, not at the books start. @internal
+     *
+     * @param  list<string>  $yearEnds
+     */
+    public function firstUnclosedYearEnd(Ledger $ledger, array $yearEnds): ?string
+    {
+        $from = $this->yearEndClosedThrough($ledger);
+        $yearEnds = array_values(array_filter($yearEnds, fn (string $end) => $from === null || $end > $from));
+        $db = AccountingDb::connection();
+        // Named, so the per-account indexes serve the scan.
+        $accounts = $db->table('accounting_accounts')
+            ->where('ledger_id', $ledger->getKey())
+            ->whereIn('type', [AccountType::Revenue->value, AccountType::Expense->value])
+            ->pluck('id')->all();
+        if ($yearEnds === [] || $accounts === []) {
+            return null;
+        }
+
+        $bucket = 'case';
+        foreach ($yearEnds as $i => $end) {
+            $bucket .= " when s.entry_date < ? then {$i}";
+        }
+        $rows = $db->table('accounting_transfer_sides as s')
+            ->where('s.ledger_id', $ledger->getKey())
+            ->whereIn('s.account_id', $accounts)
+            ->where('s.entry_date', '<', end($yearEnds))
+            ->when($from !== null, fn ($q) => $q->where('s.entry_date', '>=', $from))
+            ->selectRaw("s.account_id, s.currency, s.party_type, s.party_id, {$bucket} end as bucket, s.base_amount", $yearEnds);
+        // Each balance at the end of each bucket that has rows: a bucket
+        // without rows leaves it as the bucket before it left it.
+        $running = $db->query()->fromSub($rows, 'r')
+            ->groupBy('account_id', 'currency', 'party_type', 'party_id', 'bucket')
+            ->selectRaw('bucket, sum(sum(base_amount)) over (partition by account_id, currency, party_type, party_id order by bucket) as balance');
+        $first = $db->query()->fromSub($running, 'b')->where('balance', '<>', 0)->min('bucket');
+
+        return $first === null ? null : $yearEnds[(int) $first];
+    }
+
+    /** The latest fiscal year end on or before the last hard close's end, or null if none is closed. */
+    private function yearEndClosedThrough(Ledger $ledger): ?string
+    {
+        $closedThrough = $this->closedThrough($ledger);
+        if ($closedThrough === '') {
+            return null;
+        }
+        $calendar = $ledger->calendar();
+        [$start, $end] = $calendar->fiscalYearBounds($calendar->fiscalYear($calendar->key(CarbonImmutable::parse($closedThrough, 'UTC')->subDay())));
+
+        return $end->toDateString() === $closedThrough ? $closedThrough : $start->toDateString();
+    }
+
+    /**
+     * The period, if it is already in $status: an idempotent close returns
+     * it without the exclusive ledger lock, which would stall every posting
+     * of the ledger for nothing. A hard close is final; a soft close ends
+     * only by a reopen, which the caller cannot tell from one just after.
+     */
+    private function alreadyIn(Ledger $ledger, string $key, PeriodStatus $status): ?Period
+    {
+        $period = Period::query()->where('ledger_id', $ledger->getKey())->where('key', $key)->first();
+
+        return $period?->status === $status ? $period : null;
     }
 
     /** A period wholly before the books start holds nothing to close, and its row would block later closes. */
@@ -344,8 +409,11 @@ final class PeriodManager
         Actor::assertStorable($actor);
 
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
-            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A hard close');
+            if (($done = $this->alreadyIn($ledger, $key, PeriodStatus::Closed)) !== null) {
+                return $done;
+            }
+            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {
@@ -358,7 +426,9 @@ final class PeriodManager
 
             // Rows a raw writer left in a period that is not closed yet are
             // no certificate: replace them with the real one. Written by the
-            // database from the same totals certify() hashes, never held in PHP.
+            // database from the totals certify() hashes, never held in PHP,
+            // and hashed as stored rather than summed a second time (on
+            // PostgreSQL the period guard then checks them against the rows).
             $db = AccountingDb::connection();
             $db->table('accounting_period_balances')->where('period_id', $period->getKey())->delete();
             $db->table('accounting_period_balances')->insertUsing(
@@ -367,7 +437,8 @@ final class PeriodManager
                     ->selectRaw('? as period_id', [$period->getKey()])
                     ->addSelect(['t.account_id', 't.currency', 't.party_key', 't.net_amount', 't.base_debit', 't.base_credit']),
             );
-            $certificate = $this->certify($period);
+            $entryCount = $db->table('accounting_entries')->where('period_id', $period->getKey())->count();
+            $certificate = PeriodCertificate::of(self::storedTotals($period)->cursor(), $entryCount);
 
             $this->write([$period->getKey()], [
                 'status' => PeriodStatus::Closed->value,
@@ -383,8 +454,9 @@ final class PeriodManager
     }
 
     /**
-     * The ONE computation of a period's certificate: hardClose() writes it and the
-     * ClosedPeriodsUnchanged invariant recomputes it, so the two cannot drift.
+     * A period's certificate from its rows, as the ClosedPeriodsUnchanged
+     * invariant recomputes it. hardClose() stores the same liveTotals() and
+     * hashes them as stored, so the two cannot drift.
      */
     public function certify(Period $period): PeriodCertificate
     {

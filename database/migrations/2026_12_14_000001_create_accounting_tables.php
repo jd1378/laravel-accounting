@@ -112,6 +112,8 @@ return new class extends Migration
             $t->unique(['ledger_id', 'code']);
             $t->unique(['ledger_id', 'id']); // target of transfers' account FKs
             $t->index(['ledger_id', 'type']);
+            // Child lookups: the parent guard, the parent key's delete check, children().
+            $t->index('parent_id');
             $t->foreign('fixed_currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
             // Declared with the table: SQLite cannot add a foreign key later,
             // and older Laravel versions silently skip it there.
@@ -150,11 +152,14 @@ return new class extends Migration
         });
 
         // An entry: one business event, posted atomically and idempotently.
-        $schema->create('accounting_entries', function (Blueprint $t) use ($binary) {
+        // Entry numbers sort byte for byte, so one counter's numbers are an
+        // index range of the (ledger, number) key (NumbersAreGapless).
+        $numbers = $db->getDriverName() === 'pgsql' ? 'C' : $binary;
+        $schema->create('accounting_entries', function (Blueprint $t) use ($binary, $numbers) {
             $t->ulid('id')->primary();
             $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
             $t->ulid('period_id');
-            $t->string('number', 32)->nullable();
+            $t->string('number', 32)->nullable()->collation($numbers);
             // The accounting date, in the ledger's timezone.
             $t->date('entry_date');
             $t->string('description', 500);
@@ -242,8 +247,8 @@ return new class extends Migration
             $t->index(['credit_account_id', 'currency', 'entry_date', 'entry_id'], 'accounting_transfers_credit_currency_idx');
             $t->index(['debit_account_id', 'debit_party_type', 'debit_party_id', 'entry_date', 'entry_id'], 'accounting_transfers_debit_party_idx');
             $t->index(['credit_account_id', 'credit_party_type', 'credit_party_id', 'entry_date', 'entry_id'], 'accounting_transfers_credit_party_idx');
-            $t->index(['ledger_id', 'debit_party_type', 'debit_party_id', 'entry_date'], 'accounting_transfers_ledger_debit_party_idx');
-            $t->index(['ledger_id', 'credit_party_type', 'credit_party_id', 'entry_date'], 'accounting_transfers_ledger_credit_party_idx');
+            // No ledger-wide party index: every party read also names the
+            // account, and each index is paid for on every posting.
             $t->index(['ledger_id', 'entry_date']);
         });
 
@@ -313,6 +318,9 @@ SQL);
             $t->unsignedBigInteger('base_credit');
 
             $t->primary(['period_id', 'account_id', 'currency', 'party_key']);
+            // One balance's rows across the closed periods (and the account
+            // key's delete check): the primary key leads with the period.
+            $t->index(['account_id', 'party_key', 'currency', 'period_id']);
             $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
 

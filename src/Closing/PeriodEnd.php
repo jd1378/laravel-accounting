@@ -11,6 +11,7 @@ use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Posting\ResolvedLine;
 use Jd1378\Accounting\Posting\SystemEntry;
@@ -29,7 +30,7 @@ use OverflowException;
  */
 final class PeriodEnd
 {
-    public function __construct(private readonly Poster $poster)
+    public function __construct(private readonly Poster $poster, private readonly PeriodManager $periods)
     {
     }
 
@@ -176,30 +177,28 @@ final class PeriodEnd
             ->where('starts_on', '<', $start->toDateString())
             ->distinct()
             ->pluck('fiscal_year');
-        foreach ($earlierYears->sort()->values() as $year) {
-            $yearEnd = min($calendar->fiscalYearBounds((string) $year)[1]->toDateString(), $start->toDateString());
-            $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
-                ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
-                ->where('s.ledger_id', $ledger->getKey())
-                ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-                ->where('s.entry_date', '<', $yearEnd)
-                ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
-                ->havingRaw('sum(s.base_amount) <> 0')
-                ->selectRaw('1')
-                ->exists();
-            if ($unclosed) {
-                throw new InvalidEntry("Close fiscal year {$year} before {$fiscalYear}.");
-            }
+        $yearOf = [];
+        foreach ($earlierYears as $year) {
+            $yearOf[min($calendar->fiscalYearBounds((string) $year)[1]->toDateString(), $start->toDateString())] = (string) $year;
+        }
+        ksort($yearOf, SORT_STRING);
+        $unclosed = $this->periods->firstUnclosedYearEnd($ledger, array_map('strval', array_keys($yearOf)));
+        if ($unclosed !== null) {
+            throw new InvalidEntry("Close fiscal year {$yearOf[$unclosed]} before {$fiscalYear}.");
         }
         $lastDay = $end->subDay()->toDateString();
         $this->poster->assertNotTooFarAhead($ledger, Dates::day($lastDay)); // reachable with allow_early_close
 
+        // Every balance was zero at the year's start (checked above), so the
+        // year's own rows are what is left to sweep.
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('s.ledger_id', $ledger->getKey())
             ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
+            ->where('s.entry_date', '>=', $start->toDateString())
             ->where('s.entry_date', '<', $endDay)
             ->groupBy('a.code', 's.currency', 's.party_type', 's.party_id')
+            ->havingRaw('sum(s.base_amount) <> 0')
             ->selectRaw('a.code as code, s.currency as currency, s.party_type as party_type, s.party_id as party_id, sum(s.base_amount) as base_amount')
             ->get();
 

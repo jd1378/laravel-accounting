@@ -51,11 +51,14 @@ final class NumbersAreGapless implements Invariant
         $entrySeries = $all->filter(fn ($c) => isset($used[$first($c)]))->pluck('series')->merge($configured)->unique()->all();
         $counters = $all->filter(fn ($c) => in_array($c->series, $entrySeries, true))->values();
 
-        // substr, not LIKE: LIKE escaping differs per driver. substr counts
-        // characters on every driver: so must the length.
+        // A range of the unique (ledger, number) index: numbers compare byte
+        // for byte (the column's collation), and a prefix ends with '-', so
+        // the numbers that start with it are those from it up to the same
+        // text ending in '.', the next byte.
         $inScope = fn (string $prefix) => $db->table('accounting_entries')
             ->where('ledger_id', $ledger->getKey())
-            ->whereRaw('substr(number, 1, ?) = ?', [mb_strlen($prefix), $prefix]);
+            ->where('number', '>=', $prefix)
+            ->where('number', '<', substr($prefix, 0, -1).'.');
         // Numbers are zero-padded, so the longest, then greatest, is the highest.
         $suffix = fn (?string $number, string $prefix) => $number === null ? null : (int) substr($number, strlen($prefix));
 
@@ -67,6 +70,7 @@ final class NumbersAreGapless implements Invariant
             default => "REGEXP '[^0-9]'",
         };
         $counted = 0;
+        $unnumberedByYear = null;
         $seriesOfScope = [];
         $unnumberedChecked = [];
         foreach ($counters as $c) {
@@ -105,13 +109,15 @@ final class NumbersAreGapless implements Invariant
             }
             $unnumberedChecked[(string) $c->scope] = true;
             // Numbering turned off for a while, or a raw insert: an entry
-            // outside the year's continuous sequence.
-            $unnumbered = $db->table('accounting_entries as e')
+            // outside the year's continuous sequence. Every year in one read.
+            $unnumberedByYear ??= $db->table('accounting_entries as e')
                 ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
                 ->where('e.ledger_id', $ledger->getKey())
-                ->where('p.fiscal_year', $c->scope)
                 ->whereNull('e.number')
-                ->count();
+                ->groupBy('p.fiscal_year')
+                ->selectRaw('p.fiscal_year as fiscal_year, count(*) as n')
+                ->pluck('n', 'fiscal_year');
+            $unnumbered = (int) ($unnumberedByYear[(string) $c->scope] ?? 0);
             if ($unnumbered > 0) {
                 yield new Breach($this->name(), $ledger->getKey(), "{$unnumbered} entries of fiscal year {$c->scope} have no {$series} number", [
                     'scope' => $c->scope, 'unnumbered' => $unnumbered,

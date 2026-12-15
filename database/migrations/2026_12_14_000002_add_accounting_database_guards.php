@@ -154,23 +154,28 @@ CREATE TRIGGER accounting_sequences_guard BEFORE UPDATE OR DELETE ON accounting_
 
 -- ---- Certificate ---------------------------------------------------------
 -- A period's certificate rows are exactly what its entries sum to, per
--- account, currency and party.
+-- account, currency and party: the stored rows (one per key, the primary
+-- key) minus every side of the period's transfers leave nothing, and each
+-- key has one stored row and at least one side. One aggregate, since a
+-- function's queries run without parallel workers.
 CREATE OR REPLACE FUNCTION accounting_certificate_matches(period bpchar) RETURNS boolean AS $$
-  WITH stored AS (
-    SELECT account_id, currency, party_key, net_amount, base_debit, base_credit
-      FROM accounting_period_balances WHERE period_id = period
-  ), live AS (
-    SELECT s.account_id, s.currency,
-           CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END AS party_key,
-           sum(s.amount) AS net_amount,
-           sum(CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END) AS base_debit,
-           sum(CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END) AS base_credit
-      FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
-     WHERE e.period_id = period
-     GROUP BY 1, 2, 3
-  )
-  SELECT NOT EXISTS (SELECT * FROM stored EXCEPT ALL SELECT * FROM live)
-     AND NOT EXISTS (SELECT * FROM live EXCEPT ALL SELECT * FROM stored);
+  SELECT NOT EXISTS (
+    SELECT 1 FROM (
+      SELECT account_id, currency, party_key, net_amount, base_debit, base_credit, 1 AS stored
+        FROM accounting_period_balances WHERE period_id = period
+      UNION ALL
+      SELECT s.account_id, s.currency,
+             CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END,
+             -s.amount,
+             -CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END,
+             -CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END,
+             0
+        FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
+       WHERE e.period_id = period
+    ) r
+    GROUP BY account_id, currency, party_key
+    HAVING sum(stored) <> 1 OR count(*) = 1
+        OR sum(net_amount) <> 0 OR sum(base_debit) <> 0 OR sum(base_credit) <> 0);
 $$ LANGUAGE sql STABLE;
 
 -- ---- Purge erases whole ledgers -------------------------------------------

@@ -378,6 +378,22 @@ class PostgresGuardsTest extends TestCase
             'once the posting is gone the close goes through');
     }
 
+    public function test_an_idempotent_close_does_not_wait_for_postings(): void
+    {
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        DB::beginTransaction();
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+
+        $hard = $this->onSecondConnection(fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-01'));
+        $soft = $this->onSecondConnection(fn () => $this->accounting->softClosePeriod($this->ledger, '2026-02'));
+        $closing = $this->onSecondConnection(fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-02'));
+
+        DB::rollBack();
+        $this->assertSame([null, null], [$hard, $soft], 'nothing to change: no exclusive ledger lock');
+        $this->assertStringContainsString('55P03', (string) $closing, 'a real close still waits for the posting');
+    }
+
     public function test_a_running_close_blocks_a_real_posting(): void
     {
         $this->startBooksOn('2026-02-01');
@@ -626,6 +642,31 @@ PHP;
             $this->assertRefused(fn () => DB::statement("truncate {$table}"), $table, 'cannot be truncated');
         }
         $this->assertSame(100, $this->bal('1100'));
+    }
+
+    public function test_a_raw_close_needs_exactly_the_certificate_rows_of_its_period(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 300, '2026-02-10'));
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
+        $row = fn (string $code, int $net) => [
+            'period_id' => $feb, 'account_id' => $this->ledger->account($code)->getKey(), 'currency' => 'USD', 'party_key' => '',
+            'net_amount' => $net, 'base_debit' => max($net, 0), 'base_credit' => max(-$net, 0),
+        ];
+        $close = fn () => DB::table('accounting_periods')->where('id', $feb)
+            ->update(['status' => 'closed', 'checksum' => str_repeat('0', 64), 'entry_count' => 1, 'closed_at' => now()]);
+
+        foreach ([
+            'a wrong total' => [$row('1100', 301), $row('4000', -300)],
+            'a missing row' => [$row('1100', 300)],
+            'a row of zeros the period never touched' => [$row('1100', 300), $row('4000', -300), $row('2300', 0)],
+        ] as $what => $rows) {
+            DB::table('accounting_period_balances')->insert($rows);
+            $this->assertRefused($close, $what, 'does not match its entries');
+            DB::table('accounting_period_balances')->where('period_id', $feb)->delete();
+        }
+
+        DB::table('accounting_period_balances')->insert([$row('1100', 300), $row('4000', -300)]);
+        $this->assertSame(1, $close());
     }
 
     public function test_a_stray_certificate_row_does_not_block_the_close(): void

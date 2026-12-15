@@ -132,6 +132,28 @@ class YearEndTest extends TestCase
         $this->assertSame(2_000, $this->bal('3900'));
     }
 
+    public function test_the_year_end_close_sweeps_the_years_own_rows_once_earlier_years_are_behind_a_hard_close(): void
+    {
+        $this->startBooksOn('2025-11-01');
+        $this->freezeAt('2027-01-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-11-10'));
+        $this->accounting->post($this->ledger, $this->expense('E1', 300, '2025-12-10'));
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        foreach (['2025-11', '2025-12', '2026-01'] as $key) {
+            $this->accounting->hardClosePeriod($this->ledger, $key);
+        }
+        $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-02-10'));
+        // Revenue up and down within the year: nothing of it is left to sweep.
+        $returned = $this->accounting->post($this->ledger, $this->sale('S3', 400, '2026-03-10'));
+        $this->accounting->reverse($this->ledger, $returned, 'returned', null, '2026-04-01');
+
+        $close = $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+
+        $this->assertSame([['4000', 2_000]], $close->transfers()->get()->map(fn ($t) => [$t->debitAccount->code, $t->amount])->all());
+        $this->assertSame([0, 0, 2_700], [$this->bal('4000'), $this->bal('5000'), $this->bal('3900')]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
     public function test_retained_earnings_must_be_a_plain_equity_account(): void
     {
         $this->expectException(InvalidEntry::class);

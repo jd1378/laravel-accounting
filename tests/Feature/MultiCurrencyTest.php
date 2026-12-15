@@ -728,6 +728,27 @@ class MultiCurrencyTest extends TestCase
         $this->assertSame([], $this->accounting->balances($this->ledger->account('2150')));
     }
 
+    public function test_balances_reads_every_currency_of_one_party_as_of_a_date(): void
+    {
+        $other = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Other']);
+        $owe = fn (string $ref, $party, int $amount, string $currency, int $base, string $date) => EntryDraft::forRef('x', $ref, 'owe', $date, 'Owe')
+            ->increase('1200', $amount, $party, currency: $currency, baseAmount: $base)
+            ->decrease('1100', $amount, currency: $currency, baseAmount: $base);
+        $this->accounting->post($this->ledger, $owe('1', $this->customer, 100, 'USD', 100, '2026-01-10'));
+        $this->accounting->post($this->ledger, $owe('2', $this->customer, 5_000000, 'USDT', 50, '2026-01-20'));
+        $this->accounting->post($this->ledger, $owe('3', $other, 7_000000, 'USDT', 70, '2026-01-20'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->post($this->ledger, $owe('4', $this->customer, 2_000000, 'USDT', 20, '2026-03-10'));
+        $receivables = $this->ledger->account('1200');
+        $shape = fn (array $balances) => array_map(fn ($b) => [$b->currency, $b->amount, $b->baseAmount], $balances);
+
+        $this->assertSame([['USD', 100, 100], ['USDT', 7_000000, 70]], $shape($this->accounting->balances($receivables, party: $this->customer)));
+        $this->assertSame([['USD', 100, 100], ['USDT', 5_000000, 50]], $shape($this->accounting->balances($receivables, '2026-02-28', $this->customer)));
+        $this->assertSame([['USDT', 7_000000, 70]], $shape($this->accounting->balances($receivables, '2026-02-28', $other)));
+        $this->assertSame([['USD', 100, 100], ['USDT', 14_000000, 140]], $shape($this->accounting->balances($receivables)));
+        $this->assertSame([], $this->accounting->balances($receivables, '2026-01-09'));
+    }
+
     public function test_a_statement_reads_a_fixed_currency_account_in_its_own_units(): void
     {
         $this->accounting->post($this->ledger, $this->deposit('1', 5_000000, 500));

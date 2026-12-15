@@ -61,9 +61,17 @@ final class SequenceAllocator
         // silent skip. Under REPEATABLE READ a counter row committed after
         // this snapshot raises a serialization failure (retry) instead of
         // being invisible.
-        $next = $db->raw($db->getQueryGrammar()->wrap('accounting_sequences.next_value').' + 1');
-        $db->table('accounting_sequences')->upsert($key + ['next_value' => 2], array_keys($key), ['next_value' => $next]);
-        $taken = $db->table('accounting_sequences')->where($key)->value('next_value');
+        if ($db->getDriverName() === 'pgsql') {
+            // One round trip: the row stays locked until commit, and every
+            // posting of the ledger-year waits on it.
+            $taken = $db->selectOne('insert into accounting_sequences (ledger_id, series, scope, next_value) values (?, ?, ?, 2)
+                on conflict (ledger_id, series, scope) do update set next_value = accounting_sequences.next_value + 1
+                returning next_value', array_values($key), false)?->next_value;
+        } else {
+            $next = $db->raw($db->getQueryGrammar()->wrap('accounting_sequences.next_value').' + 1');
+            $db->table('accounting_sequences')->upsert($key + ['next_value' => 2], array_keys($key), ['next_value' => $next]);
+            $taken = $db->table('accounting_sequences')->where($key)->value('next_value');
+        }
         if ($taken === null) {
             throw new LogicException("Counter {$series}/{$scope} was not written.");
         }

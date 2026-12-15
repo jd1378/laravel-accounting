@@ -45,7 +45,10 @@ final class Pairer
 
         $out = [];
         foreach ($byCurrency as $currency => $group) {
-            usort($group, fn (ResolvedLine $a, ResolvedLine $b) => self::sortKey($a) <=> self::sortKey($b));
+            // Each key built once, not once per comparison.
+            $keys = array_map(self::sortKey(...), $group);
+            asort($keys, SORT_STRING);
+            $group = array_map(fn (int $i) => $group[$i], array_keys($keys));
             $debits = [];
             $credits = [];
             foreach ($group as $line) {

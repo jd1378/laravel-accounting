@@ -54,14 +54,13 @@ final class Balances
     public function all(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): array
     {
         self::assertPostable($account);
-        $currencies = AccountingDb::connection()->table('accounting_transfer_sides')
-            ->where('account_id', $account->getKey())
-            ->distinct()->orderBy('currency')->pluck('currency');
+        // Every currency in one pass, as of() reads one.
+        $sums = $this->sums($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], self::party($party), null, true);
+        ksort($sums, SORT_STRING);
         $out = [];
-        foreach ($currencies as $currency) {
-            $balance = $this->of($account, $asOf, $party, (string) $currency);
-            if ($balance->amount !== 0 || $balance->baseAmount !== 0) {
-                $out[] = $balance;
+        foreach ($sums as $currency => [$units, $base]) {
+            if ($units !== 0 || $base !== 0) {
+                $out[] = new Balance((string) $currency, $account->natural($units), $account->natural($base));
             }
         }
 
@@ -127,15 +126,26 @@ final class Balances
      */
     public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): IncomeStatement
     {
-        self::range($from, $to);
-        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
-            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
-            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+        [$fromDay, $toDay] = self::range($from, $to);
+        $db = AccountingDb::connection();
+        // The accounts and the closing entries are named up front: the rows
+        // are then read along the per-account indexes, with no join per row.
+        $accounts = $db->table('accounting_accounts')
+            ->where('ledger_id', $ledger->getKey())
+            ->whereIn('type', [AccountType::Revenue->value, AccountType::Expense->value])
+            ->pluck('id')->all();
+        $closings = $db->table('accounting_entries')
+            ->where('ledger_id', $ledger->getKey())
+            ->where('source_type', Poster::FISCAL_YEAR_SOURCE)
+            ->where('entry_date', '>=', $fromDay)
+            ->where('entry_date', '<=', $toDay)
+            ->pluck('id')->all();
+        $rows = $db->table('accounting_transfer_sides as s')
             ->where('s.ledger_id', $ledger->getKey())
-            ->whereIn('a.type', [AccountType::Revenue->value, AccountType::Expense->value])
-            ->where('s.entry_date', '>=', self::day($from))
-            ->where('s.entry_date', '<=', self::day($to))
-            ->where('e.source_type', '<>', Poster::FISCAL_YEAR_SOURCE)
+            ->whereIn('s.account_id', $accounts)
+            ->where('s.entry_date', '>=', $fromDay)
+            ->where('s.entry_date', '<=', $toDay)
+            ->whereNotIn('s.entry_id', $closings)
             ->groupBy('s.account_id')
             ->selectRaw('s.account_id as account_id, sum(s.base_amount) as net')
             ->pluck('net', 'account_id');
@@ -169,14 +179,16 @@ final class Balances
      * baseBalance()); pass a code for that currency's units.
      *
      * Paging: streams in keyset pages of 500, oldest first. Memory stays
-     * flat, and an entry committed mid-stream is never shown twice, but each
-     * page reads the whole remaining range again: keep the range short on
-     * busy accounts (a month). Each page is its own read, so an entry
+     * flat, an entry committed mid-stream is never shown twice, and each
+     * page continues along the index, so it costs the same however deep in
+     * the range it is. Each page is its own read, so an entry
      * committed mid-stream that sorts at or before the last row streamed is
      * left out (and the last running balance then differs from balance()): a
      * backdated one, and also one dated on the cursor's date whose id (a
      * ULID made before it committed) sorts below the cursor's. For one
-     * consistent statement, enumerate it inside a REPEATABLE READ transaction.
+     * consistent statement, enumerate it inside a REPEATABLE READ transaction
+     * (on PostgreSQL its snapshot holds back vacuum while it is open: keep
+     * long exports to a replica or to short date ranges).
      *
      * @return LazyCollection<int, StatementLine>
      */
@@ -340,16 +352,17 @@ final class Balances
     }
 
     /**
-     * [units, base] per account id, signed debit-positive. Units are only
-     * meaningful with $currency. Closed-period totals are immutable and the
+     * [units, base] per account id (or per currency code), signed
+     * debit-positive. Units are only meaningful in one currency. Closed-period totals are immutable and the
      * open rows are read in one statement, so both numbers come from the
      * same moment even while postings commit.
      *
      * @param  list<string>|null  $accountIds
      * @param  array{0: ?string, 1: ?string}|null  $party
+     * @param  bool  $byCurrency  per currency code instead (of the accounts' rows together)
      * @return array<string, array{0: int, 1: int}>
      */
-    private function sums(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
+    private function sums(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency, bool $byCurrency = false): array
     {
         $db = AccountingDb::connection();
 
@@ -365,7 +378,7 @@ final class Balances
         $cutoff = $closed->isEmpty() ? null : $closed->max();
         $closedIds = $closed->keys()->map(fn ($id) => (string) $id)->all();
 
-        $net = $this->rolledForward($ledgerId, $cutoff, $closedIds, $asOfDay, $accountIds, $party, $currency);
+        $net = $this->rolledForward($ledgerId, $cutoff, $closedIds, $asOfDay, $accountIds, $party, $currency, $byCurrency);
 
         // Roll forward only over a contiguous closed history: if a period
         // before the cutoff is not among those totals (possible after
@@ -379,7 +392,7 @@ final class Balances
             ->where('p.starts_on', '<', $cutoff)
             ->whereExists(fn ($q) => $q->selectRaw('1')->from('accounting_entries as e')->whereColumn('e.period_id', 'p.id'))
             ->exists()) {
-            $net = $this->rolledForward($ledgerId, null, [], $asOfDay, $accountIds, $party, $currency);
+            $net = $this->rolledForward($ledgerId, null, [], $asOfDay, $accountIds, $party, $currency, $byCurrency);
         }
 
         return $net;
@@ -394,21 +407,22 @@ final class Balances
      * @param  array{0: ?string, 1: ?string}|null  $party
      * @return array<string, array{0: int, 1: int}>
      */
-    private function rolledForward(string $ledgerId, ?string $cutoff, array $closedIds, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
+    private function rolledForward(string $ledgerId, ?string $cutoff, array $closedIds, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency, bool $byCurrency): array
     {
         $db = AccountingDb::connection();
         [$partyType, $partyId] = $party ?? [null, null];
         $net = [];
+        $key = $byCurrency ? 'currency' : 'account_id';
         // Units of several currencies add up to nothing, and their sum could
         // overflow where every real balance fits.
-        $closedUnits = $currency === null ? '0' : 'sum(b.net_amount)';
-        $openUnits = $currency === null ? '0' : 'sum(s.amount)';
+        $closedUnits = $currency === null && ! $byCurrency ? '0' : 'sum(b.net_amount)';
+        $openUnits = $currency === null && ! $byCurrency ? '0' : 'sum(s.amount)';
 
         if ($cutoff !== null) {
             $closed = $db->table('accounting_period_balances as b')
                 ->whereIn('b.period_id', $closedIds)
-                ->groupBy('b.account_id')
-                ->selectRaw("b.account_id as account_id, {$closedUnits} as units, sum(b.base_debit) - sum(b.base_credit) as base");
+                ->groupBy("b.{$key}")
+                ->selectRaw("b.{$key} as k, {$closedUnits} as units, sum(b.base_debit) - sum(b.base_credit) as base");
             if ($currency !== null) {
                 $closed->where('b.currency', $currency);
             }
@@ -419,14 +433,14 @@ final class Balances
                 $closed->whereIn('b.account_id', $accountIds);
             }
             foreach ($closed->get() as $r) {
-                $net[(string) $r->account_id] = [Ints::fromDb($r->units), Ints::fromDb($r->base)];
+                $net[(string) $r->k] = [Ints::fromDb($r->units), Ints::fromDb($r->base)];
             }
         }
 
         $open = $db->table('accounting_transfer_sides as s')
             ->where('s.ledger_id', $ledgerId)
-            ->groupBy('s.account_id')
-            ->selectRaw("s.account_id as account_id, {$openUnits} as units, sum(s.base_amount) as base");
+            ->groupBy("s.{$key}")
+            ->selectRaw("s.{$key} as k, {$openUnits} as units, sum(s.base_amount) as base");
         if ($cutoff !== null) {
             $open->where('s.entry_date', '>=', $cutoff);
         }
@@ -445,7 +459,7 @@ final class Balances
             $open->where('s.party_type', $partyType)->where('s.party_id', $partyId);
         }
         foreach ($open->get() as $r) {
-            $id = (string) $r->account_id;
+            $id = (string) $r->k;
             [$u, $b] = $net[$id] ?? [0, 0];
             $net[$id] = [Ints::add($u, Ints::fromDb($r->units)), Ints::add($b, Ints::fromDb($r->base))];
         }

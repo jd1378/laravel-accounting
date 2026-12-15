@@ -36,6 +36,7 @@ final class NeverNegativeBalances implements Invariant
         $debitNormal = array_values(array_map(fn (AccountType $t) => $t->value, array_filter(AccountType::cases(), fn (AccountType $t) => $t->isDebitNormal())));
         $rows = $db->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('s.ledger_id', $ledger->getKey())
             ->where('a.ledger_id', $ledger->getKey())
             ->where('a.never_negative', true)
             ->selectRaw('s.account_id, a.code, s.currency, s.party_type, s.party_id, '
