@@ -179,7 +179,7 @@ final class Accounting
     /** Withdrawal-style holds: place, then settle or release. */
     public function holds(Ledger $ledger): Holds
     {
-        return new Holds($this->poster, $ledger);
+        return new Holds($this->poster, $this->balances, $ledger);
     }
 
     /**
@@ -355,6 +355,9 @@ final class Accounting
     /** Refused here, not as a database error (or silently kept whole on SQLite). */
     private static function fits(string $value, int $max, string $what): void
     {
+        if (! mb_check_encoding($value, 'UTF-8')) {
+            throw new InvalidArgumentException("{$what} is not valid UTF-8.");
+        }
         if (mb_strlen($value) > $max) {
             throw new InvalidArgumentException("{$what} has at most {$max} characters.");
         }

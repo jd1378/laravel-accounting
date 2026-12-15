@@ -81,8 +81,9 @@ return new class extends Migration
             // "increase" posts to the other side. Frozen once used.
             $t->boolean('contra')->default(false);
             $t->ulid('parent_id')->nullable();
-            // false = a group (header) account: reports roll up into it,
-            // nothing posts to it.
+            // false = a group (header) account: nothing posts to it. It
+            // groups the chart for your own reports; the package's balance
+            // reads refuse it rather than roll up into it.
             $t->boolean('is_postable')->default(true);
             // Parties (the customer, user or supplier a row belongs to):
             // none = refused, optional, required (control accounts such as
@@ -120,19 +121,19 @@ return new class extends Migration
             $t->date('ends_before');          // exclusive: the next period's start
             // open -> soft_closed (adjusting entries only) -> closed (final).
             $t->string('status', 12)->default('open');
-            $t->timestamp('soft_closed_at')->nullable();
+            $t->timestamp('soft_closed_at', 6)->nullable();
             $t->string('soft_closed_by_type', 100)->nullable();
             $t->string('soft_closed_by_id', 64)->nullable();
-            $t->timestamp('reopened_at')->nullable();
+            $t->timestamp('reopened_at', 6)->nullable();
             $t->string('reopened_by_type', 100)->nullable();
             $t->string('reopened_by_id', 64)->nullable();
-            $t->timestamp('closed_at')->nullable();
+            $t->timestamp('closed_at', 6)->nullable();
             $t->string('closed_by_type', 100)->nullable();
             $t->string('closed_by_id', 64)->nullable();
             // The certificate written at hard close: what the period contained.
             $t->unsignedInteger('entry_count')->nullable();
             $t->char('checksum', 64)->nullable();
-            $t->timestamp('created_at')->nullable();
+            $t->timestamp('created_at', 6)->nullable();
 
             $t->unique(['ledger_id', 'key']);
             $t->unique(['id', 'ledger_id']); // target of entries' period FK
@@ -168,8 +169,9 @@ return new class extends Migration
             $t->string('actor_type', 100)->nullable();
             $t->string('actor_id', 64)->nullable();
             $t->json('meta')->nullable();
-            // System (recorded) time. Entries are never updated: no updated_at.
-            $t->timestamp('created_at');
+            // System (recorded) time, to the microsecond so later numbers do
+            // not share a second. Entries are never updated: no updated_at.
+            $t->timestamp('created_at', 6);
 
             $t->unique(['ledger_id', 'source_type', 'source_id', 'purpose'], 'accounting_entries_source_unique');
             $t->unique(['ledger_id', 'number']);

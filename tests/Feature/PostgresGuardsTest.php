@@ -4,6 +4,8 @@ namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Jd1378\Accounting\Models\Account;
+use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
@@ -145,6 +147,16 @@ class PostgresGuardsTest extends TestCase
 
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->update(['status' => 'open']), 'reopen a closed period', 'closed and final');
         $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete(), 'delete a closed period', 'cannot be deleted');
+    }
+
+    public function test_an_open_period_with_a_close_record_cannot_be_deleted(): void
+    {
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        $period = $this->accounting->reopenPeriod($this->ledger, '2026-02');
+
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $period->getKey())->delete(), 'delete a reopened period', 'never soft-closed');
+        $fresh = app(PeriodManager::class)->ensure($this->ledger, '2026-04');
+        $this->assertSame(1, DB::table('accounting_periods')->where('id', $fresh->getKey())->delete());
     }
 
     public function test_a_closed_period_certificate_cannot_be_forged(): void
@@ -1181,6 +1193,47 @@ PHP;
         }
     }
 
+    public function test_account_rules_and_ledger_identity_change_under_read_committed_only(): void
+    {
+        $period = app(PeriodManager::class)->ensure($this->ledger, '2026-03')->getKey();
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        try {
+            DB::select('select 1 from accounting_accounts limit 1');   // the snapshot starts here
+            // The first posting to 2300 and the ledger's first entry commit after the snapshot.
+            $other = $this->otherConnection();
+            $id = (string) Str::ulid();
+            $other->beginTransaction();
+            foreach ([$this->rawEntrySql($id, $period, 'raw', $id, 'raw', str_repeat('0', 64)), $this->rawTransferSql($id, '1100', '2300', 100)] as [$sql, $args]) {
+                $other->prepare($sql)->execute($args);
+            }
+            $other->commit();
+
+            $this->assertRefused(fn () => DB::table('accounting_accounts')->where('code', '2300')->where('ledger_id', $this->ledger->getKey())
+                ->update(['contra' => true]), 'rules changed under REPEATABLE READ', 'under READ COMMITTED');
+        } finally {
+            DB::rollBack();
+        }
+
+        foreach ([
+            'account' => fn () => tap(Account::query()->whereKey($this->ledger->account('2300')->getKey())->first())->update(['contra' => true]),
+            'ledger' => fn () => tap(Ledger::query()->find($this->ledger->getKey()))->update(['starts_on' => '2026-04-01']),
+            'raw ledger' => fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['starts_on' => '2026-04-01']),
+        ] as $what => $change) {
+            DB::beginTransaction();
+            DB::statement('set transaction isolation level repeatable read');
+            try {
+                $change();
+                $this->fail("{$what} changed under REPEATABLE READ");
+            } catch (\LogicException|PDOException $e) {
+                $this->assertStringContainsString('READ COMMITTED', $e->getMessage(), $what);
+            } finally {
+                DB::rollBack();
+            }
+        }
+        $this->assertFalse($this->ledger->account('2300')->contra);
+    }
+
     public function test_a_period_is_created_under_read_committed_only(): void
     {
         DB::beginTransaction();
@@ -1216,7 +1269,22 @@ PHP;
         DB::commit();
 
         $stored = DB::table('accounting_entries')->where('id', $entry->getKey())->value('created_at');
-        // timestamp(0) rounds to the second: the transaction start would stay within half a second of $start.
-        $this->assertGreaterThanOrEqual(1.0, \Carbon\CarbonImmutable::parse($stored, 'UTC')->getTimestamp() - $start);
+        $this->assertGreaterThanOrEqual(1.5, (float) \Carbon\CarbonImmutable::parse($stored, 'UTC')->format('U.u') - $start);
+    }
+
+    public function test_recorded_times_keep_microseconds_so_later_numbers_get_later_times(): void
+    {
+        foreach (['accounting_entries.created_at', 'accounting_periods.soft_closed_at', 'accounting_periods.reopened_at', 'accounting_periods.closed_at', 'accounting_periods.created_at'] as $column) {
+            [$table, $name] = explode('.', $column);
+            $this->assertSame('timestamp(6) without time zone', DB::selectOne(
+                'select format_type(atttypid, atttypmod) as t from pg_attribute where attrelid = ?::regclass and attname = ?', [$table, $name])->t, $column);
+        }
+        $entries = array_map(fn ($i) => $this->accounting->post($this->ledger, $this->sale("S{$i}", 100)), range(1, 3));
+        $times = array_map(fn ($e) => DB::table('accounting_entries')->where('id', $e->getKey())->value('created_at'), $entries);
+        $this->assertSame(['JE-2026-000001', 'JE-2026-000002', 'JE-2026-000003'], array_map(fn ($e) => $e->number, $entries));
+        $this->assertSame($times, array_values(array_unique($times)), 'three entries in one second share a time');
+        $sorted = $times;
+        sort($sorted);
+        $this->assertSame($sorted, $times);
     }
 }

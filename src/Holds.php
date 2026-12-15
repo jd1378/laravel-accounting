@@ -5,6 +5,7 @@ namespace Jd1378\Accounting;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Jd1378\Accounting\Enums\AccountType;
+use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
@@ -12,7 +13,9 @@ use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\Poster;
+use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Ints;
 
 /**
  * Holds: set money aside before it leaves (a withdrawal request), then either
@@ -52,7 +55,7 @@ final class Holds
 
     public const REVERSED = 'reversed';
 
-    public function __construct(private readonly Poster $poster, private readonly Ledger $ledger)
+    public function __construct(private readonly Poster $poster, private readonly Balances $balances, private readonly Ledger $ledger)
     {
     }
 
@@ -92,12 +95,12 @@ final class Holds
     /**
      * The held money left the business: it comes out of the held account and
      * out of $paidFrom (e.g. the hot wallet). The held account leaves at the
-     * base amount the placement recorded. For a foreign-currency hold, give
-     * $paidBaseAmount: what the units paid carry on $paidFrom under your cost
-     * formula. The difference to the held base amount is posted as an
-     * exchange gain or loss in the same entry. Left null, the asset leaves
-     * at the held base amount, which is right only when the two carry the
-     * units at the same value.
+     * hold's carrying value (see heldCarrying()). For a foreign-currency hold,
+     * give $paidBaseAmount: what the units paid carry on $paidFrom under your
+     * cost formula. The difference to the hold's carrying value is posted as
+     * an exchange gain or loss in the same entry. Left null, the asset leaves
+     * at the hold's carrying value, which is right only when the two carry
+     * the units at the same value.
      */
     public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, ?int $paidBaseAmount = null): Entry
     {
@@ -122,7 +125,7 @@ final class Holds
         });
     }
 
-    /** The hold is cancelled: the money goes back where it came from. */
+    /** The hold is cancelled: the money goes back where it came from, at the hold's carrying value. */
     public function release(Model $source, ?string $description = null, ?Model $actor = null): Entry
     {
         return $this->end($source, fn (array $line) => $this->draft($source, $this->endPurpose($source), $description ?? 'Hold released', $actor)
@@ -268,9 +271,53 @@ final class Holds
             // deleted or scoped-out party still ends its hold.
             $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->credit_party_id]);
         }
-        $base = $t->currency === $this->ledger->base_currency ? null : $t->base_amount;
+        $base = $t->currency === $this->ledger->base_currency ? null
+            : $this->heldCarrying($hold, $heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id], $t->amount, $t->base_amount);
 
         return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => $party];
+    }
+
+    /**
+     * What the held units carry on the held account now, so an outcome
+     * relieves them without leaving a base value with no units behind (and
+     * without booking a revaluation already in the books as a realized
+     * result):
+     *   - a retry of the standing outcome: the value that outcome used;
+     *   - the hold is the whole (account, currency, party) balance: all of it;
+     *   - that balance was revalued on or after the placement's date: the
+     *     hold's share of it at the latest revaluation's date (every unit
+     *     then carried the same rate);
+     *   - otherwise: the base amount the placement recorded.
+     *
+     * @param  array{0: ?string, 1: ?string}  $party
+     */
+    private function heldCarrying(Entry $hold, Account $heldIn, string $currency, array $party, int $units, int $placedBase): int
+    {
+        if ($outcome = self::standingOutcome($hold)) {
+            return Ints::sum($outcome->transfers()->where('debit_account_id', $heldIn->getKey())->pluck('base_amount')->map(fn ($b) => Ints::fromDb($b)));
+        }
+        $today = $this->ledger->today()->toDateString();
+        [$nowUnits, $nowBase] = $this->balances->unitsAndBase($heldIn, $today, $party, $currency);
+        if ($nowUnits === $units) {
+            return $nowBase;
+        }
+        [$partyType, $partyId] = $party;
+        $revalued = AccountingDb::connection()->table('accounting_transfer_sides')
+            ->where('account_id', $heldIn->getKey())
+            ->where('currency', $currency)
+            ->when($partyId === null, fn ($q) => $q->whereNull('party_id'), fn ($q) => $q->where('party_type', $partyType)->where('party_id', $partyId))
+            ->where('kind', TransferKind::Revaluation->value)
+            ->whereBetween('entry_date', [$hold->entry_date->toDateString(), $today])
+            ->max('entry_date');
+        if ($revalued === null) {
+            return $placedBase;
+        }
+        [$thenUnits, $thenBase] = $this->balances->unitsAndBase($heldIn, substr((string) $revalued, 0, 10), $party, $currency);
+        if ($thenUnits < $units || $thenBase < 0) {
+            return $placedBase;
+        }
+
+        return Allocation::split($thenBase, ['hold' => $units, 'rest' => $thenUnits - $units])['hold'];
     }
 
     private function entry(Model $source, string $purpose): ?Entry

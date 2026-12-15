@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Tests\Feature;
 
+use Illuminate\Support\Facades\DB;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\Poster;
@@ -174,6 +175,25 @@ class IdempotencyTest extends TestCase
                 $this->assertStringContainsString('not valid UTF-8', $e->getMessage(), $what);
             }
         }
+    }
+
+    public function test_ledger_chart_and_currency_text_that_is_not_utf8_is_refused(): void
+    {
+        foreach ([
+            'ledger name' => fn () => $this->accounting->createLedger("Books \xFF", 'USD'),
+            'account code' => fn () => $this->accounting->seedChart($this->ledger, [['code' => "11\xFF", 'name' => 'x', 'type' => 'asset']]),
+            'account name' => fn () => $this->accounting->seedChart($this->ledger, [['code' => '1190', 'name' => "x\xFF", 'type' => 'asset']]),
+            'currency name' => fn () => $this->accounting->defineCurrency('XYZ', 2, "X\xFF"),
+        ] as $what => $call) {
+            try {
+                $call();
+                $this->fail("accepted a non-UTF-8 {$what}");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('not valid UTF-8', $e->getMessage(), $what);
+            }
+        }
+        $this->assertSame(1, DB::table('accounting_ledgers')->count());
+        $this->assertSame(0, DB::table('accounting_accounts')->where('code', '1190')->count());
     }
 
     public function test_a_system_entry_replayed_with_another_kind_is_a_conflict(): void

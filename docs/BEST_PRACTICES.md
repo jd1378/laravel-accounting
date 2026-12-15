@@ -136,7 +136,7 @@ Five types are enough for the books to balance, but not for statements. Add a **
 
 ### 3.3 Group, posting and control accounts
 
-- **Group (header) accounts** exist only to roll up reports. Lines MUST NOT reference them: a trigger checks `is_postable`.
+- **Group (header) accounts** exist only to structure the chart for reports that roll up into them. Lines MUST NOT reference them: a trigger checks `is_postable`. A balance read of a group account must refuse (or sum its subtree), never return a silent zero; this package refuses it and leaves the roll-up to your reports (`parent_id`).
 - **Control accounts** (receivables, payables, customer deposits) summarize a subledger. Model the subledger as **the lines themselves with a party dimension**: require `party_id` on every line of a control account. The customer statement is then a filtered query on the same journal, and "subledger total = control balance" holds by construction.
 
 Marking control accounts "not postable, balance derived from a separate subledger store" instead is consistent, but it creates a second source of truth that must be reconciled. Prefer the party dimension.
@@ -329,8 +329,10 @@ A session setting is not access control: any SQL session can set it. The real co
 
 Every entry carries `(ledger_id, source_type, source_id, purpose)` with a **unique constraint**:
 
-- `source_*` names the business document (invoice 42, payment 9, stock move X);
-- `purpose` distinguishes the several entries one document may produce (`issue`, `payment`, `cogs`, `reversal`, `price_adjustment`).
+- `source_*` names the business document that causes the entry (invoice 42, payment 9, stock move X): a payment's entry has the payment as its source, not the invoice it pays;
+- `purpose` distinguishes the several entries one document may produce (`issue`, `cogs`, `reversal`, `price_adjustment`).
+
+An event that can happen more than once for one document (several payments of an invoice, a payment made again after the first was reversed) MUST have its own source document: the key stays taken after its entry is reversed, and a second post with the same lines is a replay that writes nothing.
 
 The unique index makes a duplicate **impossible**, not merely checked for. Retries, a backfill running beside a live hook, and two workers on the same job all converge on one row. The studied system relied on exactly this to let a boot-time backfill and live posting run over the same history safely.
 
@@ -578,7 +580,7 @@ This is exact because closed periods are immutable and nothing can be dated behi
 
 - **Trial balance**: per-account net, rendered in debit and credit columns.
 - **Income statement**: revenue and expense accounts over a date range.
-- **Balance sheet**: assets, liabilities and equity as of a date, plus the earnings not yet closed into retained earnings. Retained earnings shown = posted retained earnings + Σ(revenue − expense) of all **prior** years not yet closed. **Current-year earnings** = Σ(revenue − expense) since the fiscal year start. Without these lines the balance sheet does not balance.
+- **Balance sheet**: assets, liabilities and equity as of a date, plus the earnings not yet closed into retained earnings. Retained earnings shown = posted retained earnings + Σ(revenue − expense) of all **prior** years not yet closed. **Current-year earnings** = Σ(revenue − expense) since the fiscal year start. Without these lines the balance sheet does not balance. Read both from the revenue and expense **balances** as of the balance-sheet date (they include the closing entry, so they are zero for a year already closed), never from an income statement that leaves the closing entry out: after the close that adds the year's result a second time.
 - **Aging**: open items per party by due date. Store `due_on` on the invoice or entry; aging is a query, not a stored bucket.
 - Every report states its **basis** (accounting date vs recorded time) and its **as-of instant**.
 

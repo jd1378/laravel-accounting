@@ -32,11 +32,11 @@ class VerifyCommand extends Command
 
         if ($ledgers === null && ! Ledger::query()->exists()) {
             // An empty database, or a connection pointing at the wrong one:
-            // say so instead of reporting a pass.
-            $this->warn('No ledger exists on the accounting connection; nothing was checked.');
-            Log::warning('accounting.invariants no ledgers');
+            // schedulers read only the exit code, so this must not pass.
+            $this->error('No ledger exists on the accounting connection; nothing was checked.');
+            Log::error('accounting.invariants no ledgers');
 
-            return self::SUCCESS;
+            return self::FAILURE;
         }
 
         $report = $accounting->verify($ledgers);

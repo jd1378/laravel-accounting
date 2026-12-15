@@ -69,8 +69,8 @@ final class EntryDraft
 
     /**
      * @param  Model  $source  the saved document that causes this entry (the Payment, not the Invoice it pays)
-     * @param  string|BackedEnum  $purpose  which posting of that document this is ('issue', 'payment',
-     *                                      'cogs'...); (ledger, source, purpose) is the idempotency key
+     * @param  string|BackedEnum  $purpose  which posting of that document this is ('issue', 'cogs',
+     *                                      'receive'...); (ledger, source, purpose) is the idempotency key
      */
     public static function for(Model $source, string|BackedEnum $purpose, DateTimeInterface|string $date, string $description): self
     {

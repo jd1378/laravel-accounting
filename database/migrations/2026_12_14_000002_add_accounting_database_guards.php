@@ -13,8 +13,10 @@ use Illuminate\Support\Facades\DB;
  * Close policy (a period has ended, earlier ones are closed: both
  * configurable) and the certificate checksum stay in the application and
  * the invariant checker. They assume READ COMMITTED, as the
- * package does: a close or a new period under another isolation level is
- * refused, and a posting whose snapshot predates a close fails to serialize.
+ * package does: a close, a new period, or a change of an account's posting
+ * rules or a ledger's base currency, timezone or start date under another
+ * isolation level is refused, and a posting whose snapshot predates a close
+ * fails to serialize.
  * On other drivers the application guards and the invariant checker still
  * apply.
  *
@@ -198,7 +200,9 @@ CREATE CONSTRAINT TRIGGER accounting_accounts_purged AFTER DELETE ON accounting_
 CREATE CONSTRAINT TRIGGER accounting_sequences_purged AFTER DELETE ON accounting_sequences
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
 CREATE CONSTRAINT TRIGGER accounting_periods_purged AFTER DELETE ON accounting_periods
-  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.status <> 'open') EXECUTE FUNCTION accounting_purge_complete();
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+  WHEN (OLD.status <> 'open' OR OLD.soft_closed_at IS NOT NULL OR OLD.reopened_at IS NOT NULL)
+  EXECUTE FUNCTION accounting_purge_complete();
 CREATE CONSTRAINT TRIGGER accounting_period_balances_purged AFTER DELETE ON accounting_period_balances
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
 
@@ -350,6 +354,14 @@ BEGIN
     IF NEW.ledger_id <> OLD.ledger_id OR NEW.code <> OLD.code OR NEW.type <> OLD.type THEN
       RAISE EXCEPTION 'accounting: an account''s ledger, code and type never change; open a new account';
     END IF;
+    -- A posting only share-locks the account, which does not make a
+    -- REPEATABLE READ update fail to serialize: the checks below would read a
+    -- snapshot without a transfer or child committed meanwhile.
+    IF (NEW.is_postable, NEW.parties, NEW.fixed_currency, NEW.contra, NEW.never_negative)
+         IS DISTINCT FROM (OLD.is_postable, OLD.parties, OLD.fixed_currency, OLD.contra, OLD.never_negative)
+       AND current_setting('transaction_isolation') <> 'read committed' THEN
+      RAISE EXCEPTION 'accounting: change account %''s posting rules under READ COMMITTED', OLD.code;
+    END IF;
     IF (NEW.is_postable, NEW.parties, NEW.fixed_currency, NEW.contra, NEW.never_negative)
          IS DISTINCT FROM (OLD.is_postable, OLD.parties, OLD.fixed_currency, OLD.contra, OLD.never_negative)
        AND EXISTS (SELECT 1 FROM accounting_transfers WHERE debit_account_id = OLD.id OR credit_account_id = OLD.id) THEN
@@ -406,6 +418,13 @@ CREATE TRIGGER accounting_accounts_guard BEFORE INSERT OR UPDATE OR DELETE ON ac
 -- ---- Ledgers -------------------------------------------------------------
 CREATE OR REPLACE FUNCTION accounting_ledgers_guard() RETURNS trigger AS $$
 BEGIN
+  -- As for accounts: a posting only share-locks the ledger, so only a fresh
+  -- snapshot sees an entry committed meanwhile.
+  IF (NEW.base_currency, NEW.timezone, NEW.starts_on)
+       IS DISTINCT FROM (OLD.base_currency, OLD.timezone, OLD.starts_on)
+     AND current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'accounting: change a ledger''s base currency, timezone or start date under READ COMMITTED';
+  END IF;
   IF (NEW.base_currency, NEW.timezone, NEW.starts_on)
        IS DISTINCT FROM (OLD.base_currency, OLD.timezone, OLD.starts_on)
      AND EXISTS (SELECT 1 FROM accounting_entries WHERE ledger_id = OLD.id) THEN
@@ -438,10 +457,12 @@ CREATE TRIGGER accounting_currencies_guard BEFORE UPDATE ON accounting_currencie
 CREATE OR REPLACE FUNCTION accounting_periods_guard() RETURNS trigger AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    IF accounting_purging(OLD.ledger_id) OR OLD.status = 'open' THEN
+    -- A soft close or reopen on record is the only close history kept.
+    IF accounting_purging(OLD.ledger_id)
+       OR (OLD.status = 'open' AND OLD.soft_closed_at IS NULL AND OLD.reopened_at IS NULL) THEN
       RETURN OLD;
     END IF;
-    RAISE EXCEPTION 'accounting: % period % cannot be deleted; only an open period can', OLD.status, OLD.key;
+    RAISE EXCEPTION 'accounting: % period % cannot be deleted; only an open period that was never soft-closed can', OLD.status, OLD.key;
   END IF;
   IF TG_OP = 'INSERT' THEN
     IF NEW.status <> 'open'

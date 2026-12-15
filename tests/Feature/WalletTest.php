@@ -488,4 +488,43 @@ class WalletTest extends TestCase
         $this->assertSame([0, 0], [$this->usdt('2160'), $this->accounting->balance($this->ledger->account('2160'), party: $this->customer)->baseAmount]);
         $this->assertTrue($this->accounting->verify()->ok());
     }
+
+    public function test_a_hold_on_a_revalued_account_ends_at_its_carrying_value(): void
+    {
+        config(['accounting.exchange.account' => '7900']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '7900', 'name' => 'Exchange gains and losses', 'type' => 'revenue'],
+            ['code' => '1151', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
+            ['code' => '2151', 'name' => 'User balances', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true, 'revaluable' => true],
+            ['code' => '2161', 'name' => 'Pending', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true, 'revaluable' => true],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1151', 200_000000, currency: 'USDT', baseAmount: 20_000)
+            ->increase('2151', 200_000000, $this->customer, 'USDT', 20_000));
+        $holds = $this->accounting->holds($this->ledger);
+        [$first, $second] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        foreach ([$first, $second] as $wd) {
+            $holds->place($wd, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        }
+        // The rate rises 10%: the pending liability and the wallet are both re-measured, net P&L 0.
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($a, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->assertSame(22_000, $this->bal('2161'));
+        $this->assertSame(0, $this->bal('7900'));
+
+        // Paid at the wallet's carrying value: nothing was realized.
+        $settled = $holds->settle($first, paidFrom: '1151', paidBaseAmount: 11_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $this->assertSame(0, $this->bal('7900'));
+        $this->assertFalse($holds->settle($first, paidFrom: '1151', paidBaseAmount: 11_000)->wasRecentlyCreated);
+
+        // Released: the rest goes back at its carrying value, leaving no base value without units.
+        $holds->release($second);
+        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([0, 0], [$pending->amount, $pending->baseAmount]);
+        $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
+        $this->assertSame([100_000000, 11_000], [$user->amount, $user->baseAmount]);
+        $this->assertSame(11_000, $this->bal('1151'));
+        $this->assertSame(0, $this->bal('7900'));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
 }

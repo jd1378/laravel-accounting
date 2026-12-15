@@ -466,10 +466,11 @@ final class Poster
      *   2. Units unbalanced in exactly one currency are an error, not an
      *      exchange.
      *   3. The caller's lines balance in base amounts within 1 per foreign
-     *      line that moves units (conversion rounding; an exchange result
-     *      earns no tolerance, and with one declared in a currency whose
-     *      units move the entry balances exactly); a mistyped base amount
-     *      is refused, it never becomes an exchange result.
+     *      line that moves units, pooled over the entry and also where units
+     *      are exchanged (conversion rounding; an exchange result earns no
+     *      tolerance, and with one declared in a currency whose units move
+     *      the entry balances exactly). A mistyped base amount beyond that
+     *      is refused; one within it is booked as rounding.
      *   4. Where a currency's units net to zero, its base amounts may differ
      *      by at most 1 per line that moves units.
      *   No base amount the caller writes may exceed

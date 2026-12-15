@@ -61,11 +61,18 @@ final class PeriodManager
         if ($this->closedThrough($locked) > $day) {
             throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }
-        if (! $adjustment && $this->lockedThrough($locked) > $day) {
+        $behindSoftClose = $this->lockedThrough($locked) > $day;
+        if (! $adjustment && $behindSoftClose) {
             throw new PeriodClosed("{$day} is inside a soft-closed period; only adjustments may post there.");
         }
 
-        $period = $this->ensure($locked, $this->calendar->key($date));
+        $key = $this->calendar->key($date);
+        // A period created behind a soft close would be open there: it would
+        // take no ordinary posting, and block every later close until closed.
+        if ($behindSoftClose && ! Period::query()->where('ledger_id', $locked->getKey())->where('key', $key)->exists()) {
+            throw new PeriodClosed("{$day} is behind a soft close, in a period ({$key}) the books never had; date the adjustment in an existing period.");
+        }
+        $period = $this->ensure($locked, $key);
         if ($period->isClosed() || ($period->isSoftClosed() && ! $adjustment)) {
             throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }

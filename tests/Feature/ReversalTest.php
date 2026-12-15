@@ -233,7 +233,8 @@ class ReversalTest extends TestCase
         \Illuminate\Support\Facades\DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $original->period_id,
             'entry_date' => '2026-03-01', 'description' => 'early', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
             'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'reverses_entry_id' => $original->getKey(),
-            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
+            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now(), 'number' => 'JE-2026-000002']);
+        \Illuminate\Support\Facades\DB::table('accounting_sequences')->update(['next_value' => 3]);
         \Illuminate\Support\Facades\DB::table('accounting_transfers')->insert([
             'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-01', 'seq' => 1,
             'debit_account_id' => $this->ledger->account('4000')->getKey(), 'credit_account_id' => $this->ledger->account('1100')->getKey(),

@@ -31,6 +31,9 @@ final class CurrencyBook
         if ($decimals < 0 || $decimals > 8) {
             throw new InvalidArgumentException('Currency decimals must be 0..8: 64-bit amounts must still hold billions of units.');
         }
+        if ($name !== null && ! mb_check_encoding($name, 'UTF-8')) {
+            throw new InvalidArgumentException('A currency name is not valid UTF-8.');
+        }
         if ($name !== null && mb_strlen($name) > 255) {
             throw new InvalidArgumentException('A currency name has at most 255 characters.');
         }

@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\AccountingDb;
 
 /**
  * @property string $id
@@ -38,8 +39,12 @@ class Ledger extends Model
         // Currency and timezone give every stored amount and date its meaning;
         // moving the books start would strand history. Fixed once posted to.
         static::updating(function (Ledger $ledger) {
-            if ($ledger->isDirty(['base_currency', 'timezone', 'starts_on'])
-                && $ledger->entries()->exists()) {
+            if (! $ledger->isDirty(['base_currency', 'timezone', 'starts_on'])) {
+                return;
+            }
+            // entries() must see a first entry committed meanwhile.
+            AccountingDb::assertReadCommitted("Changing a ledger's base currency, timezone or start date");
+            if ($ledger->entries()->exists()) {
                 throw new ImmutableRecord('A ledger with entries keeps its base currency, timezone and start date.');
             }
         });

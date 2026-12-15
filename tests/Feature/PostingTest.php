@@ -42,6 +42,25 @@ class PostingTest extends TestCase
         $this->assertTrue($this->accounting->verify()->ok());
     }
 
+    public function test_a_group_account_balance_is_refused_not_a_silent_zero(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 500));
+        $group = $this->ledger->account('1000');
+
+        foreach ([
+            'balance' => fn () => $this->accounting->balance($group),
+            'baseBalance' => fn () => $this->accounting->baseBalance($group),
+            'statement' => fn () => $this->accounting->statement($group, '2026-03-01', '2026-03-31'),
+        ] as $what => $read) {
+            try {
+                $read();
+                $this->fail("{$what} of a group account answered");
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('group account', $e->getMessage(), $what);
+            }
+        }
+    }
+
     public function test_preview_shows_debits_and_credits_without_writing(): void
     {
         $preview = $this->accounting->preview($this->ledger, $this->expense('E1', 300));

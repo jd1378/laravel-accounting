@@ -144,6 +144,28 @@ class PeriodCloseTest extends TestCase
         $this->assertSame(300, $this->bal('1100'));
     }
 
+    public function test_an_adjustment_cannot_create_an_open_period_behind_a_soft_close(): void
+    {
+        $this->freezeAt('2026-04-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+        $this->accounting->softClosePeriod($this->ledger, '2026-03');
+
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('adj', 'x', 'accrue', '2019-01-15', 'Old accrual')
+                ->increase('5000', 100)->increase('2300', 100)->asAdjustingEntry());
+            $this->fail('created an open period behind a soft close');
+        } catch (PeriodClosed $e) {
+            $this->assertStringContainsString('never had', $e->getMessage());
+        }
+        $this->assertSame(['2026-03'], $this->ledger->periods()->pluck('key')->all());
+
+        // An existing period behind the soft close still takes adjustments, and the next close is not blocked.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('adj', 'y', 'accrue', '2026-03-31', 'Accrual')
+            ->increase('5000', 100)->increase('2300', 100)->asAdjustingEntry());
+        $this->accounting->hardClosePeriod($this->ledger, '2026-03');
+        $this->assertSame(1, $this->ledger->periods()->where('status', 'closed')->count());
+    }
+
     public function test_prepared_periods_skip_closed_history_and_refuse_a_reversed_range(): void
     {
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
@@ -171,6 +193,23 @@ class PeriodCloseTest extends TestCase
 
         $this->expectException(ImmutableRecord::class);
         $period->delete();
+    }
+
+    public function test_a_reopened_period_keeps_its_close_record_and_cannot_be_deleted(): void
+    {
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        $period = $this->accounting->reopenPeriod($this->ledger, '2026-02');
+
+        try {
+            $period->delete();
+            $this->fail('deleted a period with a soft close and reopen on record');
+        } catch (ImmutableRecord $e) {
+            $this->assertStringContainsString('keeps that record', $e->getMessage());
+        }
+        $this->assertNotNull($period->fresh()->soft_closed_at);
+
+        // A period with no history can still go.
+        $this->assertTrue(app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-04')->delete());
     }
 
     public function test_a_long_statement_pages_by_key_and_can_be_read_twice(): void

@@ -204,6 +204,51 @@ class InvariantsTest extends TestCase
         $this->assertContains('3 JE entries are numbered in a scope with no counter', $messages);
     }
 
+    public function test_a_non_digit_number_suffix_cannot_hide_a_gap(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these writes itself.');
+        }
+        foreach (range(1, 12) as $i) {
+            $this->accounting->post($this->ledger, $this->sale("S{$i}", 100));
+        }
+        // Same length, sorts between 000004 and 000010: count, lowest and highest stay right.
+        DB::table('accounting_entries')->where('number', 'JE-2026-000005')->update(['number' => 'JE-2026-00000:']);
+
+        $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
+        $this->assertContains('JE-2026-* has 1 entries numbered in a non-canonical form', $messages);
+    }
+
+    public function test_an_entry_without_a_number_in_a_numbered_year_is_a_breach(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+        config(['accounting.numbering.enabled' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S2'));
+        config(['accounting.numbering.enabled' => true]);
+        $this->accounting->post($this->ledger, $this->sale('S3'));
+
+        $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
+        $this->assertSame(['1 entries of fiscal year 2026 have no JE number'], $messages);
+    }
+
+    public function test_row_rules_sqlite_has_no_check_for_are_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these writes itself.');
+        }
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+        DB::table('accounting_entries')->where('id', $entry->getKey())->update(['is_reversal' => true]);
+        DB::table('accounting_accounts')->where('ledger_id', $this->ledger->getKey())->where('code', '4000')->update(['revaluable' => true]);
+        DB::table('accounting_accounts')->where('ledger_id', $this->ledger->getKey())->where('code', '2300')->update(['parties' => 'Required']);
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertEqualsCanonicalizing([
+            "reversals_mirror_originals: entry {$entry->getKey()} has reversal flags that disagree with reverses_entry_id",
+            'transfers_match_their_accounts: account 2300 has an invalid type, parties rule or revaluable flag',
+            'transfers_match_their_accounts: account 4000 has an invalid type, parties rule or revaluable flag',
+        ], $messages);
+    }
+
     public function test_rows_stay_in_their_ledger_on_every_driver(): void
     {
         $other = $this->accounting->createLedger('Other', 'USD');
@@ -273,13 +318,14 @@ class InvariantsTest extends TestCase
         $this->assertContains('more than 1000 malformed transfers; only the first 1000 are listed', array_map(fn ($b) => $b->message, $malformed));
     }
 
-    public function test_verify_says_when_there_was_nothing_to_check(): void
+    public function test_verify_fails_when_there_was_nothing_to_check(): void
     {
         $this->accounting->purgeLedger($this->ledger);
 
+        // A connection pointed at an empty database must not pass silently.
         $this->artisan('accounting:verify')
             ->expectsOutputToContain('nothing was checked')
-            ->assertExitCode(0);
+            ->assertExitCode(1);
     }
 
     public function test_a_hard_closed_period_set_back_to_open_is_reported(): void

@@ -34,6 +34,7 @@ final class Balances
      */
     public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
+        self::assertPostable($account);
         $currency ??= $account->fixed_currency ?? $account->ledger->base_currency;
         $day = $asOf === null ? null : self::day($asOf);
         $only = self::party($party);
@@ -47,6 +48,7 @@ final class Balances
     /** The account's value in the base currency, across every currency it holds. */
     public function base(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
     {
+        self::assertPostable($account);
         $net = $this->net($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], self::party($party), null, false);
 
         return $account->natural($net[$account->getKey()] ?? 0);
@@ -155,6 +157,7 @@ final class Balances
         bool $detailed = false,
     ): LazyCollection {
         [$fromDay, $toDay] = self::range($from, $to);
+        self::assertPostable($account);
         self::party($party); // refuse an unsaved party now, not on enumeration
         // Read when the rows are, so a backdated entry committed in between
         // is in both or in neither. Nothing is dated before 0001-01-01.
@@ -288,6 +291,21 @@ final class Balances
     }
 
     /**
+     * Natural [units, base] of one (account, currency, party) balance at the
+     * end of $asOfDay, both from the same read. [null, null] = rows without
+     * a party. @internal
+     *
+     * @param  array{0: ?string, 1: ?string}  $party
+     * @return array{0: int, 1: int}
+     */
+    public function unitsAndBase(Account $account, string $asOfDay, array $party, string $currency): array
+    {
+        [$units, $base] = $this->sums($account->ledger_id, $asOfDay, [$account->getKey()], $party, $currency)[$account->getKey()] ?? [0, 0];
+
+        return [$account->natural($units), $account->natural($base)];
+    }
+
+    /**
      * Signed (debit-positive) sums per account id: base amounts, or the
      * units of $currency ($units).
      *
@@ -413,6 +431,15 @@ final class Balances
         }
 
         return $net;
+    }
+
+    /** A group account holds no rows: its balance would be a silent zero, not a total. */
+    private static function assertPostable(Account $account): void
+    {
+        if (! $account->is_postable) {
+            throw new InvalidArgumentException("Account {$account->code} is a group account and holds no rows; "
+                .'reports do not roll up into it: sum its postable descendants.');
+        }
     }
 
     /** @return array{0: string, 1: string}|null null = every party */

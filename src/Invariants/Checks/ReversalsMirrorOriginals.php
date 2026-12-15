@@ -10,7 +10,9 @@ use Jd1378\Accounting\Support\AccountingDb;
 /**
  * A reversal is the exact mirror of its original, transfer by transfer (each
  * with its sides swapped: same accounts, parties, currency, amounts and
- * kind), is dated on or after it, and is never itself reversed.
+ * kind), is dated on or after it, and is never itself reversed. An entry is
+ * flagged a reversal exactly when it names what it reverses (the CHECK that
+ * SQLite lacks).
  */
 final class ReversalsMirrorOriginals implements Invariant
 {
@@ -22,6 +24,17 @@ final class ReversalsMirrorOriginals implements Invariant
     public function check(Ledger $ledger): iterable
     {
         $db = AccountingDb::connection();
+
+        $flags = $db->table('accounting_entries')
+            ->where('ledger_id', $ledger->getKey())
+            ->where(fn ($q) => $q
+                ->where(fn ($q) => $q->whereNull('reverses_entry_id')
+                    ->where(fn ($q) => $q->where('is_reversal', true)->orWhereNotNull('reversed_is_reversal')))
+                ->orWhere(fn ($q) => $q->whereNotNull('reverses_entry_id')
+                    ->where(fn ($q) => $q->where('is_reversal', false)->orWhereNull('reversed_is_reversal')->orWhere('reversed_is_reversal', true))))
+            ->limit(Breach::LIST_LIMIT + 1)
+            ->pluck('id');
+        yield from $this->list($ledger, $flags, 'has reversal flags that disagree with reverses_entry_id', 'entries with inconsistent reversal flags');
 
         $chained = $db->table('accounting_entries as r')
             ->join('accounting_entries as o', 'o.id', '=', 'r.reverses_entry_id')

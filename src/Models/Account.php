@@ -11,6 +11,7 @@ use Jd1378\Accounting\Enums\PartyRule;
 use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
 
 /**
@@ -75,7 +76,12 @@ class Account extends Model
             if ($account->isDirty(['ledger_id', 'code', 'type'])) {
                 throw new ImmutableRecord("Account {$account->getOriginal('code')}: ledger, code and type never change; open a new account.");
             }
-            if ($account->isDirty(['is_postable', 'parties', 'fixed_currency', 'contra', 'never_negative']) && $account->isUsed()) {
+            $rules = $account->isDirty(['is_postable', 'parties', 'fixed_currency', 'contra', 'never_negative']);
+            if ($rules) {
+                // isUsed() and children() must see a first posting or child committed meanwhile.
+                AccountingDb::assertReadCommitted("Changing account {$account->code}'s posting rules");
+            }
+            if ($rules && $account->isUsed()) {
                 throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed.");
             }
             if ($account->isDirty('is_postable') && $account->is_postable && $account->children()->exists()) {

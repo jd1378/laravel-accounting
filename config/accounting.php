@@ -31,8 +31,10 @@ return [
         // Code of the exchange account. Every entry that exchanges
         // currencies, every rounding difference, realized exchange gain or
         // loss and revaluation goes through it; you never write to it
-        // directly. Its balance per currency is your open position in that
-        // currency; its base balance is your exchange result. A revenue-type
+        // directly. Its base balance is your exchange result. Its units per
+        // currency are not your open position in general (lines on revenue,
+        // expense or equity accounts in that currency never reach it): read
+        // positions from asset and liability units. A revenue-type
         // "Exchange gains and losses" account puts that result in P&L. Must
         // take every currency, need no party and allow negative balances.
         // null = entries cannot mix currencies.
@@ -61,6 +63,8 @@ return [
     'numbering' => [
         // Give every entry a gapless number per ledger and fiscal year.
         // Costs: postings within one ledger-year serialize on one row lock.
+        // Switch it only before a fiscal year's first posting: accounting:verify
+        // reports entries without a number in a year that has numbered ones.
         'enabled' => true,
         'series' => 'JE',
     ],
