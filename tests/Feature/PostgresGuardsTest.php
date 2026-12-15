@@ -841,7 +841,7 @@ PHP;
         }
     }
 
-    public function test_a_hold_outcome_and_a_reversal_of_the_hold_lock_the_placement(): void
+    public function test_a_hold_outcome_locks_the_placement(): void
     {
         $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
         $this->accounting->seedChart($this->ledger, [
@@ -855,19 +855,6 @@ PHP;
         DB::beginTransaction();
         $holds->release($withdrawal);
         $this->assertSame('55P03', $this->otherSession($lock), 'an outcome locks the placement');
-        DB::rollBack();
-
-        DB::beginTransaction();
-        $this->accounting->reverse($placed, 'cancelled');
-        $this->assertSame('55P03', $this->otherSession($lock), 'a reversal locks the placement');
-        DB::rollBack();
-
-        // Reversing an outcome reopens the hold: it waits for, and is waited
-        // for by, a settle or release in flight.
-        $released = $holds->release($withdrawal);
-        DB::beginTransaction();
-        $this->accounting->reverse($released, 'chain tx failed');
-        $this->assertSame('55P03', $this->otherSession($lock), 'a reversal of an outcome locks the placement');
         DB::rollBack();
     }
 
@@ -940,7 +927,7 @@ PHP;
         }
     }
 
-    public function test_hold_outcomes_and_their_reversal_need_read_committed(): void
+    public function test_hold_outcomes_need_read_committed(): void
     {
         $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
         $this->accounting->seedChart($this->ledger, [
@@ -948,11 +935,10 @@ PHP;
             ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
         ]);
         $holds = $this->accounting->holds($this->ledger);
-        $placed = $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
+        $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
 
         foreach ([
             'release' => fn () => $holds->release($withdrawal),
-            'reversal of the placement' => fn () => $this->accounting->reverse($placed, 'cancelled'),
             'soft close' => fn () => $this->accounting->softClosePeriod($this->ledger, '2026-02'),
             'reopen' => fn () => $this->accounting->reopenPeriod($this->ledger, '2026-02'),
         ] as $what => $call) {

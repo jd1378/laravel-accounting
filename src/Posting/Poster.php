@@ -123,21 +123,16 @@ final class Poster
     /**
      * Correct an entry by posting its exact mirror: every stored transfer
      * with its sides swapped (re-read by id: the model passed in only names
-     * the entry). Dated on the original's date (a hold's placement: no
-     * earlier than the last row under its document) while its period still
+     * the entry). Dated on the original's date while its period still
      * takes it (open, or soft-closed for an adjusting original), else today
      * in the ledger's timezone; an explicit $date (Y-m-d, within
      * max_future_days, never before the original's) overrides. Idempotent: reversing twice returns the
      * same reversal, and an explicit $date other than that reversal's date
-     * is refused, also when two reversals race. A hold's placement is not
-     * reversed while its outcome stands (reverse the outcome first), a
-     * release not once a standing revaluation re-measured the released
-     * money, a revaluation not while a later one stands or when a hold it
-     * re-measured has ended since; all are checked under the lock the
-     * competing write takes. A reversal may take a never_negative
-     * balance below zero (the books must be able to say what really
-     * happened, and the invariant check reports it), except the reversal of
-     * a hold's outcome: that holds the money again, as a placement does.
+     * is refused, also when two reversals race. A hold's entries are not
+     * reversed (see Holds), and a revaluation not while a later one stands.
+     * A reversal may take a never_negative balance below zero: the books
+     * must be able to say what really happened, and the invariant check
+     * reports it.
      */
     public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
     {
@@ -153,6 +148,9 @@ final class Poster
         if ($original->source_type === self::FISCAL_YEAR_SOURCE) {
             throw new CannotReverse('A year-end close is not reversed: post the adjustment and run postYearEndClose() again.');
         }
+        if (Holds::owns($original->purpose)) {
+            throw new CannotReverse("A hold's entries are not reversed: release a hold to cancel it, and record a payout that failed after settle() as an entry of its own.");
+        }
         if (! mb_check_encoding($reason, 'UTF-8')) {
             throw new \InvalidArgumentException('A reversal reason is not valid UTF-8.');
         }
@@ -167,14 +165,10 @@ final class Poster
         // the undoing of an event that had not happened yet.
         $originalDay = $original->entry_date->toDateString();
         if ($date === null) {
-            // A hold's placement is undone no earlier than the last row under
-            // its document (an outcome and its reversal), or the hold would
-            // go below zero in between.
-            $floor = $original->purpose === Holds::PLACE ? max($originalDay, Holds::lastDayOf($original) ?? $originalDay) : $originalDay;
             // The mirror is adjusting when the original is, so a soft-closed
             // period still takes the reversal of an adjustment on its own date.
-            $day = Dates::day($this->periods->accepts($ledger, $floor, $original->is_adjustment)
-                ? $floor : max($floor, $ledger->today()->toDateString()));
+            $day = Dates::day($this->periods->accepts($ledger, $originalDay, $original->is_adjustment)
+                ? $originalDay : max($originalDay, $ledger->today()->toDateString()));
         } else {
             $day = Dates::day($date);
             if ($day->toDateString() < $originalDay) {
@@ -222,20 +216,19 @@ final class Poster
 
     /**
      * The first revaluation of $ledgerId after $day (and, on $day itself,
-     * after $after), within $scope, that still stands on some date on or after $from. A
+     * after $after), that still stands on some date on or after $from. A
      * revaluation stands from its own date until its reversal's date: one
      * reversed on its own date never stood, one reversed later stood in
      * between, and its target there was measured against the book values a
      * change effective from $from would shift. @internal
      */
-    public static function revaluationStandingAfter(string $ledgerId, string $day, ?Entry $after, string $from, ?\Closure $scope = null): ?Entry
+    public static function revaluationStandingAfter(string $ledgerId, string $day, ?Entry $after, string $from): ?Entry
     {
         return Entry::query()
             ->where('ledger_id', $ledgerId)
             ->where('source_type', self::REVALUATION_SOURCE)
             ->where(fn ($q) => $q->where('entry_date', '>', $day)
                 ->when($after !== null, fn ($q) => $q->orWhere(fn ($q) => $q->where('entry_date', $day)->where('id', '>', $after->getKey()))))
-            ->when($scope !== null, $scope)
             ->with('reversal')
             ->orderBy('entry_date')->orderBy('id')
             ->get()
@@ -377,28 +370,12 @@ final class Poster
         }
         $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', array_keys($codes))->sharedLock()->get()->keyBy('code');
 
-        $guardNegative = $ordinary;
         if ($reverses !== null) {
-            // Locked: a hold outcome posting at the same time locks the
-            // placement too, so the check below cannot miss it.
             $reversed = Entry::query()->whereKey($reverses)->lockForUpdate()->first();
             if ($reversed === null || $reversed->ledger_id !== $ledger->getKey()) {
                 throw new CannotReverse('The entry to reverse does not exist in this ledger.');
             }
-            if ($reversed->purpose === Holds::PLACE) {
-                // The checks must see outcomes that committed while this
-                // waited for the lock: a stale snapshot would not.
-                AccountingDb::assertReadCommitted('Reversing a hold placement');
-                Holds::assertPlacementReversible($reversed, $date->toDateString());
-            } elseif (Holds::isOutcome($reversed->purpose)) {
-                // Reopens the hold: serialize with settle()/release(), which
-                // lock the placement, and hold the money again under the
-                // never_negative rule, as place() does.
-                Holds::lockPlacement($reversed);
-                AccountingDb::assertReadCommitted('Reversing a hold outcome');
-                Holds::assertOutcomeReversible($reversed, $date->toDateString());
-                $guardNegative = true;
-            } elseif ($reversed->source_type === self::REVALUATION_SOURCE) {
+            if ($reversed->source_type === self::REVALUATION_SOURCE) {
                 // revalue() holds the ledger exclusively, so under this shared
                 // lock a later run is either committed and seen, or waits.
                 AccountingDb::assertReadCommitted('Reversing a revaluation');
@@ -407,7 +384,6 @@ final class Poster
                     // book values that later run already brought to target.
                     throw new CannotReverse('A later revaluation stands on top of this one; reverse the later revaluation first.');
                 }
-                Holds::assertRevaluationReversible($reversed);
             }
         }
 
@@ -425,7 +401,7 @@ final class Poster
 
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
-        $guarded = $guardNegative ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
+        $guarded = $ordinary ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
 
         $db = AccountingDb::connection();
         $entryId = self::newEntryId($ledger->getKey(), $sourceType);
