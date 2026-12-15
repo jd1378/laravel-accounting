@@ -8,9 +8,9 @@ final class Breach
     public const LIST_LIMIT = 1000;
 
     /** The marker a check yields after LIST_LIMIT breaches, so a capped list is never read as the total. */
-    public static function truncated(string $invariant, string $ledgerId, string $what): self
+    public static function truncated(string $invariant, string $ledgerId, string $what, Severity $severity = Severity::Integrity): self
     {
-        return new self($invariant, $ledgerId, 'more than '.self::LIST_LIMIT." {$what}; only the first ".self::LIST_LIMIT.' are listed', ['truncated' => true]);
+        return new self($invariant, $ledgerId, 'more than '.self::LIST_LIMIT." {$what}; only the first ".self::LIST_LIMIT.' are listed', ['truncated' => true], $severity);
     }
 
     /** @param  array<string, mixed>  $context */
@@ -19,6 +19,7 @@ final class Breach
         public readonly string $ledgerId,
         public readonly string $message,
         public readonly array $context = [],
+        public readonly Severity $severity = Severity::Integrity,
     ) {
     }
 }

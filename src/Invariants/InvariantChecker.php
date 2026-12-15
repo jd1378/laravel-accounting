@@ -60,7 +60,7 @@ final class InvariantChecker
             } catch (Throwable $e) {
                 // A check that cannot run is itself a finding; it must not
                 // hide the results of the others.
-                $breaches[] = new Breach($name, $ledger->getKey(), 'check failed: '.$e->getMessage());
+                $breaches[] = new Breach($name, $ledger->getKey(), 'check failed: '.$e->getMessage(), severity: Severity::Unchecked);
             }
         }
 

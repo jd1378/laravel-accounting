@@ -312,11 +312,20 @@ A fiscal year is named after the year it starts in. Each ledger stores its calen
 ### Invariants
 
 ```bash
-php artisan accounting:verify            # all ledgers; exit code 1 on any breach
+php artisan accounting:verify            # all ledgers
 php artisan accounting:verify --ledger=01j...
 ```
 
-Schedule it daily, once the first ledger exists, off-peak: its work grows with the ledger's history. An unknown `--ledger` id fails the run, and so does a connection with no ledger at all (an empty or wrong database must not pass). A check lists at most 1000 entries, transfers or balances of one kind and then says the list was cut (checks of period rows report each period). A check that cannot run is reported as a breach (`check failed: ...`) without hiding the others.
+Schedule it daily, once the first ledger exists, off-peak: its work grows with the ledger's history. Every breach has a severity (`Breach::$severity`), and the worst one decides the exit code, so a scheduler can page on one and open a ticket on another:
+
+| Exit | Severity | Means | Example |
+|---|---|---|---|
+| 0 | | every check passed | |
+| 1 | `integrity` | rows that break a rule or changed after a close: a bypass, a bug or tampering; investigate now | a transfer added to a closed period |
+| 3 | `unchecked` | a check could not run, an unknown `--ledger` id, or no ledger on the connection: the books are not known to be sound | an invariant class that does not exist |
+| 4 | `attention` | a state the package allows that someone must act on | a `never_negative` balance a chargeback took below zero |
+
+A breach your own invariant yields is `integrity` unless it passes another severity. A check lists at most 1000 entries, transfers or balances of one kind and then says the list was cut (checks of period rows report each period). A check that cannot run is reported as a breach (`check failed: ...`) without hiding the others.
 
 | Check | Reports |
 |---|---|
@@ -327,8 +336,8 @@ Schedule it daily, once the first ledger exists, off-peak: its work grows with t
 | `reversals_mirror_originals` | reversals that do not mirror their original, are dated before it, reverse a reversal, an entry of another ledger, a year-end close or a hold entry, or carry inconsistent flags |
 | `closed_periods_unchanged` | a closed period whose entry count or totals changed since its certificate, or that was un-closed |
 | `numbers_are_gapless` | gaps, duplicates and non-canonical entry numbers, unnumbered entries in a numbered year, a year in two series |
-| `never_negative_balances` | `never_negative` balances below zero today or later (a reversal can cause one: settle it with the user) |
-| `empty_holdings_carry_no_value` | non-revaluable foreign balances with no units but a base value (a holding relieved at other than its carrying value) |
+| `never_negative_balances` | `never_negative` balances below zero today or later (a reversal can cause one: settle it with the user); `attention` |
+| `empty_holdings_carry_no_value` | non-revaluable foreign balances with no units but a base value (a holding relieved at other than its carrying value); `attention` |
 
 The built-in checks always run. Add domain checks (for example "the receivables balance per customer equals that customer's open invoices") by implementing `Jd1378\Accounting\Invariants\Invariant` and listing the class in `accounting.invariants`.
 

@@ -3,6 +3,10 @@
 namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
+use Jd1378\Accounting\Invariants\Breach;
+use Jd1378\Accounting\Invariants\Invariant;
+use Jd1378\Accounting\Invariants\Severity;
+use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
 use PDOException;
@@ -135,11 +139,33 @@ class InvariantsTest extends TestCase
         $this->assertSame('App\\NoSuchCheck', $breaches[0]->invariant);
         $this->assertStringStartsWith('check failed', $breaches[0]->message);
         $this->assertCount(1, $breaches);
+        $this->artisan('accounting:verify')->assertExitCode(3);
+    }
+
+    public function test_the_worst_finding_decides_the_exit_code(): void
+    {
+        $this->accounting->seedChart($this->ledger, [['code' => '2150', 'name' => 'Wallets', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true]]);
+        $deposit = $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('2150', 100, $this->customer));
+        $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdrawal')
+            ->decrease('2150', 100, $this->customer)->decrease('1100', 100));
+        $this->accounting->reverse($this->ledger, $deposit, 'charged back');
+        $this->assertSame(Severity::Attention, $this->accounting->verify()->worst());
+
+        config(['accounting.invariants' => ['App\\NoSuchCheck']]);
+        $this->assertSame(Severity::Unchecked, $this->accounting->verify()->worst());
+        $this->artisan('accounting:verify')->assertExitCode(3);
+
+        config(['accounting.invariants' => ['App\\NoSuchCheck', Integrity::class]]);
+        $this->assertSame(Severity::Integrity, $this->accounting->verify()->worst());
+        $this->artisan('accounting:verify')
+            ->expectsOutputToContain('integrity')
+            ->assertExitCode(1);
     }
 
     public function test_verifying_an_unknown_ledger_fails(): void
     {
-        $this->artisan('accounting:verify', ['--ledger' => ['01HZZZZZZZZZZZZZZZZZZZZZZZ']])->assertExitCode(1);
+        $this->artisan('accounting:verify', ['--ledger' => ['01HZZZZZZZZZZZZZZZZZZZZZZZ']])->assertExitCode(3);
         $this->artisan('accounting:verify', ['--ledger' => [$this->ledger->getKey()]])->assertExitCode(0);
     }
 
@@ -334,7 +360,7 @@ class InvariantsTest extends TestCase
         // A connection pointed at an empty database must not pass silently.
         $this->artisan('accounting:verify')
             ->expectsOutputToContain('nothing was checked')
-            ->assertExitCode(1);
+            ->assertExitCode(3);
     }
 
     public function test_the_built_in_checks_run_whatever_the_config_lists(): void
@@ -349,7 +375,8 @@ class InvariantsTest extends TestCase
         $this->accounting->reverse($this->ledger, $deposit, 'charged back');
 
         $this->assertSame(['never_negative_balances'], array_map(fn ($b) => $b->invariant, $this->accounting->verify()->breaches));
-        $this->artisan('accounting:verify')->assertExitCode(1);
+        // Allowed (a chargeback after the user spent it), but someone must settle it.
+        $this->artisan('accounting:verify')->assertExitCode(4);
     }
 
     public function test_a_hard_closed_period_set_back_to_open_is_reported(): void
@@ -396,5 +423,19 @@ class InvariantsTest extends TestCase
             "entries_within_their_period: entry {$sale->getKey()} is dated before the books start (2025-07-01)",
             "reversals_mirror_originals: entry {$reversal} reverses a year-end close or a hold entry, which are never reversed",
         ], $messages);
+    }
+}
+
+/** A domain check whose breaches take the default severity. */
+final class Integrity implements Invariant
+{
+    public function name(): string
+    {
+        return 'always_breached';
+    }
+
+    public function check(Ledger $ledger): iterable
+    {
+        yield new Breach($this->name(), $ledger->getKey(), 'planted');
     }
 }

@@ -4,6 +4,7 @@ namespace Jd1378\Accounting\Invariants\Checks;
 
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Invariants\Breach;
+use Jd1378\Accounting\Invariants\Severity;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
@@ -47,10 +48,10 @@ final class EmptyHoldingsCarryNoValue implements Invariant
             yield new Breach($this->name(), $ledger->getKey(), "account {$r->code}{$who} holds no {$r->currency} but carries {$base} in the base currency", [
                 'account' => $r->code, 'currency' => $r->currency, 'party_type' => $r->party_type,
                 'party_id' => $r->party_id, 'base_amount' => $base,
-            ]);
+            ], Severity::Attention);
         }
         if ($rows->count() > Breach::LIST_LIMIT) {
-            yield Breach::truncated($this->name(), $ledger->getKey(), 'empty holdings that carry a value');
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'empty holdings that carry a value', Severity::Attention);
         }
     }
 }

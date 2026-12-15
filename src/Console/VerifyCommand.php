@@ -5,17 +5,23 @@ namespace Jd1378\Accounting\Console;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 use Jd1378\Accounting\Accounting;
+use Jd1378\Accounting\Invariants\Severity;
 use Jd1378\Accounting\Models\Ledger;
 
 /**
  * Run on a schedule (daily is typical). It only reports: the books are never
  * "fixed" by a job; a human posts the correcting entry.
+ *
+ * Exit codes, for schedulers that read only those: 0 every check passed;
+ * 1 an integrity breach; 3 a check could not run, or nothing was checked;
+ * 4 only states someone must act on (an overdraft left by a reversal).
+ * The worst finding decides.
  */
 class VerifyCommand extends Command
 {
     protected $signature = 'accounting:verify {--ledger=* : Only these ledger ids}';
 
-    protected $description = 'Check the accounting invariants and report every breach';
+    protected $description = 'Check the accounting invariants and report every breach (exit 1 integrity, 3 unchecked, 4 attention)';
 
     public function handle(Accounting $accounting): int
     {
@@ -27,21 +33,22 @@ class VerifyCommand extends Command
             $this->error('No such ledger: '.implode(', ', $missing));
             Log::error('accounting.invariants unknown ledger', ['ledger_ids' => $missing]);
 
-            return self::FAILURE;
+            return Severity::Unchecked->exitCode();
         }
 
         if ($ledgers === null && ! Ledger::query()->exists()) {
-            // An empty database, or a connection pointing at the wrong one:
-            // schedulers read only the exit code, so this must not pass.
+            // An empty database, or a connection pointing at the wrong one,
+            // must not pass.
             $this->error('No ledger exists on the accounting connection; nothing was checked.');
             Log::error('accounting.invariants no ledgers');
 
-            return self::FAILURE;
+            return Severity::Unchecked->exitCode();
         }
 
         $report = $accounting->verify($ledgers);
+        $worst = $report->worst();
 
-        if ($report->ok()) {
+        if ($worst === null) {
             $this->info($ledgers === null ? 'All accounting invariants hold.' : 'All accounting invariants hold for '.count($ledgers).' ledger(s).');
             Log::info('accounting.invariants ok');
 
@@ -49,13 +56,17 @@ class VerifyCommand extends Command
         }
 
         $rows = [];
+        $counts = [];
         foreach ($report->breaches as $b) {
-            Log::error('accounting.invariant breached', ['invariant' => $b->invariant, 'ledger_id' => $b->ledgerId] + $b->context);
-            $rows[] = [$b->ledgerId, $b->invariant, $b->message];
+            $level = $b->severity === Severity::Attention ? 'warning' : 'error';
+            Log::log($level, 'accounting.invariant breached', ['invariant' => $b->invariant, 'ledger_id' => $b->ledgerId, 'severity' => $b->severity->value] + $b->context);
+            $rows[] = [$b->ledgerId, $b->severity->value, $b->invariant, $b->message];
+            $counts[$b->severity->value] = ($counts[$b->severity->value] ?? 0) + 1;
         }
-        $this->table(['Ledger', 'Invariant', 'Breach'], $rows);
-        $this->error(count($rows).' breach(es).');
+        $this->table(['Ledger', 'Severity', 'Invariant', 'Breach'], $rows);
+        $summary = implode(', ', array_map(fn (string $s, int $n) => "{$n} {$s}", array_keys($counts), $counts));
+        $worst === Severity::Attention ? $this->warn($summary.'.') : $this->error($summary.'.');
 
-        return self::FAILURE;
+        return $worst->exitCode();
     }
 }

@@ -13,4 +13,17 @@ final class InvariantReport
     {
         return $this->breaches === [];
     }
+
+    /** The most serious severity reported, or null when every check passed. */
+    public function worst(): ?Severity
+    {
+        $worst = null;
+        foreach ($this->breaches as $b) {
+            if ($worst === null || $b->severity->rank() > $worst->rank()) {
+                $worst = $b->severity;
+            }
+        }
+
+        return $worst;
+    }
 }
