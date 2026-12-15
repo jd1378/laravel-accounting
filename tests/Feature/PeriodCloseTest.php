@@ -357,4 +357,61 @@ class PeriodCloseTest extends TestCase
         $this->expectException(\OverflowException::class);
         $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31')->all();
     }
+
+    public function test_a_close_committed_while_a_balance_is_read_is_not_lost(): void
+    {
+        config(['accounting.periods.sequential_close' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
+        $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-02-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+
+        // January closes right after the reader summed the certificates.
+        $closed = false;
+        \Illuminate\Support\Facades\DB::listen(function ($query) use (&$closed) {
+            if (! $closed && str_contains($query->sql, 'accounting_period_balances')) {
+                $closed = true;
+                $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+            }
+        });
+
+        $this->assertSame(3_000, $this->bal('1100'));
+        $this->assertTrue($closed);
+        $this->assertSame(3_000, $this->bal('1100'));
+    }
+
+    public function test_a_reopen_behind_a_hard_close_leaves_no_row(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        try {
+            $this->accounting->reopenPeriod($this->ledger, '2025-06');
+            $this->fail('reopened a month behind a hard close');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('behind a hard close', $e->getMessage());
+        }
+
+        $this->assertFalse($this->ledger->periods()->where('key', '2025-06')->exists());
+        $this->assertSame('2026-02', $this->accounting->hardClosePeriod($this->ledger, '2026-02')->key);
+    }
+
+    public function test_no_period_past_a_year_end_closes_before_that_year_is_closed(): void
+    {
+        config(['accounting.periods.sequential_close' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-10'));
+
+        // Closing January would leave 2025's closing date behind a hard close for good.
+        try {
+            $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+            $this->fail('closed a period past an unclosed year end');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('Post the year-end close of fiscal year 2025 before hard-closing 2026-01', $e->getMessage());
+        }
+
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2025-12');
+        $this->assertSame([100, 0], [$this->bal('3900'), $this->bal('4000')]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
 }

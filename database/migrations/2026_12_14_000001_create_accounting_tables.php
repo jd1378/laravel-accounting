@@ -321,6 +321,12 @@ SQL);
     public function down(): void
     {
         $schema = Schema::connection($this->getConnection());
+        // A rollback must not be a second, unguarded way to erase the books.
+        // Test suites (DatabaseMigrations) roll back after every test.
+        if (! app()->runningUnitTests() && $schema->hasTable('accounting_ledgers')
+            && DB::connection($this->getConnection())->table('accounting_ledgers')->exists()) {
+            throw new \RuntimeException('The accounting tables hold ledgers: erase each one with Accounting::purgeLedger() before rolling back.');
+        }
         DB::connection($this->getConnection())->statement('DROP VIEW IF EXISTS accounting_transfer_sides');
         // Self-references (account parents, reversals) block a plain drop.
         $schema->disableForeignKeyConstraints();

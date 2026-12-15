@@ -191,4 +191,56 @@ class ReversalTest extends TestCase
         $this->assertSame(1, $this->entryCount());
         $this->assertSame('open', app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-01')->status->value);
     }
+
+    public function test_a_reversal_mirrors_the_stored_entry_not_the_relation_the_caller_loaded(): void
+    {
+        $original = $this->accounting->post($this->ledger,
+            EntryDraft::forRef('test_invoice', 'INV-1', 'issue', '2026-03-10', 'Invoice')
+                ->increase('1200', 11_000, $this->customer)->increase('4000', 10_000)->increase('2300', 1_000));
+        $this->assertSame(2, $original->transfer_count);
+
+        // A statement or admin view loaded only part of the entry's transfers.
+        $partial = \Jd1378\Accounting\Models\Entry::query()->with(['transfers' => fn ($q) => $q->where('seq', 1)])->find($original->getKey());
+        $partial->is_reversal = true; // a stale in-memory attribute is ignored too
+        $reversal = $this->accounting->reverse($partial, 'wrong customer');
+
+        $this->assertSame(2, $reversal->transfer_count);
+        $this->assertSame([0, 0, 0], [$this->bal('1200'), $this->bal('4000'), $this->bal('2300')]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_reversal_is_never_dated_before_its_original(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+
+        try {
+            $this->accounting->reverse($original, 'typo', date: '2026-03-01');
+            $this->fail('reversed an event before it happened');
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('on or after its original (2026-03-10)', $e->getMessage());
+        }
+        $this->assertSame(1, $this->entryCount());
+        $this->assertSame('2026-03-10', $this->accounting->reverse($original, 'typo', date: '2026-03-10')->entry_date->toDateString());
+    }
+
+    public function test_a_raw_reversal_dated_before_its_original_is_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('Raw entries need the triggers bypassed.');
+        }
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+        $id = (string) \Illuminate\Support\Str::ulid();
+        \Illuminate\Support\Facades\DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $original->period_id,
+            'entry_date' => '2026-03-01', 'description' => 'early', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
+            'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'reverses_entry_id' => $original->getKey(),
+            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('accounting_transfers')->insert([
+            'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-01', 'seq' => 1,
+            'debit_account_id' => $this->ledger->account('4000')->getKey(), 'credit_account_id' => $this->ledger->account('1100')->getKey(),
+            'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 100, 'base_amount' => 100, 'kind' => 'normal',
+        ]);
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertSame(["reversals_mirror_originals: entry {$id} is dated before the entry it reverses"], $messages);
+    }
 }

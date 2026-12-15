@@ -81,8 +81,8 @@ final class EntryDraft
         return new self($source->getMorphClass(), (string) $source->getKey(), self::purpose($purpose), self::date($date), $description);
     }
 
-    /** @internal Holds' own drafts, under its reserved purposes. */
-    public static function forHold(Model $source, string $purpose, DateTimeInterface|string $date, string $description): self
+    /** Holds' own drafts, under its reserved purposes: private, so only Holds reaches it (see Holds::draft()). */
+    private static function forHold(Model $source, string $purpose, DateTimeInterface|string $date, string $description): self
     {
         if (! $source->exists) {
             throw new InvalidArgumentException('Post from a saved source document: its key is the idempotency key.');

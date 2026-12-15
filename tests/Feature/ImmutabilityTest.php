@@ -40,4 +40,22 @@ class ImmutabilityTest extends TestCase
 
         $this->assertSame('Revenue', $this->ledger->account('4000')->name);
     }
+
+    public function test_a_rollback_outside_tests_does_not_erase_the_books(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100));
+        $this->app['env'] = 'production';
+        try {
+            \Illuminate\Support\Facades\Artisan::call('migrate:rollback', ['--force' => true]);
+            $this->fail('a rollback dropped tables that hold ledgers');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('purgeLedger()', $e->getMessage());
+        } finally {
+            $this->app['env'] = 'testing';
+        }
+
+        $this->assertSame(1, $this->entryCount());
+        $this->assertSame(100, $this->bal('1100'));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
 }

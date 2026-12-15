@@ -252,8 +252,9 @@ class WalletTest extends TestCase
     {
         $this->deposit('1', 100_000000);
         $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
-        // forHold() is internal: this stands in for a raw or older writer.
-        $this->accounting->post($this->ledger, EntryDraft::forHold($withdrawal, 'hold', '2026-03-11', 'Hand-made hold')
+        // forHold() is private to Holds: this stands in for a raw or older writer.
+        $forHold = \Closure::bind(fn (...$args) => EntryDraft::forHold(...$args), null, EntryDraft::class);
+        $this->accounting->post($this->ledger, $forHold($withdrawal, 'hold', '2026-03-11', 'Hand-made hold')
             ->decrease('2150', 100_000000, $this->customer, 'USDT', 10_000)
             ->increase('2160', 60_000000, $this->customer, 'USDT', 6_000)
             ->increase('2160', 40_000000, $this->customer, 'USDT', 4_000));
@@ -317,6 +318,14 @@ class WalletTest extends TestCase
         }
         // Other purposes stay free, 'holdings' included.
         $this->assertSame('holdings', EntryDraft::for($withdrawal, 'holdings', '2026-03-11', 'x')->purpose);
+
+        // Holds' own factory is not reachable from application code either.
+        try {
+            EntryDraft::forHold($withdrawal, 'hold_end', '2026-03-11', 'x');
+            $this->fail('an application draft took a hold purpose through forHold()');
+        } catch (\Error $e) {
+            $this->assertStringContainsString('private method', $e->getMessage());
+        }
     }
 
     public function test_place_does_not_replay_a_hold_that_was_reversed_or_ended(): void
@@ -380,5 +389,74 @@ class WalletTest extends TestCase
         $this->expectException(InvalidEntry::class);
         $this->expectExceptionMessage('between two liability accounts');
         $this->accounting->holds($this->ledger)->place($withdrawal, '1150', '2160', 100, $this->customer, 'USDT', 1);
+    }
+
+    public function test_a_future_dated_deposit_does_not_fund_a_withdrawal_today(): void
+    {
+        // Within max_future_days; the user has nothing today.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'F', 'deposit', '2026-04-04', 'Deposit')
+            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('2150', 100_000000, $this->customer, 'USDT', 10_000));
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+
+        try {
+            $this->accounting->holds($this->ledger)->place($withdrawal, '2150', '2160', 100_000000, $this->customer, 'USDT', 10_000);
+            $this->fail('held money the user has only from 2026-04-04');
+        } catch (InsufficientBalance $e) {
+            $this->assertStringContainsString('on or after 2026-03-15', $e->getMessage());
+        }
+        $this->assertSame(0, $this->accounting->balance($this->ledger->account('2150'), '2026-03-15', $this->customer)->amount);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_backdated_decrease_cannot_take_a_balance_negative_in_between(): void
+    {
+        $this->deposit('1', 100_000000);                                         // 2026-03-10
+        $this->accounting->post($this->ledger, $this->withdraw('1', 100_000000)); // 2026-03-11: 0
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '2', 'deposit', '2026-03-13', 'Deposit')
+            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('2150', 100_000000, $this->customer, 'USDT', 10_000));     // 2026-03-13: 100
+
+        // 50 out on 03-10 leaves 50 all time, but -50 on 03-11 and 03-12.
+        $late = EntryDraft::forRef('wd', 'late', 'withdraw', '2026-03-10', 'Backdated withdrawal')
+            ->decrease('2150', 50_000000, $this->customer, 'USDT', 5_000)
+            ->decrease('1150', 50_000000, currency: 'USDT', baseAmount: 5_000);
+        $this->expectException(InsufficientBalance::class);
+        $this->accounting->post($this->ledger, $late);
+    }
+
+    public function test_a_shortfall_hidden_by_a_future_deposit_is_reported(): void
+    {
+        $deposit = $this->deposit('1', 100_000000);
+        $this->accounting->post($this->ledger, $this->withdraw('1', 100_000000));
+        $this->accounting->reverse($deposit, 'chargeback');                     // -100 from today
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'F', 'deposit', '2026-04-04', 'Deposit')
+            ->increase('1150', 200_000000, currency: 'USDT', baseAmount: 20_000)
+            ->increase('2150', 200_000000, $this->customer, 'USDT', 20_000));  // +100 all time
+
+        $this->assertSame(100_000000, $this->usdt('2150'));
+        $breaches = $this->accounting->verify()->breaches;
+        $this->assertSame(['never_negative_balances'], array_values(array_unique(array_map(fn ($b) => $b->invariant, $breaches))));
+        $this->assertSame(-100_000000, $breaches[0]->context['balance']);
+    }
+
+    public function test_holds_record_who_placed_settled_and_released_them(): void
+    {
+        $this->deposit('1', 100_000000);
+        $holds = $this->accounting->holds($this->ledger);
+        $admin = Customer::query()->create(['name' => 'Approver']);
+        $a = Invoice::query()->create(['number' => 'WD-1']);
+        $b = Invoice::query()->create(['number' => 'WD-2']);
+
+        $entries = [
+            $holds->place($a, '2150', '2160', 30_000000, $this->customer, 'USDT', 3_000, actor: $admin),
+            $holds->settle($a, paidFrom: '1150', actor: $admin),
+            $holds->place($b, '2150', '2160', 20_000000, $this->customer, 'USDT', 2_000, actor: $admin),
+            $holds->release($b, actor: $admin),
+        ];
+
+        foreach ($entries as $e) {
+            $this->assertSame([$admin->getMorphClass(), (string) $admin->getKey()], [$e->actor_type, $e->actor_id]);
+        }
     }
 }

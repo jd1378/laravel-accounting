@@ -492,4 +492,70 @@ class MultiCurrencyTest extends TestCase
         $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
         $this->assertCount(1, preg_grep('/^transfers_match_their_accounts: debit side of transfer \d+ breaks/', $messages));
     }
+
+    public function test_a_revaluation_is_not_dated_before_a_later_reversal_of_an_earlier_one(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-01-10'));
+        $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
+        $r1 = $this->accounting->revalue($this->ledger, '2026-01-31', $at(105));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->assertSame('2026-03-15', $this->accounting->reverse($r1, 'wrong rate')->entry_date->toDateString());
+
+        try {
+            // Measured against 10_500 on 02-28, then the reversal takes 500 off again on 03-15.
+            $this->accounting->revalue($this->ledger, '2026-02-28', $at(103));
+            $this->fail('revalued under a later reversal of an earlier run');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('A reversal of an earlier revaluation is dated 2026-03-15', $e->getMessage());
+        }
+
+        $this->accounting->revalue($this->ledger, '2026-03-15', $at(103));
+        $this->assertSame(10_300, $this->bal('1150'));
+        $this->assertSame(300, $this->bal('7900'));
+    }
+
+    public function test_a_declared_result_in_an_exchanged_currency_is_carried_exactly(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+        // Carried at 10_000, sold for 11_000: the gain is 1_000, not 1_001.
+        $sell = fn (int $gain) => EntryDraft::forRef('swap', (string) $gain, 'convert', '2026-03-12', 'Sell USDT')
+            ->decrease('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('1100', 11_000)
+            ->exchangeGain('USDT', $gain);
+
+        foreach ([1_001, 999] as $wrong) {
+            try {
+                $this->accounting->post($this->ledger, $sell($wrong));
+                $this->fail("a declared gain of {$wrong} was booked as 1000");
+            } catch (InvalidEntry $e) {
+                $this->assertStringContainsString('must balance exactly', $e->getMessage());
+            }
+        }
+        $this->accounting->post($this->ledger, $sell(1_000));
+        $this->assertSame([1_000, 0], [$this->bal('7900'), $this->bal('1150')]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_holding_sold_at_its_current_value_instead_of_its_carrying_value_is_reported(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1160', 'name' => 'USDT at cost', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+            ['code' => '1170', 'name' => 'USDT at cost, other', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+        ]);
+        $buy = fn (string $code) => EntryDraft::forRef('buy', $code, 'convert', '2026-03-10', 'Buy USDT')
+            ->increase($code, 100_000000, currency: 'USDT', baseAmount: 10_000)->decrease('1100', 10_000);
+        $this->accounting->post($this->ledger, $buy('1160'));
+        $this->accounting->post($this->ledger, $buy('1170'));
+
+        // Right: relieve the carrying value, declare the gain.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('sell', '1160', 'convert', '2026-03-12', 'Sell USDT')
+            ->decrease('1160', 100_000000, currency: 'USDT', baseAmount: 10_000)->increase('1100', 11_000)->exchangeGain('USDT', 1_000));
+        $this->assertTrue($this->accounting->verify()->ok());
+
+        // Wrong: relieved at today's value, the gain stays on the asset.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('sell', '1170', 'convert', '2026-03-12', 'Sell USDT')
+            ->decrease('1170', 100_000000, currency: 'USDT', baseAmount: 11_000)->increase('1100', 11_000));
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertSame(['empty_holdings_carry_no_value: account 1170 holds no USDT but carries -1000 in the base currency'], $messages);
+    }
 }

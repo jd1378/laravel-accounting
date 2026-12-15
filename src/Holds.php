@@ -65,6 +65,7 @@ final class Holds
         ?string $currency = null,
         ?int $baseAmount = null,
         ?string $description = null,
+        ?Model $actor = null,
     ): Entry {
         $fromAccount = $from instanceof Account ? $from : $this->ledger->account($from);
         $heldAccount = $heldIn instanceof Account ? $heldIn : $this->ledger->account($heldIn);
@@ -76,7 +77,7 @@ final class Holds
             throw new InvalidEntry('A hold moves money owed to someone between two liability accounts.');
         }
 
-        $placed = $this->poster->post($this->ledger, EntryDraft::forHold($source, self::PLACE, $this->ledger->today(), $description ?? 'Hold placed')
+        $placed = $this->poster->post($this->ledger, $this->draft($source, self::PLACE, $description ?? 'Hold placed', $actor)
             ->decrease($fromAccount, $amount, $party, $currency, $baseAmount, 'Held')
             ->increase($heldAccount, $amount, $party, $currency, $baseAmount, 'Held'));
         // A replay must not report money as held when it no longer is: the
@@ -89,19 +90,19 @@ final class Holds
     }
 
     /** The held money left the business: it comes out of the held account and out of $paidFrom (e.g. the hot wallet). */
-    public function settle(Model $source, string|Account $paidFrom, ?string $description = null): Entry
+    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null): Entry
     {
         $paid = $paidFrom instanceof Account ? $paidFrom : $this->ledger->account($paidFrom);
 
-        return $this->end($source, fn (array $line) => EntryDraft::forHold($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold settled')
+        return $this->end($source, fn (array $line) => $this->draft($source, $this->endPurpose($source), $description ?? 'Hold settled', $actor)
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
             ->decrease($paid, $line['amount'], null, $line['currency'], $line['base'], 'Settled'));
     }
 
     /** The hold is cancelled: the money goes back where it came from. */
-    public function release(Model $source, ?string $description = null): Entry
+    public function release(Model $source, ?string $description = null, ?Model $actor = null): Entry
     {
-        return $this->end($source, fn (array $line) => EntryDraft::forHold($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold released')
+        return $this->end($source, fn (array $line) => $this->draft($source, $this->endPurpose($source), $description ?? 'Hold released', $actor)
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released')
             ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'));
     }
@@ -118,6 +119,18 @@ final class Holds
         }
 
         return $this->ends($source)->contains(fn (Entry $e) => ! $e->reversal()->exists()) ? self::ENDED : self::HELD;
+    }
+
+    /**
+     * A draft under a reserved purpose, dated today in the ledger's timezone.
+     * EntryDraft::forHold() is private, so no application draft can pass for
+     * a placement or an outcome; this closure runs in EntryDraft's scope.
+     */
+    private function draft(Model $source, string $purpose, string $description, ?Model $actor): EntryDraft
+    {
+        $forHold = \Closure::bind(fn (...$args) => EntryDraft::forHold(...$args), null, EntryDraft::class);
+
+        return $forHold($source, $purpose, $this->ledger->today(), $description)->by($actor);
     }
 
     /** Whether $purpose is one Holds owns: application drafts may not use it. */

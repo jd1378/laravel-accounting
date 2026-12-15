@@ -115,11 +115,12 @@ final class Poster
     }
 
     /**
-     * Correct an entry by posting its exact mirror: every transfer with its
-     * sides swapped. Dated on the original's date while its period still
+     * Correct an entry by posting its exact mirror: every stored transfer
+     * with its sides swapped (re-read by id: the model passed in only names
+     * the entry). Dated on the original's date while its period still
      * takes it (open, or soft-closed for an adjusting original), else today
      * in the ledger's timezone; an explicit $date (Y-m-d, within
-     * max_future_days) overrides. Idempotent: reversing twice returns the
+     * max_future_days, never before the original's) overrides. Idempotent: reversing twice returns the
      * same reversal, and an explicit $date other than that reversal's date
      * is refused, also when two reversals race. A hold's placement is not
      * reversed while its outcome stands (reverse the outcome first), nor a
@@ -134,6 +135,9 @@ final class Poster
         if (! $original->exists) {
             throw new \InvalidArgumentException('Reverse a saved entry.');
         }
+        // Mirror the stored entry, never the caller's model: a relation loaded
+        // with a constraint (or replaced in memory) would reverse only part of it.
+        $original = Entry::query()->with(['ledger', 'transfers'])->findOrFail($original->getKey());
         if ($original->is_reversal) {
             throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
         }
@@ -144,17 +148,22 @@ final class Poster
             throw new CannotReverse('A reversal needs a reason.');
         }
 
-        $original->loadMissing(['ledger', 'transfers']);
         $ledger = $original->ledger;
         $label = $original->number ?? $original->getKey();
 
+        // Never before the original: reports between the two dates would show
+        // the undoing of an event that had not happened yet.
+        $originalDay = $original->entry_date->toDateString();
         if ($date === null) {
             // The mirror is adjusting when the original is, so a soft-closed
             // period still takes the reversal of an adjustment on its own date.
-            $originalDay = $original->entry_date->toDateString();
-            $day = Dates::day($this->periods->accepts($ledger, $originalDay, $original->is_adjustment) ? $originalDay : $ledger->today());
+            $day = Dates::day($this->periods->accepts($ledger, $originalDay, $original->is_adjustment)
+                ? $originalDay : max($originalDay, $ledger->today()->toDateString()));
         } else {
             $day = Dates::day($date);
+            if ($day->toDateString() < $originalDay) {
+                throw new CannotReverse("A reversal is dated on or after its original ({$originalDay}), not on {$day->toDateString()}.");
+            }
             $this->assertNotTooFarAhead($ledger, $day);
         }
         $description = "Reversal of {$label}: ".trim($reason);
@@ -256,6 +265,11 @@ final class Poster
         // Lock order: ledger (shared), then the number counter, then the
         // period, then balance locks.
         $ledger = $this->periods->lockForPosting($ledger);
+        // The period checks below are plain reads. PostgreSQL turns a stale
+        // REPEATABLE READ snapshot into a serialization failure (the entry
+        // guard locks the period); MySQL would let an entry into a period
+        // closed after the snapshot, and a stale never_negative check pass.
+        AccountingDb::assertReadCommitted('Posting', ['mysql', 'mariadb']);
         [$transfers, $ordinary] = $build($ledger);
         if ($transfers === []) {
             throw new InvalidEntry('An entry needs at least one transfer.');
@@ -315,12 +329,6 @@ final class Poster
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
         $guarded = $guardNegative ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
-        if ($guarded !== []) {
-            // PostgreSQL turns a stale REPEATABLE READ snapshot into a
-            // serialization failure at the balance lock; MySQL would let the
-            // check below read the stale snapshot silently.
-            AccountingDb::assertReadCommitted('A posting that decreases a never_negative balance', ['mysql', 'mariadb']);
-        }
 
         $db = AccountingDb::connection();
         $entryId = (string) Str::ulid();
@@ -377,12 +385,14 @@ final class Poster
         }
 
         // Checked after writing, under the balance locks taken above: the
-        // derived balance now includes this entry and every committed one.
+        // derived balance now includes this entry and every committed one. It
+        // must hold on the entry's date and on every later date, so neither a
+        // backdated decrease nor a future-dated deposit can hide a shortfall.
         foreach ($guarded as [$account, $currency, $partyType, $partyId]) {
-            $balance = $this->balances->units($account, $currency, $partyType, $partyId);
+            $balance = $this->balances->lowestUnitsFrom($account, $currency, $partyType, $partyId, $date->toDateString());
             if ($balance < 0) {
                 $who = $partyId === null ? '' : " for {$partyType}:{$partyId}";
-                throw new InsufficientBalance("Account {$account->code}{$who} would go to {$balance} {$currency}; it may not go below zero.");
+                throw new InsufficientBalance("Account {$account->code}{$who} would go to {$balance} {$currency} on or after {$date->toDateString()}; it may not go below zero.");
             }
         }
 
@@ -446,8 +456,9 @@ final class Poster
      *      exchange.
      *   3. The caller's lines balance in base amounts within 1 per foreign
      *      line that moves units (conversion rounding; an exchange result
-     *      earns no tolerance); a mistyped base amount is refused, it never
-     *      becomes an exchange result.
+     *      earns no tolerance, and with one declared in a currency whose
+     *      units move the entry balances exactly); a mistyped base amount
+     *      is refused, it never becomes an exchange result.
      *   4. Where a currency's units net to zero, its base amounts may differ
      *      by at most 1 per line that moves units.
      *   No base amount the caller writes may exceed
@@ -547,6 +558,15 @@ final class Poster
             $c = $unbalanced[0];
             throw new InvalidEntry("Increases and decreases in {$c} differ by {$groups[$c]['amount']}; an entry must balance."
                 .' Check which accounts go up and which go down: '.implode('; ', (new EntryPreview($lines, []))->journal()));
+        }
+        // A declared result in a currency whose units move is folded into that
+        // currency's exchange row, which takes whatever the lines leave: the
+        // whole entry must then balance exactly, or the result would be rewritten.
+        $foldedResult = array_filter($groups, fn ($g) => $g['amount'] !== 0 && $g['result'] !== 0) !== [];
+        if ($foldedResult && $baseTotal !== 0) {
+            throw new InvalidEntry("Base amounts differ by {$baseTotal}; with an exchange result declared in a currency that is also exchanged, "
+                .'the lines and the result must balance exactly (an exchange result earns no tolerance). '
+                .implode('; ', (new EntryPreview($lines, []))->journal()));
         }
         if (abs($baseTotal) > $foreignLines) {
             throw new InvalidEntry("Base amounts differ by {$baseTotal}; an entry must balance in the base currency "

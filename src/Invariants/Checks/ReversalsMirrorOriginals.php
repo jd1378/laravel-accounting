@@ -10,7 +10,7 @@ use Jd1378\Accounting\Support\AccountingDb;
 /**
  * A reversal is the exact mirror of its original, transfer by transfer (each
  * with its sides swapped: same accounts, parties, currency, amounts and
- * kind), and is never itself reversed.
+ * kind), is dated on or after it, and is never itself reversed.
  */
 final class ReversalsMirrorOriginals implements Invariant
 {
@@ -27,20 +27,26 @@ final class ReversalsMirrorOriginals implements Invariant
             ->join('accounting_entries as o', 'o.id', '=', 'r.reverses_entry_id')
             ->where('r.ledger_id', $ledger->getKey())
             ->whereNotNull('o.reverses_entry_id')
+            ->limit(Breach::LIST_LIMIT + 1)
             ->pluck('r.id');
-        foreach ($chained as $id) {
-            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} reverses a reversal", ['entry_id' => $id]);
-        }
+        yield from $this->list($ledger, $chained, 'reverses a reversal', 'reversals of reversals');
 
         $foreign = $db->table('accounting_entries as r')
             ->leftJoin('accounting_entries as o', fn ($j) => $j->on('o.id', '=', 'r.reverses_entry_id')->on('o.ledger_id', '=', 'r.ledger_id'))
             ->where('r.ledger_id', $ledger->getKey())
             ->whereNotNull('r.reverses_entry_id')
             ->whereNull('o.id')
+            ->limit(Breach::LIST_LIMIT + 1)
             ->pluck('r.id');
-        foreach ($foreign as $id) {
-            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} reverses an entry outside this ledger", ['entry_id' => $id]);
-        }
+        yield from $this->list($ledger, $foreign, 'reverses an entry outside this ledger', 'reversals of entries outside this ledger');
+
+        $early = $db->table('accounting_entries as r')
+            ->join('accounting_entries as o', 'o.id', '=', 'r.reverses_entry_id')
+            ->where('r.ledger_id', $ledger->getKey())
+            ->whereColumn('r.entry_date', '<', 'o.entry_date')
+            ->limit(Breach::LIST_LIMIT + 1)
+            ->pluck('r.id');
+        yield from $this->list($ledger, $early, 'is dated before the entry it reverses', 'reversals dated before their original');
 
         // Each original transfer, sides swapped, counts +1; each reversal
         // transfer counts -1. Any row left over is not mirrored.
@@ -63,6 +69,20 @@ final class ReversalsMirrorOriginals implements Invariant
         }
         if ($unmatched->count() > Breach::LIST_LIMIT) {
             yield Breach::truncated($this->name(), $ledger->getKey(), 'unmatched reversal rows');
+        }
+    }
+
+    /**
+     * @param  \Illuminate\Support\Collection<int, string>  $ids  at most LIST_LIMIT + 1
+     * @return iterable<Breach>
+     */
+    private function list(Ledger $ledger, \Illuminate\Support\Collection $ids, string $what, string $plural): iterable
+    {
+        foreach ($ids->take(Breach::LIST_LIMIT) as $id) {
+            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} {$what}", ['entry_id' => $id]);
+        }
+        if ($ids->count() > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), $plural);
         }
     }
 }

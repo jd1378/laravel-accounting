@@ -981,6 +981,51 @@ PHP;
         $this->assertSame(100, $this->bal('1100'));
     }
 
+    public function test_clearing_the_purge_flag_before_commit_does_not_free_a_certificate_row(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $closed = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        $this->assertRefused(fn () => DB::transaction(function () use ($closed) {
+            DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
+            DB::table('accounting_period_balances')->where('period_id', $closed->getKey())->delete();
+            DB::select("select set_config('accounting.purge_ledger', '', true)");
+        }), 'certificate rows deleted under a flag cleared before commit', 'only a whole ledger is purged');
+
+        $this->assertSame(2, DB::table('accounting_period_balances')->where('period_id', $closed->getKey())->count());
+        $this->assertSame(100, $this->bal('1100'));
+    }
+
+    public function test_close_and_reopen_records_are_written_by_their_transitions_only(): void
+    {
+        $manager = app(PeriodManager::class);
+        $this->accounting->softClosePeriod($this->ledger, '2026-01', $this->customer);
+        $jan = $manager->ensure($this->ledger, '2026-01')->getKey();
+        $feb = $manager->ensure($this->ledger, '2026-02')->getKey();
+
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $jan)->update(['soft_closed_by_id' => 'someone-else']),
+            'soft closer rewritten', 'keeps its soft-close record');
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $jan)->update(['status' => 'open', 'soft_closed_at' => null]),
+            'soft close erased by a reopen', 'keeps its soft-close record');
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $feb)->update(['reopened_at' => '2020-01-01']),
+            'reopen invented', 'keeps its reopen record');
+        $this->assertRefused(fn () => DB::table('accounting_periods')->where('id', $feb)->update(['closed_by_id' => '1', 'closed_by_type' => 'user']),
+            'closer of an open period', 'has no closer');
+
+        // Each transition stamps the database clock, whatever the writer sent.
+        DB::table('accounting_periods')->where('id', $feb)->update(['status' => 'soft_closed', 'soft_closed_at' => '2001-01-01 00:00:00']);
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+        $closed = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $dbNow = substr(DB::selectOne("select (now() at time zone 'UTC')::date as d")->d, 0, 10);
+        foreach ([
+            DB::table('accounting_periods')->where('id', $feb)->value('soft_closed_at'),
+            DB::table('accounting_periods')->where('id', $closed->getKey())->value('closed_at'),
+            DB::table('accounting_entries')->where('source_id', 'S1')->value('created_at'),
+        ] as $stamp) {
+            $this->assertSame($dbNow, substr((string) $stamp, 0, 10));
+        }
+    }
+
     public function test_accounts_are_never_deleted_and_a_moved_subtree_counts_toward_the_depth_limit(): void
     {
         $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('2300')->getKey())->delete(),

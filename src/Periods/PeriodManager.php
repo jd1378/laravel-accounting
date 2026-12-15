@@ -209,12 +209,18 @@ final class PeriodManager
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A reopen');
             $this->assertAfterStart($ledger, $key);
-            $period = $this->ensure($ledger, $key);
+            $existing = Period::query()->where('ledger_id', $ledger->getKey())->where('key', $key)->first();
+            if ($existing?->status === PeriodStatus::Open) {
+                return $existing;
+            }
+            // Checked before a row is created: an open row behind a hard close
+            // would block every later close.
+            if ($existing?->isClosed() || $this->closedThrough($ledger) > $this->calendar->bounds($key)[0]->toDateString()) {
+                throw new PeriodNotClosable("Period {$key} is behind a hard close and cannot reopen.");
+            }
+            $period = $existing ?? $this->ensure($ledger, $key);
             if ($period->status === PeriodStatus::Open) {
                 return $period;
-            }
-            if ($period->isClosed() || $this->closedThrough($ledger) > $period->starts_on->toDateString()) {
-                throw new PeriodNotClosable("Period {$key} is behind a hard close and cannot reopen.");
             }
             // Later soft-closed periods reopen too: a soft close never sits
             // after an open period.
@@ -223,11 +229,9 @@ final class PeriodManager
                 ->where('status', PeriodStatus::SoftClosed->value)
                 ->where('starts_on', '>=', $period->starts_on->toDateString())
                 ->get()
+                // The soft close stays on record next to the reopen.
                 ->each(fn (Period $p) => $p->forceFill([
                     'status' => PeriodStatus::Open,
-                    'soft_closed_at' => null,
-                    'soft_closed_by_type' => null,
-                    'soft_closed_by_id' => null,
                     'reopened_at' => CarbonImmutable::now(),
                     'reopened_by_type' => $actor?->getMorphClass(),
                     'reopened_by_id' => $actor === null ? null : (string) $actor->getKey(),
@@ -238,17 +242,22 @@ final class PeriodManager
     }
 
     /**
-     * The year-end close is dated on the year's last day: once the year's
-     * last period is hard-closed it could never post, and every later year
-     * would be refused. So that period closes only after revenue and
-     * expenses are swept (a year with nothing to sweep needs no close).
+     * The year-end close is dated on the year's last day: once a hard close
+     * covers that day it could never post, and every later year would be
+     * refused. So no period that ends on or after a fiscal year's end closes
+     * before that year's revenue and expenses are swept (a year with nothing
+     * to sweep needs no close), whatever order periods close in.
      */
     private function assertYearClosed(Ledger $ledger, Period $period): void
     {
-        $yearEnd = $this->calendar->fiscalYearBounds($this->calendar->fiscalYear($period->key))[1]->toDateString();
-        if ($period->ends_before->toDateString() !== $yearEnd) {
-            return;
+        // The latest year end on or before the period's end: its own year's,
+        // or else the end of the year before it.
+        [$yearStart, $yearEnd] = $this->calendar->fiscalYearBounds($this->calendar->fiscalYear($period->key));
+        $yearEnd = $period->ends_before->toDateString() === $yearEnd->toDateString() ? $yearEnd->toDateString() : $yearStart->toDateString();
+        if ($this->closedThrough($ledger) >= $yearEnd) {
+            return; // that close already required the sweep
         }
+        $year = $this->calendar->fiscalYear($this->calendar->key(CarbonImmutable::parse($yearEnd, 'UTC')->subDay()));
         $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('s.ledger_id', $ledger->getKey())
@@ -259,7 +268,7 @@ final class PeriodManager
             ->selectRaw('1')
             ->exists();
         if ($unclosed) {
-            throw new PeriodNotClosable("Post the year-end close of fiscal year {$period->fiscal_year} before hard-closing {$period->key}.");
+            throw new PeriodNotClosable("Post the year-end close of fiscal year {$year} before hard-closing {$period->key}.");
         }
     }
 

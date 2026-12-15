@@ -79,5 +79,6 @@ return [
         Checks\ClosedPeriodsUnchanged::class,
         Checks\NumbersAreGapless::class,
         Checks\NeverNegativeBalances::class,
+        Checks\EmptyHoldingsCarryNoValue::class,
     ],
 ];

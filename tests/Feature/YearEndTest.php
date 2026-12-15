@@ -139,10 +139,14 @@ class YearEndTest extends TestCase
         $period = $this->ledger->periods()->where('key', '2026-02')->first();
         $this->assertSame((string) $this->customer->getKey(), $period->soft_closed_by_id);
 
-        $this->accounting->reopenPeriod($this->ledger, '2026-02', $this->customer);
+        $clerk = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Clerk']);
+        $this->accounting->reopenPeriod($this->ledger, '2026-02', $clerk);
         $period->refresh();
-        $this->assertNull($period->soft_closed_by_id);
-        $this->assertSame((string) $this->customer->getKey(), $period->reopened_by_id);
+        // The reopen is recorded next to the soft close it undid.
+        $this->assertSame('open', $period->status->value);
+        $this->assertSame((string) $this->customer->getKey(), $period->soft_closed_by_id);
+        $this->assertNotNull($period->soft_closed_at);
+        $this->assertSame((string) $clerk->getKey(), $period->reopened_by_id);
     }
 
     public function test_a_year_is_not_closed_before_it_ends(): void

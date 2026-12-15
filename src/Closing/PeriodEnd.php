@@ -66,7 +66,17 @@ final class PeriodEnd
         if ($later !== null) {
             // An earlier revaluation would shift the book values a later one
             // already brought to target.
-            throw new InvalidEntry("A revaluation dated {$later} exists; revalue on or after it.");
+            throw new InvalidEntry("A revaluation dated {$later->toDateString()} exists; revalue on or after it.");
+        }
+        // A later reversal of a revaluation dated on or before $day would undo
+        // a difference this run measures against, once more, on its own date.
+        $laterReversal = Entry::query()
+            ->where('ledger_id', $ledger->getKey())
+            ->where('entry_date', '>', $day)
+            ->whereHas('reverses', fn ($q) => $q->where('source_type', Poster::REVALUATION_SOURCE)->where('entry_date', '<=', $day))
+            ->value('entry_date');
+        if ($laterReversal !== null) {
+            throw new InvalidEntry("A reversal of an earlier revaluation is dated {$laterReversal->toDateString()}; revalue on or after it.");
         }
 
         $exchange = $this->poster->exchangeAccount($ledger)->code;

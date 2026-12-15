@@ -23,9 +23,10 @@ use Illuminate\Support\Facades\DB;
  * entries, transfers, accounts, periods and certificate rows for the rest of
  * the transaction. At commit, every entry, transfer, account, closed or
  * soft-closed period and counter deleted that way must have taken its ledger
- * with it, and no closed period may have lost a certificate row: the flag
- * erases a whole ledger, never single rows. Any SQL session can set it: the
- * real control is that only the application role can write these tables.
+ * with it, and a closed period that stays must still hold a certificate equal
+ * to what its entries sum to (whatever the flag says by then): the flag erases
+ * a whole ledger, never single rows. Any SQL session can set it: the real
+ * control is that only the application role can write these tables.
  *
  * The functions run with search_path = pg_catalog, <schema>, pg_temp, so a
  * table or function of another schema, or a temporary one, cannot stand in
@@ -145,6 +146,27 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER accounting_sequences_guard BEFORE UPDATE OR DELETE ON accounting_sequences
   FOR EACH ROW EXECUTE FUNCTION accounting_sequences_guard();
 
+-- ---- Certificate ---------------------------------------------------------
+-- A period's certificate rows are exactly what its entries sum to, per
+-- account, currency and party.
+CREATE OR REPLACE FUNCTION accounting_certificate_matches(period bpchar) RETURNS boolean AS $$
+  WITH stored AS (
+    SELECT account_id, currency, party_key, net_amount, base_debit, base_credit
+      FROM accounting_period_balances WHERE period_id = period
+  ), live AS (
+    SELECT s.account_id, s.currency,
+           CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END AS party_key,
+           sum(s.amount) AS net_amount,
+           sum(CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END) AS base_debit,
+           sum(CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END) AS base_credit
+      FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
+     WHERE e.period_id = period
+     GROUP BY 1, 2, 3
+  )
+  SELECT NOT EXISTS (SELECT * FROM stored EXCEPT ALL SELECT * FROM live)
+     AND NOT EXISTS (SELECT * FROM live EXCEPT ALL SELECT * FROM stored);
+$$ LANGUAGE sql STABLE;
+
 -- ---- Purge erases whole ledgers -------------------------------------------
 -- Deferred: a purge deletes the ledger row last. Rows the purge flag let a
 -- transaction delete are only gone for good with their whole ledger, so the
@@ -152,9 +174,11 @@ CREATE TRIGGER accounting_sequences_guard BEFORE UPDATE OR DELETE ON accounting_
 CREATE OR REPLACE FUNCTION accounting_purge_complete() RETURNS trigger AS $$
 BEGIN
   IF TG_TABLE_NAME = 'accounting_period_balances' THEN
-    -- Without the flag, only a not-yet-closed period's stray row could be
-    -- deleted (a close clears them first).
-    IF EXISTS (SELECT 1 FROM accounting_periods WHERE id = OLD.period_id AND status = 'closed' AND accounting_purging(ledger_id)) THEN
+    -- Not the flag (it may be reset before commit): a closed period still
+    -- here must still be fully certified. A close that cleared stray rows of
+    -- its period before certifying it passes; a lost certificate row fails.
+    IF EXISTS (SELECT 1 FROM accounting_periods WHERE id = OLD.period_id AND status = 'closed')
+       AND NOT accounting_certificate_matches(OLD.period_id) THEN
       RAISE EXCEPTION 'accounting: a certificate row of closed period % was deleted; only a whole ledger is purged', OLD.period_id;
     END IF;
   ELSIF EXISTS (SELECT 1 FROM accounting_ledgers WHERE id = OLD.ledger_id) THEN
@@ -190,6 +214,8 @@ BEGIN
   IF accounting_purging(NEW.ledger_id) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
+  -- When it was recorded: the database clock (UTC), not a writer's.
+  NEW.created_at := now() AT TIME ZONE 'UTC';
   SELECT starts_on INTO l FROM accounting_ledgers WHERE id = NEW.ledger_id FOR SHARE;
   IF l.starts_on IS NOT NULL AND NEW.entry_date < l.starts_on THEN
     RAISE EXCEPTION 'accounting: entry date % is before the books start (%)', NEW.entry_date, l.starts_on;
@@ -413,8 +439,10 @@ BEGIN
     RAISE EXCEPTION 'accounting: % period % cannot be deleted; only an open period can', OLD.status, OLD.key;
   END IF;
   IF TG_OP = 'INSERT' THEN
-    IF NEW.status <> 'open' THEN
-      RAISE EXCEPTION 'accounting: a period is created open';
+    IF NEW.status <> 'open'
+       OR num_nonnulls(NEW.soft_closed_at, NEW.soft_closed_by_type, NEW.soft_closed_by_id,
+                       NEW.reopened_at, NEW.reopened_by_type, NEW.reopened_by_id, NEW.closed_by_type, NEW.closed_by_id) > 0 THEN
+      RAISE EXCEPTION 'accounting: a period is created open, with no close or reopen on record';
     END IF;
     IF accounting_purging(NEW.ledger_id) THEN
       RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
@@ -437,6 +465,25 @@ BEGIN
   IF OLD.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: period % is closed and final; corrections post into an open period', OLD.key;
   END IF;
+  -- Who and when: a transition writes its own record, stamped with the
+  -- database clock (UTC); every other record stays as it was.
+  IF NEW.status = 'soft_closed' AND OLD.status <> 'soft_closed' THEN
+    NEW.soft_closed_at := now() AT TIME ZONE 'UTC';
+  ELSIF (NEW.soft_closed_at, NEW.soft_closed_by_type, NEW.soft_closed_by_id)
+        IS DISTINCT FROM (OLD.soft_closed_at, OLD.soft_closed_by_type, OLD.soft_closed_by_id) THEN
+    RAISE EXCEPTION 'accounting: period % keeps its soft-close record; only a soft close writes it', OLD.key;
+  END IF;
+  IF NEW.status = 'open' AND OLD.status = 'soft_closed' THEN
+    NEW.reopened_at := now() AT TIME ZONE 'UTC';
+  ELSIF (NEW.reopened_at, NEW.reopened_by_type, NEW.reopened_by_id)
+        IS DISTINCT FROM (OLD.reopened_at, OLD.reopened_by_type, OLD.reopened_by_id) THEN
+    RAISE EXCEPTION 'accounting: period % keeps its reopen record; only a reopen writes it', OLD.key;
+  END IF;
+  IF NEW.status = 'closed' THEN
+    NEW.closed_at := now() AT TIME ZONE 'UTC';
+  ELSIF num_nonnulls(NEW.closed_by_type, NEW.closed_by_id) > 0 THEN
+    RAISE EXCEPTION 'accounting: period % is not closed and has no closer', OLD.key;
+  END IF;
   IF NEW.status = 'soft_closed' AND OLD.status <> 'soft_closed' THEN
     -- The posting/close lock for a soft close too: an ordinary entry in
     -- flight commits first, or waits and is refused by the entry guard.
@@ -455,31 +502,7 @@ BEGIN
     IF NEW.entry_count IS DISTINCT FROM (SELECT count(*) FROM accounting_entries WHERE period_id = NEW.id) THEN
       RAISE EXCEPTION 'accounting: period % closes with a wrong entry count', OLD.key;
     END IF;
-    IF EXISTS (
-      (SELECT account_id, currency, party_key, net_amount, base_debit, base_credit
-         FROM accounting_period_balances WHERE period_id = NEW.id)
-      EXCEPT ALL
-      (SELECT s.account_id, s.currency,
-              CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END,
-              sum(s.amount),
-              sum(CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END),
-              sum(CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END)
-         FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
-        WHERE e.period_id = NEW.id
-        GROUP BY 1, 2, 3)
-    ) OR EXISTS (
-      (SELECT s.account_id, s.currency,
-              CASE WHEN s.party_id IS NULL THEN '' ELSE s.party_type || ':' || s.party_id END,
-              sum(s.amount),
-              sum(CASE WHEN s.base_amount > 0 THEN s.base_amount ELSE 0 END),
-              sum(CASE WHEN s.base_amount < 0 THEN -s.base_amount ELSE 0 END)
-         FROM accounting_transfer_sides s JOIN accounting_entries e ON e.id = s.entry_id
-        WHERE e.period_id = NEW.id
-        GROUP BY 1, 2, 3)
-      EXCEPT ALL
-      (SELECT account_id, currency, party_key, net_amount, base_debit, base_credit
-         FROM accounting_period_balances WHERE period_id = NEW.id)
-    ) THEN
+    IF NOT accounting_certificate_matches(NEW.id) THEN
       RAISE EXCEPTION 'accounting: period % closes with a certificate that does not match its entries', OLD.key;
     END IF;
   END IF;
@@ -531,7 +554,8 @@ BEGIN
     'accounting_sequences_guard()', 'accounting_purge_complete()', 'accounting_entries_insert_guard()',
     'accounting_transfer_side_ok(text, text, text, text, text)', 'accounting_transfers_insert_guard()',
     'accounting_entry_complete()', 'accounting_accounts_guard()', 'accounting_ledgers_guard()',
-    'accounting_currencies_guard()', 'accounting_periods_guard()', 'accounting_period_balances_insert_guard()'
+    'accounting_currencies_guard()', 'accounting_periods_guard()', 'accounting_period_balances_insert_guard()',
+    'accounting_certificate_matches(bpchar)'
   ] LOOP
     EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
   END LOOP;
@@ -545,6 +569,11 @@ SQL);
         $db = DB::connection($this->getConnection());
         if ($db->getDriverName() !== 'pgsql') {
             return;
+        }
+        // Without these guards the next migration's rollback would erase the
+        // books: refuse as it does (test suites roll back after every test).
+        if (! app()->runningUnitTests() && $db->table('accounting_ledgers')->exists()) {
+            throw new \RuntimeException('The accounting tables hold ledgers: erase each one with Accounting::purgeLedger() before rolling back.');
         }
 
         $db->unprepared(<<<'SQL'
@@ -565,6 +594,7 @@ DROP TRIGGER IF EXISTS accounting_accounts_purged ON accounting_accounts;
 DROP TRIGGER IF EXISTS accounting_transfers_purged ON accounting_transfers;
 DROP TRIGGER IF EXISTS accounting_entries_purged ON accounting_entries;
 DROP FUNCTION IF EXISTS accounting_purge_complete();
+DROP FUNCTION IF EXISTS accounting_certificate_matches(bpchar);
 DROP TRIGGER IF EXISTS accounting_sequences_guard ON accounting_sequences;
 DROP FUNCTION IF EXISTS accounting_sequences_guard();
 DROP TRIGGER IF EXISTS accounting_sequences_no_truncate ON accounting_sequences;

@@ -53,13 +53,31 @@ final class Balances
     }
 
     /**
-     * All-time units of exactly one (account, currency, party) balance, where
-     * a null party means the rows without a party (not "every party"): the
+     * The lowest natural units of exactly one (account, currency, party)
+     * balance at the end of $fromDay or of any later day with rows, where a
+     * null party means the rows without a party (not "every party"): the
      * never_negative check. @internal
      */
-    public function units(Account $account, string $currency, ?string $partyType, ?string $partyId): int
+    public function lowestUnitsFrom(Account $account, string $currency, ?string $partyType, ?string $partyId, string $fromDay): int
     {
-        return $account->natural($this->net($account->ledger_id, null, [$account->getKey()], [$partyType, $partyId], $currency, true)[$account->getKey()] ?? 0);
+        $running = $this->net($account->ledger_id, $fromDay, [$account->getKey()], [$partyType, $partyId], $currency, true)[$account->getKey()] ?? 0;
+        $lowest = $account->natural($running);
+
+        $later = AccountingDb::connection()->table('accounting_transfer_sides')
+            ->where('account_id', $account->getKey())
+            ->where('currency', $currency)
+            ->where('entry_date', '>', $fromDay)
+            ->when($partyId === null, fn ($q) => $q->whereNull('party_id'), fn ($q) => $q->where('party_type', $partyType)->where('party_id', $partyId))
+            ->groupBy('entry_date')
+            ->orderBy('entry_date')
+            ->selectRaw('entry_date, sum(amount) as units')
+            ->get();
+        foreach ($later as $r) {
+            $running = Ints::add($running, Ints::fromDb($r->units));
+            $lowest = min($lowest, $account->natural($running));
+        }
+
+        return $lowest;
     }
 
     public function trialBalance(Ledger $ledger, DateTimeInterface|string|null $asOf = null): TrialBalance
@@ -296,43 +314,48 @@ final class Balances
     {
         $db = AccountingDb::connection();
 
+        // One read of the closed periods decides both the totals and the
+        // contiguity test below: a period that closes between the reads is
+        // left out of the totals and seen as unclosed, never neither.
         $q = $db->table('accounting_periods')->where('ledger_id', $ledgerId)->where('status', PeriodStatus::Closed->value);
         if ($asOfDay !== null) {
             // A period is fully covered when it ends before the day after $asOf.
             $q->where('ends_before', '<=', CarbonImmutable::parse($asOfDay, 'UTC')->addDay()->toDateString());
         }
-        $end = $q->max('ends_before');
-        $cutoff = $end === null ? null : substr((string) $end, 0, 10);
+        $closed = $q->pluck('ends_before', 'id')->map(fn ($end) => substr((string) $end, 0, 10));
+        $cutoff = $closed->isEmpty() ? null : $closed->max();
+        $closedIds = $closed->keys()->map(fn ($id) => (string) $id)->all();
 
-        $net = $this->rolledForward($ledgerId, $cutoff, $asOfDay, $accountIds, $party, $currency);
+        $net = $this->rolledForward($ledgerId, $cutoff, $closedIds, $asOfDay, $accountIds, $party, $currency);
 
         // Roll forward only over a contiguous closed history: if a period
-        // before the cutoff is not hard-closed (possible after out-of-order
-        // closes) and holds an entry, scan everything. Checked after the
-        // read, so it sees every entry that read could have missed (an entry
-        // committed into such a period in between). Periods tile time, so
-        // this looks at the few unclosed periods, not at the history.
+        // before the cutoff is not among those totals (possible after
+        // out-of-order closes) and holds an entry, scan everything. Checked
+        // after the read, so it sees every entry that read could have missed
+        // (an entry committed into such a period in between). Periods tile
+        // time, so this looks at the few unclosed periods, not at the history.
         if ($cutoff !== null && $db->table('accounting_periods as p')
             ->where('p.ledger_id', $ledgerId)
-            ->where('p.status', '<>', PeriodStatus::Closed->value)
+            ->whereNotIn('p.id', $closedIds)
             ->where('p.starts_on', '<', $cutoff)
             ->whereExists(fn ($q) => $q->selectRaw('1')->from('accounting_entries as e')->whereColumn('e.period_id', 'p.id'))
             ->exists()) {
-            $net = $this->rolledForward($ledgerId, null, $asOfDay, $accountIds, $party, $currency);
+            $net = $this->rolledForward($ledgerId, null, [], $asOfDay, $accountIds, $party, $currency);
         }
 
         return $net;
     }
 
     /**
-     * Closed-period totals through $cutoff plus the rows dated from $cutoff
-     * on (every row when $cutoff is null).
+     * The totals of the closed periods $closedIds (which end by $cutoff)
+     * plus the rows dated from $cutoff on (every row when $cutoff is null).
      *
+     * @param  list<string>  $closedIds
      * @param  list<string>|null  $accountIds
      * @param  array{0: ?string, 1: ?string}|null  $party
      * @return array<string, array{0: int, 1: int}>
      */
-    private function rolledForward(string $ledgerId, ?string $cutoff, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
+    private function rolledForward(string $ledgerId, ?string $cutoff, array $closedIds, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
     {
         $db = AccountingDb::connection();
         [$partyType, $partyId] = $party ?? [null, null];
@@ -340,10 +363,7 @@ final class Balances
 
         if ($cutoff !== null) {
             $closed = $db->table('accounting_period_balances as b')
-                ->join('accounting_periods as p', 'p.id', '=', 'b.period_id')
-                ->where('p.ledger_id', $ledgerId)
-                ->where('p.status', PeriodStatus::Closed->value)
-                ->where('p.ends_before', '<=', $cutoff)
+                ->whereIn('b.period_id', $closedIds)
                 ->groupBy('b.account_id')
                 ->selectRaw('b.account_id as account_id, sum(b.net_amount) as units, sum(b.base_debit) - sum(b.base_credit) as base');
             if ($currency !== null) {
