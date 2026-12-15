@@ -56,10 +56,13 @@ final class ReversalsMirrorOriginals implements Invariant
             ->fromSub($rows('reverses_entry_id', 'credit', 'debit', 1)->unionAll($rows('id', 'debit', 'credit', -1)), 'm')
             ->groupBy('rid', 'd', 'dt', 'di', 'c', 'ct', 'ci', 'currency', 'amount', 'base_amount', 'kind')
             ->havingRaw('sum(n) <> 0')
-            ->limit(1000)
+            ->limit(Breach::LIST_LIMIT + 1)
             ->pluck('rid');
-        foreach ($unmatched->unique() as $id) {
+        foreach ($unmatched->take(Breach::LIST_LIMIT)->unique() as $id) {
             yield new Breach($this->name(), $ledger->getKey(), "reversal {$id} is not the mirror of its original", ['entry_id' => $id]);
+        }
+        if ($unmatched->count() > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'unmatched reversal rows');
         }
     }
 }

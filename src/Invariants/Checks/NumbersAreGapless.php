@@ -44,6 +44,8 @@ final class NumbersAreGapless implements Invariant
         // Numbers are zero-padded, so the longest, then greatest, is the highest.
         $suffix = fn (?string $number, string $prefix) => $number === null ? null : (int) substr($number, strlen($prefix));
 
+        // Characters, as substr counts them (MySQL's length() counts bytes).
+        $length = in_array($db->getDriverName(), ['mysql', 'mariadb'], true) ? 'char_length' : 'length';
         $counted = 0;
         foreach ($counters as $c) {
             $prefix = substr(SequenceAllocator::format($series, (string) $c->scope, 0), 0, -6);
@@ -53,6 +55,18 @@ final class NumbersAreGapless implements Invariant
             $lowest = $suffix($inScope($prefix)->orderByRaw('length(number), number')->value('number'), $prefix);
             $highest = $suffix($inScope($prefix)->orderByRaw('length(number) desc, number desc')->value('number'), $prefix);
 
+            // Canonical: zero-padded to 6 digits, never longer with a leading
+            // zero. Otherwise '000003' and '0000003' could hide a gap.
+            $chars = mb_strlen($prefix) + 6;
+            $odd = $inScope($prefix)->where(fn ($q) => $q
+                ->whereRaw("{$length}(number) < ?", [$chars])
+                ->orWhereRaw("{$length}(number) > ? and substr(number, ?, 1) = ?", [$chars, mb_strlen($prefix) + 1, '0']))
+                ->count();
+            if ($odd > 0) {
+                yield new Breach($this->name(), $ledger->getKey(), "{$prefix}* has {$odd} entries numbered in a non-canonical form", [
+                    'scope' => $c->scope, 'non_canonical' => $odd,
+                ]);
+            }
             if ($numbered !== $issued || ($numbered > 0 && ($lowest !== 1 || $highest !== $issued))) {
                 yield new Breach($this->name(), $ledger->getKey(), "{$prefix}* has {$numbered} entries numbered {$lowest}..{$highest} for {$issued} issued numbers", [
                     'scope' => $c->scope, 'issued' => $issued, 'entries' => $numbered, 'lowest' => $lowest, 'highest' => $highest,

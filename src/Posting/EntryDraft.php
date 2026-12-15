@@ -7,6 +7,7 @@ use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
+use Jd1378\Accounting\Holds;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Support\Dates;
 
@@ -49,9 +50,13 @@ final class EntryDraft
         public readonly string $purpose,
         public readonly CarbonImmutable $date,
         public readonly string $description,
+        bool $forHolds = false,
     ) {
         if ($sourceType === '' || $sourceId === '' || $purpose === '') {
             throw new InvalidArgumentException('An entry needs a source type, source id and purpose.');
+        }
+        if (! $forHolds && Holds::owns($purpose)) {
+            throw new InvalidArgumentException("Purpose {$purpose} is reserved for Holds; use Accounting::holds() or another purpose.");
         }
         if (in_array($sourceType, [Poster::REVERSAL_SOURCE, Poster::FISCAL_YEAR_SOURCE, Poster::REVALUATION_SOURCE], true)) {
             throw new InvalidArgumentException("Source type {$sourceType} is reserved for entries the package builds itself.");
@@ -74,6 +79,16 @@ final class EntryDraft
         }
 
         return new self($source->getMorphClass(), (string) $source->getKey(), self::purpose($purpose), self::date($date), $description);
+    }
+
+    /** @internal Holds' own drafts, under its reserved purposes. */
+    public static function forHold(Model $source, string $purpose, DateTimeInterface|string $date, string $description): self
+    {
+        if (! $source->exists) {
+            throw new InvalidArgumentException('Post from a saved source document: its key is the idempotency key.');
+        }
+
+        return new self($source->getMorphClass(), (string) $source->getKey(), $purpose, self::date($date), $description, true);
     }
 
     /** For sources that are not Eloquent models (a webhook event id, a chain tx hash, a batch run). */
@@ -153,9 +168,14 @@ final class EntryDraft
         return $this;
     }
 
-    /** @param  array<string, mixed>  $meta  not part of the fingerprint; no personal data */
+    /** @param  array<string, mixed>  $meta  not part of the fingerprint; no personal data; must encode as JSON */
     public function meta(array $meta): self
     {
+        try {
+            json_encode($meta, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new InvalidArgumentException("An entry's meta cannot be stored as JSON: {$e->getMessage()}.", 0, $e);
+        }
         $this->meta = $meta;
 
         return $this;

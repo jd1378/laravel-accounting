@@ -337,4 +337,115 @@ class PostingTest extends TestCase
         $this->expectExceptionMessage('at most 64 levels deep');
         $this->accounting->seedChart($this->ledger, [['code' => 'G65', 'name' => 'g', 'type' => 'asset', 'postable' => false, 'parent' => $parent]]);
     }
+
+    public function test_a_purge_erases_every_kind_of_row_and_a_recreated_ledger_starts_clean(): void
+    {
+        config(['accounting.exchange.account' => '7900']);
+        $chart = [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true],
+            ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required'],
+            ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+            ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
+        ];
+        $ledger = $this->accounting->createLedger('Tenant', 'USD');
+        $this->accounting->seedChart($ledger, $chart);
+        $this->accounting->post($ledger, $this->sale('S1', 100, '2026-01-10'));
+        $this->accounting->hardClosePeriod($ledger, '2026-01');
+        $this->accounting->post($ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1150', 100, currency: 'USDT', baseAmount: 100)->increase('2150', 100, $this->customer, 'USDT', 100));
+        $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
+        $this->accounting->holds($ledger)->place($withdrawal, '2150', '2160', 40, $this->customer, 'USDT', 40);
+        $this->accounting->revalue($ledger, '2026-03-14', fn ($a, $c, int $units) => $units * 2);
+        DB::transaction(fn () => $this->accounting->nextNumber($ledger, 'INV', '2026'));
+        $this->accounting->reverse($this->accounting->post($ledger, $this->sale('S2', 5)), 'duplicate');
+        $accounts = DB::table('accounting_accounts')->where('ledger_id', $ledger->getKey())->pluck('id');
+        $periods = DB::table('accounting_periods')->where('ledger_id', $ledger->getKey())->pluck('id');
+        $this->assertSame(1, DB::table('accounting_balance_locks')->whereIn('account_id', $accounts)->count());
+
+        $this->accounting->purgeLedger($ledger);
+
+        foreach (['accounting_entries', 'accounting_transfers', 'accounting_periods', 'accounting_accounts', 'accounting_sequences', 'accounting_ledgers'] as $table) {
+            $this->assertSame(0, DB::table($table)->where($table === 'accounting_ledgers' ? 'id' : 'ledger_id', $ledger->getKey())->count(), $table);
+        }
+        $this->assertSame(0, DB::table('accounting_balance_locks')->whereIn('account_id', $accounts)->count());
+        $this->assertSame(0, DB::table('accounting_period_balances')->whereIn('period_id', $periods)->count());
+
+        $again = $this->accounting->createLedger('Tenant', 'USD');
+        $this->accounting->seedChart($again, $chart);
+        $this->assertSame(0, $this->accounting->baseBalance($again->account('1100')));
+        $this->assertSame(1, DB::transaction(fn () => $this->accounting->nextNumber($again, 'INV', '2026')));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_ledger_purged_already_is_refused(): void
+    {
+        $stale = \Jd1378\Accounting\Models\Ledger::query()->findOrFail($this->ledger->getKey());
+        $this->accounting->purgeLedger($this->ledger);
+
+        foreach (['the same model' => $this->ledger, 'another copy' => $stale] as $what => $ledger) {
+            try {
+                $this->accounting->purgeLedger($ledger);
+                $this->fail("a second purge of {$what} passed silently");
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function test_an_unknown_fixed_currency_in_a_chart_is_an_invalid_entry(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('Unknown currency XYZ');
+        $this->accounting->seedChart($this->ledger, [['code' => '1101', 'name' => 'Bank', 'type' => 'asset', 'fixed_currency' => 'XYZ']]);
+    }
+
+    public function test_meta_that_cannot_be_stored_as_json_is_refused_by_the_draft(): void
+    {
+        foreach (['invalid UTF-8' => ['note' => "\xC3\x28"], 'NAN' => ['x' => NAN]] as $what => $meta) {
+            try {
+                $this->sale('S1')->meta($meta);
+                $this->fail("meta with {$what} was accepted");
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('cannot be stored as JSON', $e->getMessage());
+            }
+        }
+    }
+
+    public function test_an_account_is_never_deleted(): void
+    {
+        $this->expectException(ImmutableRecord::class);
+        $this->expectExceptionMessage('archive it instead');
+        $this->ledger->account('2300')->delete();
+    }
+
+    public function test_a_moved_subtree_counts_toward_the_depth_limit(): void
+    {
+        $parent = '1000';
+        for ($i = 1; $i <= 59; $i++) {
+            $this->accounting->seedChart($this->ledger, [['code' => "G{$i}", 'name' => 'g', 'type' => 'asset', 'postable' => false, 'parent' => $parent]]);
+            $parent = "G{$i}";
+        }
+        $this->accounting->seedChart($this->ledger, [['code' => 'X0', 'name' => 'x', 'type' => 'asset', 'postable' => false]]);
+        for ($i = 1, $below = 'X0'; $i <= 10; $i++, $below = 'X'.($i - 1)) {
+            $this->accounting->seedChart($this->ledger, [['code' => "X{$i}", 'name' => 'x', 'type' => 'asset', 'postable' => false, 'parent' => $below]]);
+        }
+
+        // Under G59, X0 would have 60 ancestors and X10 70.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('at most 64 levels deep');
+        $this->ledger->account('X0')->update(['parent_id' => $this->ledger->account('G59')->getKey()]);
+    }
+
+    public function test_migrations_refuse_a_table_prefix(): void
+    {
+        config(['database.connections.prefixed' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => 'acc_']]);
+        config(['accounting.connection' => 'prefixed']);
+        $migration = require __DIR__.'/../../database/migrations/2026_12_14_000001_create_accounting_tables.php';
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('do not support a table prefix');
+        $migration->up();
+    }
 }

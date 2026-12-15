@@ -8,8 +8,11 @@ use Illuminate\Support\Facades\DB;
  * the CHECKs of the first migration. These PostgreSQL triggers enforce the
  * rules a CHECK or a foreign key cannot express, so a raw query, an old
  * release or a 2am script is refused too: append-only (TRUNCATE included),
- * forward-only counters, period and close rules, account rules, the posting/close lock, and "no
- * transfer added to an entry later". They assume READ COMMITTED, as the
+ * forward-only counters, the period lifecycle and its certificate, account
+ * rules, the posting/close lock, and "no transfer added to an entry later".
+ * Close policy (a period has ended, earlier ones are closed: both
+ * configurable) and the certificate checksum stay in the application and
+ * the invariant checker. They assume READ COMMITTED, as the
  * package does: a close under another isolation level is refused, and a
  * posting whose period closed after its snapshot fails to serialize. On
  * other drivers the application guards and the invariant checker still apply.
@@ -18,8 +21,15 @@ use Illuminate\Support\Facades\DB;
  * `SELECT set_config('accounting.purge_ledger', '<ledger id>', true)` allows
  * DELETE (never UPDATE) of that ledger's rows, and refuses INSERT of its
  * entries, transfers, accounts, periods and certificate rows for the rest of
- * the transaction. Any SQL session can set it: the real control is that only
- * the application role can write these tables.
+ * the transaction. At commit, every entry, transfer, account, closed or
+ * soft-closed period and counter deleted that way must have taken its ledger
+ * with it, and no closed period may have lost a certificate row: the flag
+ * erases a whole ledger, never single rows. Any SQL session can set it: the
+ * real control is that only the application role can write these tables.
+ *
+ * The functions run with search_path = pg_catalog, <schema>, pg_temp, so a
+ * table or function of another schema, or a temporary one, cannot stand in
+ * for the real one.
  */
 return new class extends Migration
 {
@@ -71,7 +81,9 @@ DECLARE
 BEGIN
   IF TG_OP = 'DELETE' THEN
     IF TG_TABLE_NAME = 'accounting_period_balances' THEN
-      SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = OLD.period_id;
+      -- FOR SHARE: a close in flight (which updates the period row) waits
+      -- for this delete, or this waits for the close and sees it.
+      SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = OLD.period_id FOR SHARE;
       -- Until its period closes, a row is no certificate yet: a stray one
       -- must be removable, or the period could never close.
       IF accounting_purging(p.ledger_id) OR p.status <> 'closed' THEN
@@ -132,6 +144,38 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER accounting_sequences_guard BEFORE UPDATE OR DELETE ON accounting_sequences
   FOR EACH ROW EXECUTE FUNCTION accounting_sequences_guard();
+
+-- ---- Purge erases whole ledgers -------------------------------------------
+-- Deferred: a purge deletes the ledger row last. Rows the purge flag let a
+-- transaction delete are only gone for good with their whole ledger, so the
+-- flag cannot delete one entry of a closed period.
+CREATE OR REPLACE FUNCTION accounting_purge_complete() RETURNS trigger AS $$
+BEGIN
+  IF TG_TABLE_NAME = 'accounting_period_balances' THEN
+    -- Without the flag, only a not-yet-closed period's stray row could be
+    -- deleted (a close clears them first).
+    IF EXISTS (SELECT 1 FROM accounting_periods WHERE id = OLD.period_id AND status = 'closed' AND accounting_purging(ledger_id)) THEN
+      RAISE EXCEPTION 'accounting: a certificate row of closed period % was deleted; only a whole ledger is purged', OLD.period_id;
+    END IF;
+  ELSIF EXISTS (SELECT 1 FROM accounting_ledgers WHERE id = OLD.ledger_id) THEN
+    RAISE EXCEPTION 'accounting: rows of % were deleted while ledger % stays; only a whole ledger is purged', TG_TABLE_NAME, OLD.ledger_id;
+  END IF;
+  RETURN NULL;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE CONSTRAINT TRIGGER accounting_entries_purged AFTER DELETE ON accounting_entries
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
+CREATE CONSTRAINT TRIGGER accounting_transfers_purged AFTER DELETE ON accounting_transfers
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
+CREATE CONSTRAINT TRIGGER accounting_accounts_purged AFTER DELETE ON accounting_accounts
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
+CREATE CONSTRAINT TRIGGER accounting_sequences_purged AFTER DELETE ON accounting_sequences
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
+CREATE CONSTRAINT TRIGGER accounting_periods_purged AFTER DELETE ON accounting_periods
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.status <> 'open') EXECUTE FUNCTION accounting_purge_complete();
+CREATE CONSTRAINT TRIGGER accounting_period_balances_purged AFTER DELETE ON accounting_period_balances
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION accounting_purge_complete();
 
 -- ---- Entry insert --------------------------------------------------------
 -- The ledger row is locked FOR SHARE: every posting shares it, a close takes
@@ -258,7 +302,16 @@ DECLARE
   p record;
   cur text;
   depth integer := 0;
+  below integer;
 BEGIN
+  -- An id names one account for good: deleted and re-inserted, it could
+  -- come back as another type. Archive an account instead.
+  IF TG_OP = 'DELETE' THEN
+    IF accounting_purging(OLD.ledger_id) THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'accounting: account % is never deleted; archive it instead', OLD.code;
+  END IF;
   IF TG_OP = 'INSERT' AND accounting_purging(NEW.ledger_id) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
@@ -298,12 +351,25 @@ BEGIN
       END IF;
       SELECT parent_id INTO cur FROM accounting_accounts WHERE id = cur FOR SHARE;
     END LOOP;
+    -- A moved account brings its subtree along: its deepest descendant
+    -- counts too.
+    IF TG_OP = 'UPDATE' THEN
+      WITH RECURSIVE sub(id, d) AS (
+        SELECT id, 1 FROM accounting_accounts WHERE parent_id = NEW.id
+        UNION ALL
+        SELECT a.id, sub.d + 1 FROM accounting_accounts a JOIN sub ON a.parent_id = sub.id WHERE sub.d <= 64
+      )
+      SELECT coalesce(max(d), 0) INTO below FROM sub;
+      IF depth + below > 64 THEN
+        RAISE EXCEPTION 'accounting: account parents nest at most 64 levels deep';
+      END IF;
+    END IF;
   END IF;
   RETURN NEW;
 END
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER accounting_accounts_guard BEFORE INSERT OR UPDATE ON accounting_accounts
+CREATE TRIGGER accounting_accounts_guard BEFORE INSERT OR UPDATE OR DELETE ON accounting_accounts
   FOR EACH ROW EXECUTE FUNCTION accounting_accounts_guard();
 
 -- ---- Ledgers -------------------------------------------------------------
@@ -371,6 +437,11 @@ BEGIN
   IF OLD.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: period % is closed and final; corrections post into an open period', OLD.key;
   END IF;
+  IF NEW.status = 'soft_closed' AND OLD.status <> 'soft_closed' THEN
+    -- The posting/close lock for a soft close too: an ordinary entry in
+    -- flight commits first, or waits and is refused by the entry guard.
+    PERFORM 1 FROM accounting_ledgers WHERE id = NEW.ledger_id FOR UPDATE;
+  END IF;
   IF NEW.status = 'closed' THEN
     -- The posting/close lock, for a raw close too: in-flight postings commit
     -- first and are counted. Under REPEATABLE READ the counts below would
@@ -430,12 +501,14 @@ CREATE TRIGGER accounting_periods_guard BEFORE INSERT OR UPDATE OR DELETE ON acc
   FOR EACH ROW EXECUTE FUNCTION accounting_periods_guard();
 
 -- Certificate rows are written only while their period is being closed,
--- never into a period that is already closed.
+-- never into a period that is already closed. FOR SHARE: a close in flight
+-- updates the period row, so this insert waits for it and sees it closed, or
+-- the close waits for this insert and finds the row in its certificate check.
 CREATE OR REPLACE FUNCTION accounting_period_balances_insert_guard() RETURNS trigger AS $$
 DECLARE
   p record;
 BEGIN
-  SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = NEW.period_id;
+  SELECT ledger_id, status INTO p FROM accounting_periods WHERE id = NEW.period_id FOR SHARE;
   IF p.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: the certificate of a closed period is final';
   END IF;
@@ -448,6 +521,22 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER accounting_period_balances_insert_guard BEFORE INSERT ON accounting_period_balances
   FOR EACH ROW EXECUTE FUNCTION accounting_period_balances_insert_guard();
+
+DO $$
+DECLARE
+  f text;
+BEGIN
+  FOREACH f IN ARRAY ARRAY[
+    'accounting_purging(text)', 'accounting_refuse_change()', 'accounting_refuse_truncate()',
+    'accounting_sequences_guard()', 'accounting_purge_complete()', 'accounting_entries_insert_guard()',
+    'accounting_transfer_side_ok(text, text, text, text, text)', 'accounting_transfers_insert_guard()',
+    'accounting_entry_complete()', 'accounting_accounts_guard()', 'accounting_ledgers_guard()',
+    'accounting_currencies_guard()', 'accounting_periods_guard()', 'accounting_period_balances_insert_guard()'
+  ] LOOP
+    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
+  END LOOP;
+END
+$$;
 SQL);
     }
 
@@ -469,6 +558,13 @@ DROP TRIGGER IF EXISTS accounting_entries_complete ON accounting_entries;
 DROP TRIGGER IF EXISTS accounting_transfers_insert_guard ON accounting_transfers;
 DROP TRIGGER IF EXISTS accounting_entries_insert_guard ON accounting_entries;
 DROP TRIGGER IF EXISTS accounting_period_balances_append_only ON accounting_period_balances;
+DROP TRIGGER IF EXISTS accounting_period_balances_purged ON accounting_period_balances;
+DROP TRIGGER IF EXISTS accounting_periods_purged ON accounting_periods;
+DROP TRIGGER IF EXISTS accounting_sequences_purged ON accounting_sequences;
+DROP TRIGGER IF EXISTS accounting_accounts_purged ON accounting_accounts;
+DROP TRIGGER IF EXISTS accounting_transfers_purged ON accounting_transfers;
+DROP TRIGGER IF EXISTS accounting_entries_purged ON accounting_entries;
+DROP FUNCTION IF EXISTS accounting_purge_complete();
 DROP TRIGGER IF EXISTS accounting_sequences_guard ON accounting_sequences;
 DROP FUNCTION IF EXISTS accounting_sequences_guard();
 DROP TRIGGER IF EXISTS accounting_sequences_no_truncate ON accounting_sequences;

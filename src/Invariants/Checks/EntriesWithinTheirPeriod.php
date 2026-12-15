@@ -43,6 +43,13 @@ final class EntriesWithinTheirPeriod implements Invariant
                     'calendar' => [$start->toDateString(), $end->toDateString()],
                 ]);
             }
+            // Year-end closing and the hard close of a year's last period group by it.
+            $year = $this->calendar->fiscalYear($p->key);
+            if ($year !== (string) $p->fiscal_year) {
+                yield new Breach($this->name(), $ledger->getKey(), "period {$p->key} is stored in fiscal year {$p->fiscal_year}; the calendar says {$year}", [
+                    'period' => $p->key, 'stored' => (string) $p->fiscal_year, 'calendar' => $year,
+                ]);
+            }
         }
 
         $outside = $db->table('accounting_entries as e')
@@ -52,10 +59,13 @@ final class EntriesWithinTheirPeriod implements Invariant
                 ->whereColumn('p.ledger_id', '<>', 'e.ledger_id')
                 ->orWhereColumn('e.entry_date', '<', 'p.starts_on')
                 ->orWhereColumn('e.entry_date', '>=', 'p.ends_before'))
-            ->limit(1000)
+            ->limit(Breach::LIST_LIMIT + 1)
             ->pluck('e.id');
-        foreach ($outside as $id) {
+        foreach ($outside->take(Breach::LIST_LIMIT) as $id) {
             yield new Breach($this->name(), $ledger->getKey(), "entry {$id} is dated outside its period", ['entry_id' => $id]);
+        }
+        if ($outside->count() > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'entries dated outside their period');
         }
     }
 }

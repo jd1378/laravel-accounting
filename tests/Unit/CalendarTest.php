@@ -46,6 +46,9 @@ class CalendarTest extends TestCase
         $this->assertTrue(AccountType::Asset->isDebitNormal());
         $this->assertFalse(AccountType::Revenue->isDebitNormal());
         $this->assertSame(100, AccountType::Revenue->naturalBalance(-100));
+        // A contra revenue account (sales returns) normally holds a debit.
+        $this->assertSame(-100, AccountType::Revenue->naturalBalance(-100, contra: true));
+        $this->assertSame(100, AccountType::Revenue->naturalBalance(100, contra: true));
         $this->assertFalse(AccountType::Expense->isPermanent());
     }
 

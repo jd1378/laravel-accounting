@@ -22,6 +22,7 @@ use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Dates;
 
 /**
@@ -54,10 +55,13 @@ final class Poster
      * lines again returns the entry already written ($entry->wasRecentlyCreated
      * is true for a fresh write, false for a replay); different lines under
      * the same key throw IdempotencyConflict. A key stays taken after its
-     * entry is reversed: post the correction under another purpose.
+     * entry is reversed: post the correction under another purpose. A
+     * replay returns the stored entry even when it has been reversed since
+     * (check $entry->reversal()->exists() where that matters).
      *
-     * Call it inside the transaction that saves the source document, so the
-     * document and its entry commit or roll back together.
+     * An entry is atomic on its own. When it belongs to a source document,
+     * call it inside the transaction that saves that document, so the two
+     * commit or roll back together.
      */
     public function post(Ledger $ledger, EntryDraft $draft): Entry
     {
@@ -91,9 +95,7 @@ final class Poster
     public function postSystem(Ledger $ledger, SystemEntry $entry): Entry
     {
         self::assertDescription($entry->description);
-        if ($entry->actor !== null && ! $entry->actor->exists) {
-            throw new \InvalidArgumentException('An actor must be a saved model.');
-        }
+        Actor::assertStorable($entry->actor);
 
         return $this->idempotently(
             $ledger,
@@ -119,14 +121,19 @@ final class Poster
      * in the ledger's timezone; an explicit $date (Y-m-d, within
      * max_future_days) overrides. Idempotent: reversing twice returns the
      * same reversal, and an explicit $date other than that reversal's date
-     * is refused. A hold's placement is not reversed while its outcome
-     * stands (reverse the outcome first), nor a revaluation while a later
-     * one stands. A reversal may take a
-     * never_negative balance below zero: the books must be able to say what
-     * really happened, and the invariant check reports it.
+     * is refused, also when two reversals race. A hold's placement is not
+     * reversed while its outcome stands (reverse the outcome first), nor a
+     * revaluation while a later one stands; both are checked under the lock
+     * the competing write takes. A reversal may take a never_negative
+     * balance below zero (the books must be able to say what really
+     * happened, and the invariant check reports it), except the reversal of
+     * a hold's outcome: that holds the money again, as a placement does.
      */
     public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
     {
+        if (! $original->exists) {
+            throw new \InvalidArgumentException('Reverse a saved entry.');
+        }
         if ($original->is_reversal) {
             throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
         }
@@ -149,15 +156,6 @@ final class Poster
         } else {
             $day = Dates::day($date);
             $this->assertNotTooFarAhead($ledger, $day);
-            $existing = Entry::query()->where('reverses_entry_id', $original->getKey())->first();
-            if ($existing !== null && $existing->entry_date->toDateString() !== $day->toDateString()) {
-                throw new CannotReverse("Entry {$label} was already reversed by {$existing->getKey()} on {$existing->entry_date->toDateString()}.");
-            }
-        }
-        if ($original->source_type === self::REVALUATION_SOURCE && $this->laterRevaluation($original) !== null) {
-            // Like revaluing before a standing run: it would shift the book
-            // values that later run already brought to target.
-            throw new CannotReverse('A later revaluation stands on top of this one; reverse the later revaluation first.');
         }
         $description = "Reversal of {$label}: ".trim($reason);
         if (mb_strlen($description) > 500) {
@@ -176,7 +174,7 @@ final class Poster
             $mirror[] = new PairedTransfer($debit, $credit, $t->currency, $t->amount, $t->base_amount, $kind);
         }
 
-        return $this->postSystem($ledger, new SystemEntry(
+        $reversal = $this->postSystem($ledger, new SystemEntry(
             self::REVERSAL_SOURCE,
             (string) $original->getKey(),
             'reversal',
@@ -187,6 +185,14 @@ final class Poster
             actor: $actor,
             reversesEntryId: (string) $original->getKey(),
         ));
+        // Checked on the result, not before posting: a reversal that won a
+        // race (or was posted earlier) is returned by the idempotent replay,
+        // whose fingerprint leaves the date out.
+        if ($date !== null && $reversal->entry_date->toDateString() !== $day->toDateString()) {
+            throw new CannotReverse("Entry {$label} was already reversed by {$reversal->getKey()} on {$reversal->entry_date->toDateString()}.");
+        }
+
+        return $reversal;
     }
 
     /** A revaluation of the same ledger, posted after $revaluation, that is not reversed. */
@@ -265,6 +271,7 @@ final class Poster
         }
         $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', array_keys($codes))->sharedLock()->get()->keyBy('code');
 
+        $guardNegative = $ordinary;
         if ($reverses !== null) {
             // Locked: a hold outcome posting at the same time locks the
             // placement too, so the check below cannot miss it.
@@ -276,9 +283,24 @@ final class Poster
                 // The outcome check below must see outcomes that committed
                 // while this waited for the lock: a stale snapshot would not.
                 AccountingDb::assertReadCommitted('Reversing a hold placement');
-            }
-            if ($reversed->purpose === Holds::PLACE && Holds::standingOutcome($reversed) !== null) {
-                throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
+                if (Holds::standingOutcome($reversed) !== null) {
+                    throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
+                }
+            } elseif (Holds::isOutcome($reversed->purpose)) {
+                // Reopens the hold: serialize with settle()/release(), which
+                // lock the placement, and hold the money again under the
+                // never_negative rule, as place() does.
+                Holds::lockPlacement($reversed);
+                $guardNegative = true;
+            } elseif ($reversed->source_type === self::REVALUATION_SOURCE) {
+                // revalue() holds the ledger exclusively, so under this shared
+                // lock a later run is either committed and seen, or waits.
+                AccountingDb::assertReadCommitted('Reversing a revaluation');
+                if ($this->laterRevaluation($reversed) !== null) {
+                    // Like revaluing before a standing run: it would shift the
+                    // book values that later run already brought to target.
+                    throw new CannotReverse('A later revaluation stands on top of this one; reverse the later revaluation first.');
+                }
             }
         }
 
@@ -292,7 +314,7 @@ final class Poster
 
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
-        $guarded = $ordinary ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
+        $guarded = $guardNegative ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
         if ($guarded !== []) {
             // PostgreSQL turns a stale REPEATABLE READ snapshot into a
             // serialization failure at the balance lock; MySQL would let the
@@ -428,7 +450,9 @@ final class Poster
      *      becomes an exchange result.
      *   4. Where a currency's units net to zero, its base amounts may differ
      *      by at most 1 per line that moves units.
-     *   No line's base amount may exceed accounting.posting.max_line_amount.
+     *   No base amount the caller writes may exceed
+     *   accounting.posting.max_line_amount (a typo guard; generated exchange
+     *   rows are sums of checked lines).
      *   5. Whatever each currency still nets to goes on the exchange account
      *      (an exchange, or rounding), so every currency balances in both.
      *
@@ -536,10 +560,10 @@ final class Poster
             }
             // What reaches the exchange account here is minus the unit lines'
             // base gap, whatever result was declared: a declared result the
-            // gap does not carry (none, or the other way) would vanish into
-            // the rounding row.
+            // gap does not carry exactly would be rewritten by the rounding
+            // row (an exchange result earns no tolerance).
             $gap = self::add($g['base'], self::neg($g['result']));
-            if ($g['amount'] === 0 && $g['result'] !== 0 && ($gap === 0 || ($gap > 0) === ($g['result'] > 0))) {
+            if ($g['amount'] === 0 && $g['result'] !== 0 && $g['base'] !== 0) {
                 throw new InvalidEntry("The exchange result in {$currency} ({$g['result']}) is not carried by the base amounts "
                     ."of the {$currency} lines in this entry (they differ by {$gap}); a gain or loss in {$currency} records "
                     ."the base difference of {$currency} units that move in the same entry.");
@@ -657,15 +681,21 @@ final class Poster
         }
     }
 
-    /** The configured exchange account, checked to be usable for every currency. @internal */
+    /**
+     * The configured exchange account, checked to be usable for every
+     * currency. Share-locked like the accounts of the lines, so it cannot be
+     * archived or changed between this check and the write. @internal
+     */
     public function exchangeAccount(Ledger $ledger): Account
     {
         $code = (string) (config('accounting.exchange.account')
             ?: throw new InvalidEntry('This entry needs accounting.exchange.account configured.'));
-        $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->first();
-        if ($account === null || ! $account->is_postable || $account->fixed_currency !== null
+        $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->sharedLock()->first();
+        // Revenue or expense: its base balance is the exchange result, which
+        // the year-end close sweeps into retained earnings.
+        if ($account === null || $account->type->isPermanent() || ! $account->is_postable || $account->fixed_currency !== null
             || $account->parties === PartyRule::Required || $account->isArchived() || $account->never_negative || $account->revaluable) {
-            throw new InvalidEntry("Exchange account {$code} must exist in this ledger, be postable, take every currency, need no party, allow negative balances, not be revaluable and not be archived.");
+            throw new InvalidEntry("Exchange account {$code} must exist in this ledger, be a revenue or expense account, be postable, take every currency, need no party, allow negative balances, not be revaluable and not be archived.");
         }
 
         return $account;

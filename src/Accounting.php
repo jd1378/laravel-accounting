@@ -114,6 +114,8 @@ final class Accounting
             $dupes = array_keys(array_filter(array_count_values($codes), fn (int $n) => $n > 1));
             throw new InvalidArgumentException('A chart lists account code '.implode(', ', $dupes).' more than once.');
         }
+        // firstOrCreate() inserts under a savepoint and re-reads on a unique
+        // violation, so two deploys seeding at once both succeed.
         AccountingDb::connection()->transaction(function () use ($ledger, $chart) {
             foreach ($chart as $row) {
                 self::fits((string) $row['code'], 32, 'An account code');
@@ -124,6 +126,9 @@ final class Accounting
                 $parties = $parties instanceof PartyRule ? $parties
                     : (PartyRule::tryFrom($parties) ?? throw new InvalidArgumentException("Unknown parties rule {$parties}."));
                 $parentId = isset($row['parent']) ? $ledger->account($row['parent'])->getKey() : null;
+                if (isset($row['fixed_currency'])) {
+                    $this->currencies->decimals((string) $row['fixed_currency']); // an unknown one is InvalidEntry, not a foreign-key error
+                }
 
                 Account::query()->firstOrCreate(
                     ['ledger_id' => $ledger->getKey(), 'code' => $row['code']],
@@ -146,8 +151,8 @@ final class Accounting
     // ---- Writing ---------------------------------------------------------
 
     /**
-     * Post an entry. Inside the transaction that saves the source document.
-     * $entry->wasRecentlyCreated is true when it was just written; a replay
+     * Post an entry; when it belongs to a source document, inside the
+     * transaction that saves that document. $entry->wasRecentlyCreated is true when it was just written; a replay
      * with the same lines returns the existing entry with false.
      */
     public function post(Ledger $ledger, EntryDraft $draft): Entry
@@ -180,13 +185,15 @@ final class Accounting
     /**
      * A gapless number for your own documents. Call it inside the transaction
      * that saves the document. The entry-number series (numbering.series) is
-     * the ledger's own and refused here.
+     * the ledger's own and refused here, and a series has no '-', so
+     * SequenceAllocator::format() never gives two counters the same text.
      */
     public function nextNumber(Ledger $ledger, string $series, string $scope): int
     {
         if ($series === (string) config('accounting.numbering.series', 'JE')) {
             throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
         }
+        SequenceAllocator::assertSeries($series);
         self::fits($series, 32, 'A series');
         self::fits($scope, 32, 'A scope');
 
@@ -307,7 +314,10 @@ final class Accounting
     /**
      * Erase a ledger and everything in it. Check your legal retention duty
      * first: books must usually be kept for years, and erasure normally means
-     * anonymizing parties, not deleting the ledger.
+     * anonymizing parties, not deleting the ledger. The package keeps no
+     * trace of a purge: log who ran it, and why, in your application.
+     * It waits for postings in flight (and new ones wait for it), and a
+     * ledger that no longer exists is refused.
      */
     public function purgeLedger(Ledger $ledger): void
     {
@@ -316,10 +326,14 @@ final class Accounting
         }
         $db = AccountingDb::connection();
         $db->transaction(function () use ($db, $ledger) {
-            if ($db->getDriverName() === 'pgsql') {
-                $db->select("select set_config('accounting.purge_ledger', ?, true)", [$ledger->getKey()]);
-            }
             $id = $ledger->getKey();
+            // The posting/close lock, exclusively: postings share it.
+            if ($db->table('accounting_ledgers')->where('id', $id)->lockForUpdate()->first(['id']) === null) {
+                throw new InvalidArgumentException("Ledger {$id} does not exist; it may have been purged already.");
+            }
+            if ($db->getDriverName() === 'pgsql') {
+                $db->select("select set_config('accounting.purge_ledger', ?, true)", [$id]);
+            }
             $periodIds = $db->table('accounting_periods')->where('ledger_id', $id)->pluck('id');
             $accountIds = $db->table('accounting_accounts')->where('ledger_id', $id)->pluck('id');
 
@@ -335,6 +349,7 @@ final class Accounting
             $db->table('accounting_accounts')->where('ledger_id', $id)->delete();
             $db->table('accounting_ledgers')->where('id', $id)->delete();
         });
+        $ledger->exists = false;
     }
 
     /** Refused here, not as a database error (or silently kept whole on SQLite). */

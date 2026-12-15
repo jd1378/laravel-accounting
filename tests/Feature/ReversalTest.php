@@ -150,4 +150,45 @@ class ReversalTest extends TestCase
         $this->expectExceptionMessage('already reversed by '.$first->getKey().' on 2026-03-10');
         $this->accounting->reverse($original, 'late fix', date: '2026-03-14');
     }
+
+    public function test_an_unsaved_entry_is_refused_as_an_invalid_argument(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Reverse a saved entry.');
+        $this->accounting->reverse(new \Jd1378\Accounting\Models\Entry(), 'typo');
+    }
+
+    public function test_an_actor_too_long_for_its_columns_is_refused_before_writing(): void
+    {
+        $sale = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $actor = new class extends \Illuminate\Database\Eloquent\Model
+        {
+            public $incrementing = false;
+
+            protected $keyType = 'string';
+
+            public function getMorphClass()
+            {
+                return 'user';
+            }
+        };
+        $actor->setAttribute('id', str_repeat('a', 65));
+        $actor->exists = true;
+
+        foreach ([
+            'reverse' => fn () => $this->accounting->reverse($sale, 'typo', $actor),
+            'softClosePeriod' => fn () => $this->accounting->softClosePeriod($this->ledger, '2026-01', $actor),
+            'reopenPeriod' => fn () => $this->accounting->reopenPeriod($this->ledger, '2026-01', $actor),
+            'hardClosePeriod' => fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-01', $actor),
+        ] as $what => $call) {
+            try {
+                $call();
+                $this->fail("{$what} took a 65-character actor key");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertSame("An actor's key has at most 64 characters.", $e->getMessage(), $what);
+            }
+        }
+        $this->assertSame(1, $this->entryCount());
+        $this->assertSame('open', app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-01')->status->value);
+    }
 }

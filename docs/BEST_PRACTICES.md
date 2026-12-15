@@ -76,13 +76,13 @@ The textbook ERP model stores one row per line with a signed amount and checks `
 | | Header + signed lines | Header + balanced transfers |
 |---|---|---|
 | Unbalanced entry possible in storage? | Only until commit; a deferred check (PostgreSQL) or software (MySQL) refuses it | No: every row balances |
-| Guarantee on MySQL / SQLite | Software only | Row CHECKs everywhere |
+| Guarantee on MySQL / SQLite | Software only | Row CHECKs on MySQL; on SQLite (no CHECKs on an existing table) the invariant checker reports the same rules |
 | Rows per compound entry | One per line | One per line minus one (or fewer) |
 | "Which accounts were on the other side?" | Read the entry | Read the entry (not the pairing) |
 | Multi-currency | Line carries currency, amount, base amount | Same, per transfer |
 | Balance query | `SUM(amount)` | `SUM` over a two-sided view (debit side +, credit side −) |
 
-What the transfer model does **not** buy: it does not stop a wrong account, a wrong amount, a double posting or a missing row. Those need the same idempotency key, account rules and invariant checks either way (sections 7 and 10). The real gain is narrower and still worth having: an unbalanced row cannot be stored by any writer, on any database, at any isolation level, and you need no deferred trigger to get there.
+What the transfer model does **not** buy: it does not stop a wrong account, a wrong amount, a double posting or a missing row. Those need the same idempotency key, account rules and invariant checks either way (sections 7 and 10). The real gain is narrower and still worth having: an unbalanced row cannot be stored by any writer, on any database with these CHECKs, at any isolation level, and you need no deferred trigger to get there.
 
 The completeness of an entry ("all its transfers are there") still needs one check: store `transfer_count` on the header and verify the count at commit (deferred trigger on PostgreSQL, invariant job everywhere). A missing transfer leaves every remaining row balanced, so this check is what catches a writer that stopped halfway outside a transaction.
 
@@ -234,7 +234,7 @@ All of them are integers. The ledger never does decimal arithmetic. A currency r
 The trading lines can be added automatically: the ledger sees which currencies do not net to zero and adds the netting lines. The trading account then gives you two things for free:
 
 - its balance **per currency** is your open position in that currency;
-- its **base** balance is your FX (exchange) result, realized and unrealized together. Make it a revenue-type "Exchange gains and losses" account and the result appears in P&L.
+- its **base** balance is your FX (exchange) result, realized and unrealized together. Make it a revenue-type "Exchange gains and losses" account and the result appears in P&L (this package refuses an exchange account that is not revenue or expense: the year-end close would never sweep it).
 
 **Checks that keep typos out of the FX result.** The trading account absorbs whatever does not net, so the ledger MUST check the caller's own lines first:
 
@@ -316,7 +316,8 @@ Some deletes are legitimate: erasing a whole tenant on request, or dropping a te
 
 - scoped to a transaction and to **one ledger** (`SELECT set_config('accounting.purge_ledger', '<id>', true)` in PostgreSQL);
 - it allows `DELETE` and never `UPDATE`;
-- while it is set, **inserts into that ledger are refused**. Otherwise "delete a line, insert a different one" rewrites a closed period under cover of the purge flag. The reviewer of this package's first version demonstrated exactly that.
+- while it is set, **inserts of that ledger's entries, transfers, accounts, periods and certificate rows are refused**. Otherwise "delete a line, insert a different one" rewrites a closed period under cover of the purge flag. The reviewer of this package's first version demonstrated exactly that;
+- at commit, every row it deleted must have left **with its whole ledger**. Otherwise "delete a line" alone removes one entry from a closed period.
 
 A session setting is not access control: any SQL session can set it. The real control is that only the application's database role can write the accounting tables. Make the purge reachable from one audited code path, and check retention law first (section 19.1).
 
@@ -410,7 +411,7 @@ Refusing "dates inside a closed period" is not enough if periods are created on 
 
 ### 8.4 Certify the close
 
-At close, compute and store a **certificate**: entry count, per-account debit and credit totals, and a checksum over them. Write it under the exclusive lock, with **one** function that an invariant re-runs later to prove the closed period still says the same thing. This catches what only a bypass could do: a disabled trigger, a manual `INSERT`, a restore from a wrong backup. A database guard can also refuse a close whose certificate rows or entry count do not match the period; the checksum, computed in application code, is checked by the invariant. The studied platform ledger did this (sales, refunds, expenses, row count).
+At close, compute and store a **certificate**: entry count, per-account debit and credit totals, and a checksum over them. Write it under the exclusive lock, with **one** function that an invariant re-runs later to prove the closed period still says the same thing. This catches what only a bypass could do: a disabled trigger, a manual `INSERT`, a table-level restore that left tables out of step. A whole-database restore to an earlier point is consistent with itself and passes: keep your own record of what was closed and when. A database guard can also refuse a close whose certificate rows or entry count do not match the period; the checksum, computed in application code, is checked by the invariant. The studied platform ledger did this (sales, refunds, expenses, row count).
 
 The per-account totals double as a **balance cache that can never go stale**: closed periods are immutable, so balances roll forward from them (section 13.3).
 
@@ -453,7 +454,7 @@ Post them against an "opening balance equity" (suspense) account. That account m
 
 ## 9. Document numbering
 
-- **Gapless** where law or auditors require it (invoices, journal entry numbers in many jurisdictions). Allocate from a counter row **inside the transaction that uses the number**, under a row lock: one upsert that always writes the row, `INSERT ... ON CONFLICT DO UPDATE SET next = next + 1 RETURNING next` (not `DO NOTHING` then `SELECT ... FOR UPDATE`, which under REPEATABLE READ misses a row created after the snapshot; section 12). A rollback gives the number back, so there is no gap and no duplicate. Refuse deleting or rewinding a counter in the database, or a number is issued twice.
+- **Gapless** where law or auditors require it (invoices, journal entry numbers in many jurisdictions). Allocate from a counter row **inside the transaction that uses the number**, under a row lock: one upsert that always writes the row, `INSERT ... ON CONFLICT DO UPDATE SET next = next + 1 RETURNING next` (not `DO NOTHING` then `SELECT ... FOR UPDATE`, which under REPEATABLE READ misses a row created after the snapshot; section 12). A rollback gives the number back, so there is no gap and no duplicate. Refuse deleting or rewinding a counter in the database, or a number is issued twice. All of this holds within one database: after a failover to an asynchronous replica, committed numbers can be lost and issued again. Where numbers leave the system (invoices, tax filings), commit synchronously to a standby.
 - **Scope** the counter per ledger, series and fiscal year (`INV-1405-000123`).
 - Back every number with a **unique index** `(ledger_id, number)`. `max(seq)+1` under an advisory lock is not enough: any writer that skips the lock can duplicate a number undetected.
 - **Assign once and store.** Numbers derived on read with `row_number()` shift whenever history changes.
@@ -479,7 +480,7 @@ Each rule SHOULD exist in the service (for a good error message) **and** in the 
 
 ### 10.2 Database constraints worth having (PostgreSQL)
 
-Portable (any SQL database with CHECK and composite foreign keys):
+Portable (any SQL database with CHECK and composite foreign keys; SQLite cannot add CHECKs to an existing table, so there the invariant checker stands in):
 
 - **Every row balanced:** on transfers, `amount >= 0 AND base_amount >= 0 AND (amount > 0 OR base_amount > 0)`; `currency <> base_currency OR amount = base_amount`; the two sides are not the same account and party.
 - **Same tenant, same date:** composite FKs `(ledger_id, debit_account_id) REFERENCES accounts(ledger_id, id)` (and for the credit side), `(entry_id, ledger_id, entry_date) REFERENCES entries(id, ledger_id, entry_date)`, `(ledger_id, base_currency) REFERENCES ledgers(id, base_currency)`. A cross-tenant row, a row dated off its entry, or a base amount in the wrong currency then cannot be stored.
@@ -529,7 +530,7 @@ Write each invariant as a **separate** check with a stable name. Make one failin
 - **Every** query filters by it. A lookup by primary key alone ("find the entry this reverses") MUST also check the ledger, or a crafted id reaches into another tenant.
 - Cross-tenant references MUST be impossible at the database: same-ledger checks in triggers, or composite FKs.
 - **Tests:** for every new accounting surface, a test proves tenant A never sees, references or affects tenant B's rows.
-- Per-tenant **serialization** (one lock per ledger for posting) is usually fine and simplifies reasoning. Do not use one global lock for everything.
+- Per-tenant **serialization** of closes against postings (postings share one lock per ledger, a close takes it exclusively) is usually fine and simplifies reasoning. Do not use one global lock for everything.
 - Ownership transfer between users or organizations moves the **namespace** of permanent rows and nothing else. The studied system allowed exactly that through a transaction-scoped session flag checked by its permanence trigger.
 
 ---
@@ -537,8 +538,9 @@ Write each invariant as a **separate** check with a stable name. Make one failin
 ## 12. Concurrency
 
 - Use **READ COMMITTED plus explicit locks** (row or advisory) for the few places that need serialization: closing versus posting, numbering, per-ledger valuation updates. SERIALIZABLE is an alternative, but every caller must then retry on serialization failure.
-- **Lock order:** always take locks in the same order (ledger, then period, then counter) to avoid deadlocks. A transaction that posts and then closes in the same ledger upgrades a shared lock, so avoid doing both in one transaction.
+- **Lock order:** always take locks in the same order to avoid deadlocks (this package: ledger, then accounts, then counter, then period, then balance locks). A transaction that posts and then closes in the same ledger upgrades a shared lock, so avoid doing both in one transaction.
 - **Advisory lock keys:** `hashtext()` is 32 bits, so collisions are possible. A collision only adds waiting, never incorrectness, but use the two-int form `(class, key)` to namespace lock kinds.
+- **Batch bulk imports.** A posting holds its ledger lock and number counter until it commits. One transaction that imports a year of history makes a waiting close, and every posting queued behind that close, wait for the whole import: commit in batches.
 - **Plan outside, verify inside.** Heavy computation (planning many entries) can run before taking the lock, as long as everything it relied on is re-verified inside the locked transaction: the claim is still free, the cost is still the same. The studied pipeline threw a `StalePrice` error and re-planned on the next pass.
 - **One posting pass per tenant at a time.** If an in-process guard ensures that, every other entry point (a cron catch-up, for example) must go through the same guard. Where one bypasses it, database locks may still prevent double posting, but the guard is no longer a guarantee.
 - **Retries that re-fetch a live rate** produce different values, so the retry becomes an idempotency conflict, not a replay. Fix the rate on the source document when it is created and convert from that.

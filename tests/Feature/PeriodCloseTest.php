@@ -305,4 +305,56 @@ class PeriodCloseTest extends TestCase
         $this->expectException(InvalidEntry::class);
         $this->accounting->statement($ar, '2026-03-01', '2026-03-31', currency: 'USD_TYPO');
     }
+
+    public function test_a_reopen_before_the_books_start_is_refused_and_leaves_no_row(): void
+    {
+        $ledger = $this->accounting->createLedger('Late start', 'USD', startsOn: '2019-01-01');
+        try {
+            $this->accounting->reopenPeriod($ledger, '2018-06');
+            $this->fail('reopened a month before the books start');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('before the books start', $e->getMessage());
+        }
+
+        $this->assertSame('2019-01', $this->accounting->hardClosePeriod($ledger, '2019-01')->key);
+    }
+
+    public function test_rows_left_before_a_moved_start_do_not_block_closes(): void
+    {
+        $ledger = $this->accounting->createLedger('Moved start', 'USD');
+        $this->accounting->preparePeriods($ledger, new \DateTimeImmutable('2025-01-01'), new \DateTimeImmutable('2026-02-28'));
+        $ledger->update(['starts_on' => '2026-01-01']);     // allowed: nothing is posted yet
+
+        $this->assertSame('soft_closed', $this->accounting->softClosePeriod($ledger, '2026-01')->status->value);
+        $this->assertSame('closed', $this->accounting->hardClosePeriod($ledger, '2026-01')->status->value);
+        $this->assertSame('closed', $this->accounting->hardClosePeriod($ledger, '2026-02')->status->value);
+    }
+
+    public function test_a_swapped_date_range_is_refused_not_read_as_empty(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000));
+        foreach ([
+            'income statement' => fn () => $this->accounting->incomeStatement($this->ledger, '2026-12-31', '2026-01-01'),
+            'statement' => fn () => $this->accounting->statement($this->ledger->account('1100'), '2026-03-31', '2026-03-01'),
+        ] as $what => $read) {
+            try {
+                $read();
+                $this->fail("{$what} read a swapped range");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('starts after it ends', $e->getMessage(), $what);
+            }
+        }
+        $this->assertSame(1_000, $this->accounting->incomeStatement($this->ledger, '2026-01-01', '2026-12-31')->netIncome());
+    }
+
+    public function test_a_statement_credit_of_exactly_2_pow_63_overflows_cleanly(): void
+    {
+        config(['accounting.posting.max_line_amount' => null]);
+        // Two credits of 2^62 on cash in one entry: the entry's net is -2^63.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
+            ->decrease('1100', 2 ** 62)->decrease('1100', 2 ** 62)->increase('5000', 2 ** 62)->increase('5000', 2 ** 62));
+
+        $this->expectException(\OverflowException::class);
+        $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31')->all();
+    }
 }

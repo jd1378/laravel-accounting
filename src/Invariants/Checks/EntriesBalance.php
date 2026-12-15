@@ -33,12 +33,15 @@ final class EntriesBalance implements Invariant
             ->groupBy('e.id', 'e.transfer_count')
             ->havingRaw('count(t.id) <> e.transfer_count or e.transfer_count < 1')
             ->selectRaw('e.id as id, e.transfer_count as declared, count(t.id) as n')
-            ->limit(1000)
+            ->limit(Breach::LIST_LIMIT + 1)
             ->get();
-        foreach ($counts as $r) {
+        foreach ($counts->take(Breach::LIST_LIMIT) as $r) {
             yield new Breach($this->name(), $ledger->getKey(), "entry {$r->id} has {$r->n} of its {$r->declared} transfers", [
                 'entry_id' => $r->id, 'declared' => (int) $r->declared, 'transfers' => (int) $r->n,
             ]);
+        }
+        if ($counts->count() > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'incomplete entries');
         }
 
         $bad = $db->table('accounting_transfers as t')
@@ -55,10 +58,13 @@ final class EntriesBalance implements Invariant
                     ->whereRaw("coalesce(t.debit_party_type, '') = coalesce(t.credit_party_type, '')")
                     ->whereRaw("coalesce(t.debit_party_id, '') = coalesce(t.credit_party_id, '')"))
                 ->orWhereNotIn('t.kind', array_map(fn (TransferKind $k) => $k->value, TransferKind::cases())))
-            ->limit(1000)
+            ->limit(Breach::LIST_LIMIT + 1)
             ->pluck('t.id');
-        foreach ($bad as $id) {
+        foreach ($bad->take(Breach::LIST_LIMIT) as $id) {
             yield new Breach($this->name(), $ledger->getKey(), "transfer {$id} is malformed", ['transfer_id' => (int) $id]);
+        }
+        if ($bad->count() > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'malformed transfers');
         }
     }
 }

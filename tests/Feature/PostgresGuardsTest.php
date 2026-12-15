@@ -258,7 +258,7 @@ class PostgresGuardsTest extends TestCase
         $this->assertSame(1, DB::table('accounting_ledgers')->count());
     }
 
-    public function test_an_open_posting_blocks_a_close_until_it_commits(): void
+    public function test_an_open_posting_holds_the_ledger_lock_until_it_commits(): void
     {
         DB::beginTransaction();
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
@@ -778,6 +778,14 @@ PHP;
         $this->accounting->reverse($placed, 'cancelled');
         $this->assertSame('55P03', $this->otherSession($lock), 'a reversal locks the placement');
         DB::rollBack();
+
+        // Reversing an outcome reopens the hold: it waits for, and is waited
+        // for by, a settle or release in flight.
+        $released = $holds->release($withdrawal);
+        DB::beginTransaction();
+        $this->accounting->reverse($released, 'chain tx failed');
+        $this->assertSame('55P03', $this->otherSession($lock), 'a reversal of an outcome locks the placement');
+        DB::rollBack();
     }
 
     private function otherConnection(): \PDO
@@ -877,5 +885,203 @@ PHP;
             }
         }
         $this->assertSame('held', $holds->status($withdrawal));
+    }
+
+    public function test_a_reversal_racing_one_with_another_date_is_refused(): void
+    {
+        $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+        DB::beginTransaction();
+        $fingerprint = $this->accounting->reverse($original, 'typo', null, '2026-03-12')->fingerprint;
+        DB::rollBack();
+        $theirs = (string) Str::ulid();
+
+        // The same reversal under the real key, dated 2026-03-10, committing while this one runs.
+        $worker = $this->holdInAnotherProcess([
+            $this->rawEntrySql($theirs, $original->period_id, 'accounting_entry', $original->getKey(), 'reversal', $fingerprint,
+                ['reverses_entry_id' => $original->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false]),
+            $this->rawTransferSql($theirs, '4000', '1100', 100),
+        ]);
+        try {
+            $this->accounting->reverse($original, 'typo', null, '2026-03-12');
+            $this->fail('a reversal asked for 2026-03-12 returned one dated 2026-03-10');
+        } catch (\Jd1378\Accounting\Exceptions\CannotReverse $e) {
+            $this->assertStringContainsString("already reversed by {$theirs} on 2026-03-10", $e->getMessage());
+        } finally {
+            $this->assertSame(0, $this->finish($worker));
+        }
+    }
+
+    public function test_a_revaluation_committed_while_a_reversal_waits_blocks_it(): void
+    {
+        $first = DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 1, null, ['source_type' => 'accounting_revaluation', 'source_id' => 'r1', 'purpose' => 'revaluation']);
+            $this->rawTransfer($id, 1, '1100', '4000');
+
+            return \Jd1378\Accounting\Models\Entry::query()->findOrFail($id);
+        });
+        usleep(2_000);
+        $later = (string) Str::ulid();
+
+        // A later revaluation holding the ledger exclusively, as revalue() does.
+        $worker = $this->holdInAnotherProcess([
+            ['select 1 from accounting_ledgers where id = ? for update', [$this->ledger->getKey()]],
+            $this->rawEntrySql($later, $first->period_id, 'accounting_revaluation', 'r2', 'revaluation', str_repeat('0', 64)),
+            $this->rawTransferSql($later, '1100', '4000', 100),
+        ]);
+        try {
+            $this->accounting->reverse($first, 'rate error');
+            $this->fail('reversed a revaluation under a later one that committed meanwhile');
+        } catch (\Jd1378\Accounting\Exceptions\CannotReverse $e) {
+            $this->assertStringContainsString('A later revaluation stands on top of this one', $e->getMessage());
+        } finally {
+            $this->assertSame(0, $this->finish($worker));
+        }
+    }
+
+    public function test_a_posting_share_locks_the_exchange_account_it_checks(): void
+    {
+        config(['accounting.exchange.account' => '7900']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+            ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
+        ]);
+        $sql = [];
+        DB::listen(function ($q) use (&$sql) {
+            $sql[] = $q->sql;
+        });
+        $this->accounting->post($this->ledger, EntryDraft::forRef('swap', '1', 'convert', '2026-03-10', 'Buy USDT')
+            ->increase('1150', 100, currency: 'USDT', baseAmount: 100)->decrease('1100', 100));
+
+        // Archiving it waits for the posting instead of slipping in after the check.
+        $read = array_key_first(preg_grep('/from "accounting_accounts" where "ledger_id" = \? and "code" = \? .*for share/', $sql));
+        $this->assertNotNull($read);
+        $this->assertLessThan(array_key_first(preg_grep('/insert into "accounting_entries"/', $sql)), $read);
+    }
+
+    public function test_the_purge_flag_erases_whole_ledgers_only(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $closed = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $entry = \Jd1378\Accounting\Models\Entry::query()->where('period_id', $closed->getKey())->firstOrFail();
+        $flag = fn () => DB::select("select set_config('accounting.purge_ledger', ?, true)", [$this->ledger->getKey()]);
+
+        foreach ([
+            'an entry of a closed period' => function () use ($entry) {
+                DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->delete();
+                DB::table('accounting_entries')->where('id', $entry->getKey())->delete();
+            },
+            'a certificate row' => fn () => DB::table('accounting_period_balances')->where('period_id', $closed->getKey())->limit(1)->delete(),
+            'an unused account' => fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('2300')->getKey())->delete(),
+        ] as $what => $delete) {
+            $this->assertRefused(fn () => DB::transaction(function () use ($flag, $delete) {
+                $flag();
+                $delete();
+            }), $what, 'only a whole ledger is purged');
+        }
+        $this->assertSame(100, $this->bal('1100'));
+    }
+
+    public function test_accounts_are_never_deleted_and_a_moved_subtree_counts_toward_the_depth_limit(): void
+    {
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('2300')->getKey())->delete(),
+            'delete an unused account', 'never deleted');
+
+        $parent = '1000';
+        for ($i = 1; $i <= 59; $i++) {
+            $this->accounting->seedChart($this->ledger, [['code' => "G{$i}", 'name' => 'g', 'type' => 'asset', 'postable' => false, 'parent' => $parent]]);
+            $parent = "G{$i}";
+        }
+        $this->accounting->seedChart($this->ledger, [['code' => 'X0', 'name' => 'x', 'type' => 'asset', 'postable' => false]]);
+        for ($i = 1, $below = 'X0'; $i <= 10; $i++, $below = 'X'.($i - 1)) {
+            $this->accounting->seedChart($this->ledger, [['code' => "X{$i}", 'name' => 'x', 'type' => 'asset', 'postable' => false, 'parent' => $below]]);
+        }
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('X0')->getKey())
+            ->update(['parent_id' => $this->ledger->account('G59')->getKey()]), 'subtree past 64 levels', 'at most 64 levels deep');
+    }
+
+    public function test_a_purge_waits_for_an_open_posting_and_erases_it_too(): void
+    {
+        $period = app(PeriodManager::class)->ensure($this->ledger, '2026-03')->getKey();
+        $theirs = (string) Str::ulid();
+        // A posting in flight: it holds the ledger FOR SHARE until it commits.
+        $worker = $this->holdInAnotherProcess([
+            ['select 1 from accounting_ledgers where id = ? for share', [$this->ledger->getKey()]],
+            $this->rawEntrySql($theirs, $period, 'raw', 'r1', 'raw', str_repeat('0', 64)),
+            $this->rawTransferSql($theirs, '1100', '4000', 100),
+        ]);
+        try {
+            $this->accounting->purgeLedger($this->ledger);
+        } finally {
+            $this->assertSame(0, $this->finish($worker));
+        }
+
+        $this->assertSame(0, DB::table('accounting_entries')->where('ledger_id', $this->ledger->getKey())->count());
+        $this->assertSame(0, DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->count());
+    }
+
+    public function test_certificate_writes_wait_for_a_close_in_flight(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 300, '2026-02-10'));
+        $feb = app(PeriodManager::class)->ensure($this->ledger, '2026-02')->getKey();
+        $row = ['period_id' => $feb, 'account_id' => $this->ledger->account('1100')->getKey(), 'currency' => 'USD',
+            'party_key' => 'x:1', 'net_amount' => 1, 'base_debit' => 1, 'base_credit' => 0];
+        DB::table('accounting_period_balances')->insert($row);       // a stray row, as a raw writer could leave
+        $columns = implode(', ', array_keys($row));
+        $values = implode(', ', array_map(fn ($v) => is_int($v) ? (string) $v : "'{$v}'", $row));
+
+        DB::beginTransaction();
+        // A close updates the period row (FOR NO KEY UPDATE), as below.
+        DB::select('select 1 from accounting_periods where id = ? for no key update', [$feb]);
+        try {
+            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+                "insert into accounting_period_balances ({$columns}) values ({$values})".' on conflict do nothing',
+            )), 'insert');
+            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+                "delete from accounting_period_balances where period_id = '{$feb}'",
+            )), 'delete');
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_raw_soft_close_waits_for_an_open_posting(): void
+    {
+        $march = app(PeriodManager::class)->ensure($this->ledger, '2026-03')->getKey();
+        DB::beginTransaction();
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
+        try {
+            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+                "update accounting_periods set status = 'soft_closed', soft_closed_at = now() where id = '{$march}'",
+            )));
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_guard_functions_ignore_tables_that_shadow_theirs(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $jan = $this->accounting->hardClosePeriod($this->ledger, '2026-01')->getKey();
+
+        // A temporary table comes first in an unset search_path.
+        $this->assertRefused(fn () => DB::transaction(function () use ($jan) {
+            DB::statement('create temporary table accounting_periods (like public.accounting_periods) on commit drop');
+            $this->rawEntry('2026-01-12', 1, $jan);
+        }), 'entry behind a close, periods shadowed', 'inside a closed period');
+    }
+
+    public function test_the_migrations_roll_back_and_apply_again(): void
+    {
+        $functions = fn () => DB::selectOne("select count(*) as n from pg_proc where proname like 'accounting\\_%'")->n;
+        $this->assertGreaterThan(0, $functions());
+
+        $this->artisan('migrate:rollback')->assertExitCode(0);
+        $this->assertSame(0, $functions());
+        $this->assertSame(0, DB::selectOne("select count(*) as n from pg_class where relname like 'accounting\\_%'")->n);
+
+        $this->artisan('migrate')->assertExitCode(0);
+        $this->assertGreaterThan(0, $functions());
+        $config = DB::selectOne("select array_to_string(proconfig, ',') as c from pg_proc where proname = 'accounting_periods_guard'")->c;
+        $this->assertStringContainsString('search_path=pg_catalog, public, pg_temp', $config);
     }
 }

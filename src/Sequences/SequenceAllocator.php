@@ -4,6 +4,7 @@ namespace Jd1378\Accounting\Sequences;
 
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
+use InvalidArgumentException;
 use LogicException;
 
 /**
@@ -40,8 +41,19 @@ final class SequenceAllocator
         return (int) $taken - 1;
     }
 
+    /** "series-scope-000042". The series has no '-', so the text names one counter. */
     public static function format(string $series, string $scope, int $value): string
     {
+        self::assertSeries($series);
+
         return sprintf('%s-%s-%06d', $series, $scope, $value);
+    }
+
+    /** '-' separates the parts of a formatted number: in a series it would make ('A-1', '2') and ('A', '1-2') print alike. */
+    public static function assertSeries(string $series): void
+    {
+        if ($series === '' || str_contains($series, '-')) {
+            throw new InvalidArgumentException("A series is non-empty and has no '-' (got '{$series}').");
+        }
     }
 }

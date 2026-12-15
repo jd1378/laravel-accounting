@@ -14,6 +14,7 @@ use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
 use Jd1378\Accounting\Models\PeriodBalance;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Ints;
 
 /**
@@ -172,6 +173,8 @@ final class PeriodManager
      */
     public function softClose(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
+        Actor::assertStorable($actor);
+
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A soft close');
@@ -200,9 +203,12 @@ final class PeriodManager
     /** Reopen a soft-closed period (refused once it, or a later one, is hard-closed). */
     public function reopen(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
+        Actor::assertStorable($actor);
+
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A reopen');
+            $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->status === PeriodStatus::Open) {
                 return $period;
@@ -289,10 +295,13 @@ final class PeriodManager
         if ($first < $period->starts_on->toDateString()) {
             $this->ensureRange($ledger, CarbonImmutable::parse($first, 'UTC'), $period->starts_on->subDay());
         }
+        // A row wholly before the books start holds nothing and can never
+        // close (rows made before the start was set or moved later): skip it.
         $earlier = Period::query()
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $blocking))
             ->where('starts_on', '<', $period->starts_on->toDateString())
+            ->when($ledger->starts_on !== null, fn ($q) => $q->where('ends_before', '>', $ledger->starts_on->toDateString()))
             ->orderBy('starts_on')
             ->value('key');
         if ($earlier !== null) {
@@ -307,6 +316,8 @@ final class PeriodManager
      */
     public function hardClose(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
+        Actor::assertStorable($actor);
+
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
 
@@ -326,9 +337,10 @@ final class PeriodManager
             AccountingDb::connection()->table('accounting_period_balances')->where('period_id', $period->getKey())->delete();
             $certificate = $this->certify($period);
 
+            $rows = [];
             foreach ($certificate->totals as $key2 => [$net, $baseDebit, $baseCredit]) {
                 [$accountId, $currency, $partyKey] = explode('|', $key2, 3);
-                PeriodBalance::query()->insert([
+                $rows[] = [
                     'period_id' => $period->getKey(),
                     'account_id' => $accountId,
                     'currency' => $currency,
@@ -336,7 +348,10 @@ final class PeriodManager
                     'net_amount' => $net,
                     'base_debit' => $baseDebit,
                     'base_credit' => $baseCredit,
-                ]);
+                ];
+            }
+            foreach (array_chunk($rows, 500) as $chunk) {
+                PeriodBalance::query()->insert($chunk);
             }
 
             $period->forceFill([

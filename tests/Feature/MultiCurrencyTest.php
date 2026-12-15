@@ -424,4 +424,72 @@ class MultiCurrencyTest extends TestCase
         }
         $this->assertSame(0, $this->entryCount());
     }
+
+    public function test_retrying_a_revaluation_reversal_under_a_later_run_returns_the_reversal(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
+        $first = $this->accounting->revalue($this->ledger, '2026-03-10', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
+        $reversal = $this->accounting->reverse($first, 'rate error');
+        // The reversed run no longer stands, so a later run is allowed...
+        $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
+
+        // ...and a retry of the committed reversal is a replay, not a refusal.
+        $this->assertSame($reversal->getKey(), $this->accounting->reverse($first, 'rate error')->getKey());
+        $this->assertSame(10_500, $this->bal('1150'));
+    }
+
+    public function test_a_declared_exchange_result_must_equal_the_gap_its_lines_carry(): void
+    {
+        // The lines differ by 1000; a declared 999 would be rewritten to 1000 by the rounding row.
+        $draft = fn (int $gain) => EntryDraft::forRef('t', (string) $gain, 'p', '2026-03-10', 'Settle')
+            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 11_000)
+            ->decrease('1250', 100_000000, $this->customer, 'USDT', 10_000)
+            ->exchangeGain('USDT', $gain);
+
+        try {
+            $this->accounting->post($this->ledger, $draft(999));
+            $this->fail('a 999 gain was booked as 1000');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('The exchange result in USDT (-999) is not carried by the base amounts', $e->getMessage());
+        }
+        $this->accounting->post($this->ledger, $draft(1_000));
+        $this->assertSame(1_000, $this->bal('7900'));
+    }
+
+    public function test_the_exchange_account_is_a_revenue_or_expense_account(): void
+    {
+        // Its base balance is the exchange result: an asset would never be swept at year end.
+        $this->accounting->seedChart($this->ledger, [['code' => '1960', 'name' => 'Currency position', 'type' => 'asset']]);
+        config(['accounting.exchange.account' => '1960']);
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('be a revenue or expense account');
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
+    }
+
+    public function test_an_exchange_result_in_the_base_currency_is_refused(): void
+    {
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('in a currency other than the base currency');
+        $this->accounting->post($this->ledger, EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
+            ->increase('1100', 100)->increase('4000', 100)->exchangeGain('USD', 10));
+    }
+
+    public function test_a_direct_row_on_the_exchange_account_is_reported(): void
+    {
+        $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-03');
+        \Illuminate\Support\Facades\DB::transaction(function () use ($period) {
+            $id = (string) \Illuminate\Support\Str::ulid();
+            \Illuminate\Support\Facades\DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(),
+                'period_id' => $period->getKey(), 'entry_date' => '2026-03-10', 'description' => 'raw', 'source_type' => 'raw',
+                'source_id' => '1', 'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'created_at' => now()]);
+            \Illuminate\Support\Facades\DB::table('accounting_transfers')->insert(['entry_id' => $id, 'ledger_id' => $this->ledger->getKey(),
+                'entry_date' => '2026-03-10', 'seq' => 1, 'debit_account_id' => $this->ledger->account('7900')->getKey(),
+                'credit_account_id' => $this->ledger->account('1100')->getKey(), 'currency' => 'USD', 'base_currency' => 'USD',
+                'amount' => 500, 'base_amount' => 500, 'kind' => 'normal']);
+        });
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertCount(1, preg_grep('/^transfers_match_their_accounts: debit side of transfer \d+ breaks/', $messages));
+    }
 }

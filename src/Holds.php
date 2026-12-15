@@ -30,10 +30,15 @@ use Jd1378\Accounting\Support\AccountingDb;
  * `from` never_negative so a hold can never exceed what the user has. Settle and release share one
  * idempotency key, so a hold ends exactly once: the database refuses the
  * second outcome, even when two requests race. If that outcome is later
- * reversed, the hold is open again and can end once more. A reversed hold
- * cannot end at all, and a hold's placement cannot be reversed while its
- * outcome stands. Both rules are checked under a lock on the placement, so
- * an outcome and a reversal racing each other cannot both commit.
+ * reversed, the hold is open again and can end once more (reversing a
+ * release takes the money back from `from`, so a never_negative `from` must
+ * still hold it). A reversed hold cannot end at all, and a hold's placement
+ * cannot be reversed while its outcome stands. These rules are checked under
+ * a lock on the placement, which settle, release and every reversal of a
+ * placement or outcome take, so they cannot interleave. place() on a
+ * document whose hold was reversed or has ended is refused, not replayed.
+ * The purposes 'hold' and 'hold_end[:n]' belong to Holds: EntryDraft
+ * refuses them.
  */
 final class Holds
 {
@@ -71,9 +76,16 @@ final class Holds
             throw new InvalidEntry('A hold moves money owed to someone between two liability accounts.');
         }
 
-        return $this->poster->post($this->ledger, EntryDraft::for($source, self::PLACE, $this->ledger->today(), $description ?? 'Hold placed')
+        $placed = $this->poster->post($this->ledger, EntryDraft::forHold($source, self::PLACE, $this->ledger->today(), $description ?? 'Hold placed')
             ->decrease($fromAccount, $amount, $party, $currency, $baseAmount, 'Held')
             ->increase($heldAccount, $amount, $party, $currency, $baseAmount, 'Held'));
+        // A replay must not report money as held when it no longer is: the
+        // key stays taken, so a document holds money at most once.
+        if (! $placed->wasRecentlyCreated && ($status = $this->status($source)) !== self::HELD) {
+            throw new InvalidEntry("The hold of this document was already placed and is {$status}; a document holds money once.");
+        }
+
+        return $placed;
     }
 
     /** The held money left the business: it comes out of the held account and out of $paidFrom (e.g. the hot wallet). */
@@ -81,7 +93,7 @@ final class Holds
     {
         $paid = $paidFrom instanceof Account ? $paidFrom : $this->ledger->account($paidFrom);
 
-        return $this->end($source, fn (array $line) => EntryDraft::for($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold settled')
+        return $this->end($source, fn (array $line) => EntryDraft::forHold($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold settled')
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
             ->decrease($paid, $line['amount'], null, $line['currency'], $line['base'], 'Settled'));
     }
@@ -89,7 +101,7 @@ final class Holds
     /** The hold is cancelled: the money goes back where it came from. */
     public function release(Model $source, ?string $description = null): Entry
     {
-        return $this->end($source, fn (array $line) => EntryDraft::for($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold released')
+        return $this->end($source, fn (array $line) => EntryDraft::forHold($source, $this->endPurpose($source), $this->ledger->today(), $description ?? 'Hold released')
             ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released')
             ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'));
     }
@@ -106,6 +118,30 @@ final class Holds
         }
 
         return $this->ends($source)->contains(fn (Entry $e) => ! $e->reversal()->exists()) ? self::ENDED : self::HELD;
+    }
+
+    /** Whether $purpose is one Holds owns: application drafts may not use it. */
+    public static function owns(string $purpose): bool
+    {
+        return $purpose === self::PLACE || self::isOutcome($purpose);
+    }
+
+    /** A settle or release: 'hold_end' or 'hold_end:n'. @internal */
+    public static function isOutcome(string $purpose): bool
+    {
+        return $purpose === self::END || str_starts_with($purpose, self::END.':');
+    }
+
+    /** Lock the placement an outcome belongs to, as settle() and release() do. @internal */
+    public static function lockPlacement(Entry $outcome): void
+    {
+        Entry::query()
+            ->where('ledger_id', $outcome->ledger_id)
+            ->where('source_type', $outcome->source_type)
+            ->where('source_id', $outcome->source_id)
+            ->where('purpose', self::PLACE)
+            ->lockForUpdate()
+            ->first();
     }
 
     /** The settle or release of this placement that is not reversed, if any. @internal */
@@ -146,7 +182,7 @@ final class Holds
             ->where('source_id', $sourceId)
             ->orderBy('created_at')->orderBy('id')
             ->get()
-            ->filter(fn (Entry $e) => $e->purpose === self::END || str_starts_with($e->purpose, self::END.':'))
+            ->filter(fn (Entry $e) => self::isOutcome($e->purpose))
             ->values();
     }
 

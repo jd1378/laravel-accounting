@@ -63,4 +63,11 @@ class CurrencyTest extends TestCase
         $this->expectException(InvalidEntry::class);
         $book->decimals('XYZ');
     }
+
+    public function test_a_currency_name_longer_than_its_column_is_refused(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('at most 255 characters');
+        $this->accounting->defineCurrency('XYZ', 2, str_repeat('x', 256));
+    }
 }

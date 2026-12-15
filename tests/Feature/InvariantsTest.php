@@ -228,4 +228,57 @@ class InvariantsTest extends TestCase
             }
         }
     }
+
+    public function test_a_stored_fiscal_year_the_calendar_disagrees_with_is_a_breach(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));      // 2026-03, fiscal year 2026
+
+        // The same rows read with an April fiscal year start (a changed config).
+        $check = new \Jd1378\Accounting\Invariants\Checks\EntriesWithinTheirPeriod(new \Jd1378\Accounting\Periods\MonthlyCalendar(4));
+        $messages = array_map(fn ($b) => $b->message, iterator_to_array($check->check($this->ledger), false));
+
+        $this->assertSame(['period 2026-03 is stored in fiscal year 2026; the calendar says 2025'], $messages);
+    }
+
+    public function test_numbers_in_a_non_canonical_form_cannot_hide_a_gap(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these writes itself.');
+        }
+        foreach (['S1', 'S2', 'S3'] as $ref) {
+            $this->accounting->post($this->ledger, $this->sale($ref));
+        }
+        // 1, 3, 3 written as 000001, 000003, 0000003: count, lowest and highest still match.
+        DB::table('accounting_entries')->where('number', 'JE-2026-000003')->update(['number' => 'JE-2026-0000003']);
+        DB::table('accounting_entries')->where('number', 'JE-2026-000002')->update(['number' => 'JE-2026-000003']);
+
+        $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
+        $this->assertContains('JE-2026-* has 1 entries numbered in a non-canonical form', $messages);
+    }
+
+    public function test_a_capped_breach_list_says_it_was_capped(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these rows itself.');
+        }
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+        DB::table('accounting_transfers')->insert(array_map(fn (int $seq) => [
+            'entry_id' => $entry->getKey(), 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'seq' => $seq,
+            'debit_account_id' => $this->ledger->account('5000')->getKey(), 'credit_account_id' => $this->ledger->account('1100')->getKey(),
+            'currency' => 'USD', 'base_currency' => 'USD', 'amount' => 1, 'base_amount' => 1, 'kind' => 'bogus',
+        ], range(2, 1002)));
+
+        $malformed = array_filter($this->accounting->verify()->breaches, fn ($b) => str_contains($b->message, 'malformed'));
+        $this->assertCount(1_001, $malformed);
+        $this->assertContains('more than 1000 malformed transfers; only the first 1000 are listed', array_map(fn ($b) => $b->message, $malformed));
+    }
+
+    public function test_verify_says_when_there_was_nothing_to_check(): void
+    {
+        $this->accounting->purgeLedger($this->ledger);
+
+        $this->artisan('accounting:verify')
+            ->expectsOutputToContain('nothing was checked')
+            ->assertExitCode(0);
+    }
 }

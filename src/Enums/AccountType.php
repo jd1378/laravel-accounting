@@ -2,6 +2,8 @@
 
 namespace Jd1378\Accounting\Enums;
 
+use Jd1378\Accounting\Support\Ints;
+
 enum AccountType: string
 {
     case Asset = 'asset';
@@ -46,10 +48,11 @@ enum AccountType: string
 
     /**
      * A signed ledger sum (debit positive) as the balance a reader expects:
-     * positive when the account holds what its type normally holds.
+     * positive when the account holds what it normally holds (for a contra
+     * account, the opposite of its type).
      */
-    public function naturalBalance(int $signedSum): int
+    public function naturalBalance(int $signedSum, bool $contra = false): int
     {
-        return $this->isDebitNormal() ? $signedSum : -$signedSum;
+        return $this->increasesOnDebit($contra) ? $signedSum : Ints::neg($signedSum);
     }
 }

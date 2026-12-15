@@ -84,6 +84,7 @@ final class Balances
      */
     public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): IncomeStatement
     {
+        self::range($from, $to);
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
@@ -115,7 +116,11 @@ final class Balances
      * account is left out); $detailed shows every row with its memo.
      * $currency null: base amounts across currencies; a code: that
      * currency's amounts. Streams in keyset pages: safe on any history size,
-     * and an entry committed mid-stream is never shown twice.
+     * and an entry committed mid-stream is never shown twice. Each page is
+     * its own read, so an entry backdated into a page already streamed is
+     * left out (and the last running balance then differs from balance()):
+     * for one consistent statement, enumerate it inside a REPEATABLE READ
+     * transaction.
      *
      * @return LazyCollection<int, StatementLine>
      */
@@ -127,8 +132,7 @@ final class Balances
         ?string $currency = null,
         bool $detailed = false,
     ): LazyCollection {
-        $fromDay = self::day($from);
-        $toDay = self::day($to);
+        [$fromDay, $toDay] = self::range($from, $to);
         self::party($party); // refuse an unsaved party now, not on enumeration
         // Read when the rows are, so a backdated entry committed in between
         // is in both or in neither. Nothing is dated before 0001-01-01.
@@ -204,7 +208,7 @@ final class Balances
                         $detailed ? array_filter([$r->counter]) : ($counters[$r->entry_id][$side] ?? []),
                         $detailed ? $r->memo : null,
                         max($net, 0),
-                        max(-$net, 0),
+                        $net < 0 ? Ints::neg($net) : 0,
                         $running,
                     );
                 }
@@ -291,8 +295,6 @@ final class Balances
     private function sums(string $ledgerId, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
     {
         $db = AccountingDb::connection();
-        [$partyType, $partyId] = $party ?? [null, null];
-        $net = [];
 
         $q = $db->table('accounting_periods')->where('ledger_id', $ledgerId)->where('status', PeriodStatus::Closed->value);
         if ($asOfDay !== null) {
@@ -302,9 +304,13 @@ final class Balances
         $end = $q->max('ends_before');
         $cutoff = $end === null ? null : substr((string) $end, 0, 10);
 
+        $net = $this->rolledForward($ledgerId, $cutoff, $asOfDay, $accountIds, $party, $currency);
+
         // Roll forward only over a contiguous closed history: if a period
         // before the cutoff is not hard-closed (possible after out-of-order
-        // closes) and holds an entry, scan everything. Periods tile time, so
+        // closes) and holds an entry, scan everything. Checked after the
+        // read, so it sees every entry that read could have missed (an entry
+        // committed into such a period in between). Periods tile time, so
         // this looks at the few unclosed periods, not at the history.
         if ($cutoff !== null && $db->table('accounting_periods as p')
             ->where('p.ledger_id', $ledgerId)
@@ -312,8 +318,25 @@ final class Balances
             ->where('p.starts_on', '<', $cutoff)
             ->whereExists(fn ($q) => $q->selectRaw('1')->from('accounting_entries as e')->whereColumn('e.period_id', 'p.id'))
             ->exists()) {
-            $cutoff = null;
+            $net = $this->rolledForward($ledgerId, null, $asOfDay, $accountIds, $party, $currency);
         }
+
+        return $net;
+    }
+
+    /**
+     * Closed-period totals through $cutoff plus the rows dated from $cutoff
+     * on (every row when $cutoff is null).
+     *
+     * @param  list<string>|null  $accountIds
+     * @param  array{0: ?string, 1: ?string}|null  $party
+     * @return array<string, array{0: int, 1: int}>
+     */
+    private function rolledForward(string $ledgerId, ?string $cutoff, ?string $asOfDay, ?array $accountIds, ?array $party, ?string $currency): array
+    {
+        $db = AccountingDb::connection();
+        [$partyType, $partyId] = $party ?? [null, null];
+        $net = [];
 
         if ($cutoff !== null) {
             $closed = $db->table('accounting_period_balances as b')
@@ -376,6 +399,17 @@ final class Balances
         }
 
         return $party === null ? null : [$party->getMorphClass(), (string) $party->getKey()];
+    }
+
+    /** @return array{0: string, 1: string} a swapped range is refused, not read as an empty report */
+    private static function range(DateTimeInterface|string $from, DateTimeInterface|string $to): array
+    {
+        [$fromDay, $toDay] = [self::day($from), self::day($to)];
+        if ($fromDay > $toDay) {
+            throw new InvalidArgumentException("Date range starts after it ends ({$fromDay} > {$toDay}).");
+        }
+
+        return [$fromDay, $toDay];
     }
 
     private static function day(DateTimeInterface|string $d): string

@@ -22,8 +22,13 @@ return new class extends Migration
     public function up(): void
     {
         $schema = Schema::connection($this->getConnection());
+        if (DB::connection($this->getConnection())->getTablePrefix() !== '') {
+            // The view, CHECKs and triggers name the tables in raw SQL.
+            throw new \RuntimeException('The accounting tables do not support a table prefix; use a connection without one.');
+        }
         // MySQL's default collation is case-insensitive and ignores trailing
-        // spaces: idempotency keys must compare byte for byte, as elsewhere.
+        // spaces: idempotency keys and party ids must compare byte for byte,
+        // as elsewhere ('Ali' and 'ali' are two parties).
         $binary = in_array(DB::connection($this->getConnection())->getDriverName(), ['mysql', 'mariadb'], true) ? 'utf8mb4_bin' : null;
 
         // Currencies a ledger may use. Amounts are integers in each currency's
@@ -180,18 +185,18 @@ return new class extends Migration
         // direction. base_amount is the row's effect on the books in the base
         // currency: usually what `amount` was worth when posted, or, with
         // amount 0, a revaluation, exchange-result or rounding adjustment.
-        $schema->create('accounting_transfers', function (Blueprint $t) {
+        $schema->create('accounting_transfers', function (Blueprint $t) use ($binary) {
             $t->id();
             $t->ulid('entry_id');
             $t->ulid('ledger_id');
             $t->date('entry_date');
             $t->unsignedInteger('seq');
             $t->ulid('debit_account_id');
-            $t->string('debit_party_type', 100)->nullable();
-            $t->string('debit_party_id', 64)->nullable();
+            $t->string('debit_party_type', 100)->nullable()->collation($binary);
+            $t->string('debit_party_id', 64)->nullable()->collation($binary);
             $t->ulid('credit_account_id');
-            $t->string('credit_party_type', 100)->nullable();
-            $t->string('credit_party_id', 64)->nullable();
+            $t->string('credit_party_type', 100)->nullable()->collation($binary);
+            $t->string('credit_party_id', 64)->nullable()->collation($binary);
             $t->string('currency', 10);
             $t->string('base_currency', 10);
             $t->unsignedBigInteger('amount');
@@ -273,12 +278,12 @@ SQL);
         // Totals of a hard-closed period, written once at close, per account,
         // currency and party. Closed periods are immutable, so this is a
         // cache that can never go stale; balances roll forward from it.
-        $schema->create('accounting_period_balances', function (Blueprint $t) {
+        $schema->create('accounting_period_balances', function (Blueprint $t) use ($binary) {
             $t->foreignUlid('period_id')->constrained('accounting_periods')->restrictOnDelete();
             $t->foreignUlid('account_id')->constrained('accounting_accounts')->restrictOnDelete();
             $t->string('currency', 10);
             // '' for no party, else "type:id".
-            $t->string('party_key', 170)->default('');
+            $t->string('party_key', 170)->default('')->collation($binary);
             $t->bigInteger('net_amount');
             $t->unsignedBigInteger('base_debit');
             $t->unsignedBigInteger('base_credit');
@@ -291,10 +296,10 @@ SQL);
         // party). They hold no balance; posting locks them so two withdrawals
         // from one wallet run one after the other, while other wallets
         // proceed in parallel. The balance itself is always derived.
-        $schema->create('accounting_balance_locks', function (Blueprint $t) {
+        $schema->create('accounting_balance_locks', function (Blueprint $t) use ($binary) {
             $t->ulid('account_id');
             $t->string('currency', 10);
-            $t->string('party_key', 170)->default('');
+            $t->string('party_key', 170)->default('')->collation($binary);
             $t->unsignedBigInteger('version')->default(0);
 
             $t->primary(['account_id', 'currency', 'party_key']);

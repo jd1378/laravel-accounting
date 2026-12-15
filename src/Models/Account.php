@@ -82,6 +82,11 @@ class Account extends Model
                 throw new ImmutableRecord("Account {$account->code} has child accounts; a parent stays a group account.");
             }
         });
+
+        // An id names one account for good; purgeLedger() erases whole ledgers.
+        static::deleting(function (Account $account) {
+            throw new ImmutableRecord("Account {$account->code} is never deleted; archive it instead (archived_at).");
+        });
     }
 
     public function ledger(): BelongsTo
@@ -119,7 +124,7 @@ class Account extends Model
         return $this->increasesOnDebit() ? $signedSum : Ints::neg($signedSum);
     }
 
-    /** The parent is a group account of the same ledger and type, and not a descendant. */
+    /** The parent is a group account of the same ledger and type, not a descendant, and the tree stays at most 64 deep. */
     private function assertValidParent(): void
     {
         $parent = self::query()->find($this->parent_id);
@@ -137,6 +142,13 @@ class Account extends Model
                 throw new InvalidArgumentException('Account parents may not form a cycle.');
             }
             if (++$seen > 64) {
+                throw new InvalidArgumentException('Account parents nest at most 64 levels deep.');
+            }
+        }
+        // A moved account brings its subtree along: its deepest descendant counts too.
+        for ($level = $this->exists ? [$this->getKey()] : []; $level !== []; $seen++) {
+            $level = self::query()->whereIn('parent_id', $level)->pluck('id')->all();
+            if ($level !== [] && $seen + 1 > 64) {
                 throw new InvalidArgumentException('Account parents nest at most 64 levels deep.');
             }
         }

@@ -56,4 +56,21 @@ class SequenceTest extends TestCase
         $this->expectException(LogicException::class);
         DB::transaction(fn () => $this->accounting->nextNumber(new \Jd1378\Accounting\Models\Ledger(['name' => 'x']), 'INV', '2026'));
     }
+
+    public function test_a_series_never_contains_the_separator(): void
+    {
+        // ('A-1', '2') and ('A', '1-2') would both print as A-1-2-000001.
+        foreach ([
+            'nextNumber' => fn () => DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'A-1', '2')),
+            'format' => fn () => \Jd1378\Accounting\Sequences\SequenceAllocator::format('A-1', '2', 1),
+        ] as $what => $call) {
+            try {
+                $call();
+                $this->fail("{$what} took a series with '-'");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString("has no '-'", $e->getMessage());
+            }
+        }
+        $this->assertSame(1, DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'A', '1-2')));
+    }
 }

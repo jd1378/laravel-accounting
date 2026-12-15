@@ -30,10 +30,19 @@ class VerifyCommand extends Command
             return self::FAILURE;
         }
 
+        if ($ledgers === null && ! Ledger::query()->exists()) {
+            // An empty database, or a connection pointing at the wrong one:
+            // say so instead of reporting a pass.
+            $this->warn('No ledger exists on the accounting connection; nothing was checked.');
+            Log::warning('accounting.invariants no ledgers');
+
+            return self::SUCCESS;
+        }
+
         $report = $accounting->verify($ledgers);
 
         if ($report->ok()) {
-            $this->info('All accounting invariants hold.');
+            $this->info($ledgers === null ? 'All accounting invariants hold.' : 'All accounting invariants hold for '.count($ledgers).' ledger(s).');
             Log::info('accounting.invariants ok');
 
             return self::SUCCESS;

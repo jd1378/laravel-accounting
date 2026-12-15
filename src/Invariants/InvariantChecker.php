@@ -54,8 +54,8 @@ final class InvariantChecker
     /**
      * One ledger's checks read one snapshot, so a posting that commits
      * meanwhile cannot make two reads disagree (e.g. a counter and its
-     * entries). On PostgreSQL outside a transaction only; SQLite writers
-     * are serialized anyway.
+     * entries). Outside a caller's transaction only (inside one, the
+     * caller's isolation applies); SQLite writers are serialized anyway.
      *
      * @param  callable(): list<Breach>  $work
      * @return list<Breach>
@@ -63,8 +63,14 @@ final class InvariantChecker
     private function inOneSnapshot(callable $work): array
     {
         $db = AccountingDb::connection();
-        if ($db->getDriverName() !== 'pgsql' || $db->transactionLevel() > 0) {
+        if ($db->transactionLevel() > 0 || ! in_array($db->getDriverName(), ['pgsql', 'mysql', 'mariadb'], true)) {
             return $work();
+        }
+        if ($db->getDriverName() !== 'pgsql') {
+            // MySQL and MariaDB: set before the transaction, for that one only.
+            $db->statement('set transaction isolation level repeatable read');
+
+            return $db->transaction(fn () => $work());
         }
 
         return $db->transaction(function () use ($db, $work) {

@@ -252,7 +252,8 @@ class WalletTest extends TestCase
     {
         $this->deposit('1', 100_000000);
         $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
-        $this->accounting->post($this->ledger, EntryDraft::for($withdrawal, 'hold', '2026-03-11', 'Hand-made hold')
+        // forHold() is internal: this stands in for a raw or older writer.
+        $this->accounting->post($this->ledger, EntryDraft::forHold($withdrawal, 'hold', '2026-03-11', 'Hand-made hold')
             ->decrease('2150', 100_000000, $this->customer, 'USDT', 10_000)
             ->increase('2160', 60_000000, $this->customer, 'USDT', 6_000)
             ->increase('2160', 40_000000, $this->customer, 'USDT', 4_000));
@@ -299,5 +300,85 @@ class WalletTest extends TestCase
         $this->expectExceptionMessage('its own ledger');
         $this->accounting->holds($this->ledger)->place(Invoice::query()->create(['number' => 'WD-1']), $other->account('2150'), '2160',
             70_000000, $this->customer, 'USDT', 7_000);
+    }
+
+    public function test_the_hold_purposes_belong_to_holds(): void
+    {
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        foreach (['hold', 'hold_end', 'hold_end:2'] as $purpose) {
+            foreach ([fn () => EntryDraft::for($withdrawal, $purpose, '2026-03-11', 'x'), fn () => EntryDraft::forRef('wd', '1', $purpose, '2026-03-11', 'x')] as $make) {
+                try {
+                    $make();
+                    $this->fail("a draft took the purpose {$purpose}");
+                } catch (\InvalidArgumentException $e) {
+                    $this->assertStringContainsString('reserved for Holds', $e->getMessage());
+                }
+            }
+        }
+        // Other purposes stay free, 'holdings' included.
+        $this->assertSame('holdings', EntryDraft::for($withdrawal, 'holdings', '2026-03-11', 'x')->purpose);
+    }
+
+    public function test_place_does_not_replay_a_hold_that_was_reversed_or_ended(): void
+    {
+        $this->deposit('1', 100_000000);
+        $holds = $this->accounting->holds($this->ledger);
+        $place = fn (Invoice $w) => $holds->place($w, '2150', '2160', 70_000000, $this->customer, 'USDT', 7_000);
+
+        $first = Invoice::query()->create(['number' => 'WD-1']);
+        $placed = $place($first);
+        $this->assertSame($placed->getKey(), $place($first)->getKey(), 'a retry while held is a replay');
+        $this->accounting->reverse($placed, 'cancelled');
+        try {
+            $place($first);
+            $this->fail('a reversed hold was reported as held');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('already placed and is reversed', $e->getMessage());
+        }
+
+        $second = Invoice::query()->create(['number' => 'WD-2']);
+        $place($second);
+        $holds->release($second);
+        try {
+            $place($second);
+            $this->fail('a released hold was reported as held');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('already placed and is ended', $e->getMessage());
+        }
+        $this->assertSame([100_000000, 0], [$this->usdt('2150'), $this->usdt('2160')]);
+    }
+
+    public function test_reversing_a_release_cannot_hold_the_same_money_twice(): void
+    {
+        $this->deposit('1', 100_000000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-A']), Invoice::query()->create(['number' => 'WD-B'])];
+        $holds->place($a, '2150', '2160', 100_000000, $this->customer, 'USDT', 10_000);
+        $released = $holds->release($a);
+        $holds->place($b, '2150', '2160', 100_000000, $this->customer, 'USDT', 10_000);
+
+        // Reopening hold A would take 100 USDT from a user balance that already holds it for B.
+        try {
+            $this->accounting->reverse($released, 'chain tx failed');
+            $this->fail('the same 100 USDT was held twice');
+        } catch (InsufficientBalance) {
+        }
+        $this->assertSame([0, 100_000000], [$this->usdt('2150'), $this->usdt('2160')]);
+        $this->assertSame('ended', $holds->status($a));
+
+        $holds->release($b);
+        $this->accounting->reverse($released, 'chain tx failed');
+        $this->assertSame('held', $holds->status($a));
+        $this->assertSame([0, 100_000000], [$this->usdt('2150'), $this->usdt('2160')]);
+    }
+
+    public function test_a_hold_moves_money_between_liabilities_only(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('between two liability accounts');
+        $this->accounting->holds($this->ledger)->place($withdrawal, '1150', '2160', 100, $this->customer, 'USDT', 1);
     }
 }
