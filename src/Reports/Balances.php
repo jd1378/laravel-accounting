@@ -208,7 +208,6 @@ final class Balances
 
         $db = AccountingDb::connection();
         $rows = $db->table('accounting_transfer_sides as s')
-            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
             ->where('s.account_id', $account->getKey())
             ->where('s.entry_date', '>=', $fromDay)
             ->where('s.entry_date', '<=', $toDay);
@@ -223,35 +222,46 @@ final class Balances
             // A written line may be stored over several transfers: its sides
             // summed back per side, currency, party and memo are the line.
             $keys = ['entry_date', 'entry_id', 'seq', 'side'];
-            $rows->groupBy('s.entry_date', 's.entry_id', 's.side', 's.currency', 's.party_type', 's.party_id', 's.memo', 'e.number', 'e.description')
-                ->select(['s.entry_date', 's.entry_id', 's.side', 'e.number', 'e.description', 's.memo'])
+            $rows->groupBy('s.entry_date', 's.entry_id', 's.side', 's.currency', 's.party_type', 's.party_id', 's.memo')
+                ->select(['s.entry_date', 's.entry_id', 's.side', 's.memo'])
                 ->selectRaw("min(s.seq) as seq, sum({$column}) as net");
         } else {
             $keys = ['entry_date', 'entry_id'];
-            $rows->groupBy('s.entry_id', 's.entry_date', 'e.number', 'e.description')
-                ->select(['s.entry_date', 's.entry_id', 'e.number', 'e.description'])
+            $rows->groupBy('s.entry_date', 's.entry_id')
+                ->select(['s.entry_date', 's.entry_id'])
                 ->selectRaw("sum({$column}) as net");
         }
-        // Grouped first, so the keyset below compares whole lines.
-        $query = $db->query()->fromSub($rows, 's')->select('s.*');
         foreach ($keys as $k) {
-            $query->orderBy("s.{$k}");
+            $rows->orderBy($k === 'seq' ? 'seq' : "s.{$k}");
         }
 
         $accountId = $account->getKey();
 
-        return LazyCollection::make(function () use ($query, $keys, $opening, $account, $detailed, $accountId, $currency) {
+        return LazyCollection::make(function () use ($db, $rows, $keys, $opening, $account, $detailed, $accountId, $currency) {
             $running = $opening();
             $after = null;
             do {
                 // A fresh query per page, continuing after the last row seen:
                 // offsets would skip or repeat rows when entries are posted
                 // mid-stream, and would carry over between enumerations.
-                $page = clone $query;
+                $page = clone $rows;
                 if ($after !== null) {
-                    self::after($page, $keys, $after);
+                    // Rows of entries before the last one seen are skipped
+                    // before grouping, along the index, so a page costs the
+                    // same however deep it is; the exact cut is on the lines.
+                    $page->whereRowValues(['s.entry_date', 's.entry_id'], $detailed ? '>=' : '>', [$after[0], $after[1]]);
+                    if ($detailed) {
+                        $page->havingRaw('(s.entry_date <> ? or s.entry_id <> ? or min(s.seq) > ? or (min(s.seq) = ? and s.side > ?))', [$after[0], $after[1], $after[2], $after[2], $after[3]]);
+                    }
                 }
-                $chunk = $page->limit(500)->get();
+                // Grouped and cut to a page first; the entries' texts are read for that page only.
+                $lines = $db->query()->fromSub($page->limit(500), 's')
+                    ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
+                    ->select('s.*', 'e.number', 'e.description');
+                foreach ($keys as $k) {
+                    $lines->orderBy("s.{$k}");
+                }
+                $chunk = $lines->get();
                 if ($chunk->isNotEmpty()) {
                     $last = $chunk->last();
                     $after = array_map(fn (string $k) => $last->{$k}, $keys);
@@ -280,26 +290,6 @@ final class Balances
                     );
                 }
             } while ($chunk->count() === 500);
-        });
-    }
-
-    /**
-     * Rows strictly after $values in the order of $keys.
-     *
-     * @param  list<string>  $keys
-     * @param  list<mixed>  $values
-     */
-    private static function after(\Illuminate\Database\Query\Builder $query, array $keys, array $values): void
-    {
-        $query->where(function ($q) use ($keys, $values) {
-            foreach ($keys as $i => $key) {
-                $q->orWhere(function ($q) use ($keys, $values, $i, $key) {
-                    for ($j = 0; $j < $i; $j++) {
-                        $q->where("s.{$keys[$j]}", $values[$j]);
-                    }
-                    $q->where("s.{$key}", '>', $values[$i]);
-                });
-            }
         });
     }
 

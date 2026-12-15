@@ -234,10 +234,14 @@ return new class extends Migration
                 ->references(['id', 'base_currency'])->on('accounting_ledgers')->restrictOnDelete();
             $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
 
-            $t->index(['debit_account_id', 'currency', 'entry_date']);
-            $t->index(['credit_account_id', 'currency', 'entry_date']);
-            $t->index(['debit_account_id', 'debit_party_type', 'debit_party_id', 'entry_date'], 'accounting_transfers_debit_party_idx');
-            $t->index(['credit_account_id', 'credit_party_type', 'credit_party_id', 'entry_date'], 'accounting_transfers_credit_party_idx');
+            // Balances and statements per account, in (date, entry) order so a
+            // statement page reads its rows along the index and stops early.
+            $t->index(['debit_account_id', 'entry_date', 'entry_id'], 'accounting_transfers_debit_idx');
+            $t->index(['credit_account_id', 'entry_date', 'entry_id'], 'accounting_transfers_credit_idx');
+            $t->index(['debit_account_id', 'currency', 'entry_date', 'entry_id'], 'accounting_transfers_debit_currency_idx');
+            $t->index(['credit_account_id', 'currency', 'entry_date', 'entry_id'], 'accounting_transfers_credit_currency_idx');
+            $t->index(['debit_account_id', 'debit_party_type', 'debit_party_id', 'entry_date', 'entry_id'], 'accounting_transfers_debit_party_idx');
+            $t->index(['credit_account_id', 'credit_party_type', 'credit_party_id', 'entry_date', 'entry_id'], 'accounting_transfers_credit_party_idx');
             $t->index(['ledger_id', 'debit_party_type', 'debit_party_id', 'entry_date'], 'accounting_transfers_ledger_debit_party_idx');
             $t->index(['ledger_id', 'credit_party_type', 'credit_party_id', 'entry_date'], 'accounting_transfers_ledger_credit_party_idx');
             $t->index(['ledger_id', 'entry_date']);
