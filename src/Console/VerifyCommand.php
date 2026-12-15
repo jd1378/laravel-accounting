@@ -19,6 +19,14 @@ class VerifyCommand extends Command
 
     public function handle(Accounting $accounting): int
     {
+        if ((array) config('accounting.invariants', []) === []) {
+            // A published config replaces the package's list: an empty one checks nothing.
+            $this->error('No invariant is configured under accounting.invariants; nothing was checked.');
+            Log::error('accounting.invariants none configured');
+
+            return self::FAILURE;
+        }
+
         $ids = (array) $this->option('ledger');
         $ledgers = $ids === [] ? null : Ledger::query()->whereKey($ids)->get();
         $missing = $ledgers === null ? [] : array_values(array_diff($ids, $ledgers->modelKeys()));

@@ -212,7 +212,12 @@ final class PeriodManager
         });
     }
 
-    /** Reopen a soft-closed period (refused once it, or a later one, is hard-closed). */
+    /**
+     * Reopen a soft-closed period and every later soft-closed one, so a soft
+     * close never sits after an open period (refused once it, or a later
+     * one, is hard-closed). On an open or missing period it reopens the
+     * later soft closes.
+     */
     public function reopen(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
         Actor::assertStorable($actor);
@@ -222,7 +227,12 @@ final class PeriodManager
             AccountingDb::assertReadCommitted('A reopen');
             $this->assertAfterStart($ledger, $key);
             $existing = Period::query()->where('ledger_id', $ledger->getKey())->where('key', $key)->first();
-            if ($existing?->status === PeriodStatus::Open) {
+            $softClosed = Period::query()
+                ->where('ledger_id', $ledger->getKey())
+                ->where('status', PeriodStatus::SoftClosed->value)
+                ->where('starts_on', '>=', $this->calendar->bounds($key)[0]->toDateString())
+                ->get();
+            if ($existing?->status === PeriodStatus::Open && $softClosed->isEmpty()) {
                 return $existing;
             }
             // Checked before a row is created: an open row behind a hard close
@@ -231,23 +241,13 @@ final class PeriodManager
                 throw new PeriodNotClosable("Period {$key} is behind a hard close and cannot reopen.");
             }
             $period = $existing ?? $this->ensure($ledger, $key);
-            if ($period->status === PeriodStatus::Open) {
-                return $period;
-            }
-            // Later soft-closed periods reopen too: a soft close never sits
-            // after an open period.
-            Period::query()
-                ->where('ledger_id', $ledger->getKey())
-                ->where('status', PeriodStatus::SoftClosed->value)
-                ->where('starts_on', '>=', $period->starts_on->toDateString())
-                ->get()
-                // The soft close stays on record next to the reopen.
-                ->each(fn (Period $p) => $p->forceFill([
-                    'status' => PeriodStatus::Open,
-                    'reopened_at' => CarbonImmutable::now(),
-                    'reopened_by_type' => $actor?->getMorphClass(),
-                    'reopened_by_id' => $actor === null ? null : (string) $actor->getKey(),
-                ])->save());
+            // The soft close stays on record next to the reopen.
+            $softClosed->each(fn (Period $p) => $p->forceFill([
+                'status' => PeriodStatus::Open,
+                'reopened_at' => CarbonImmutable::now(),
+                'reopened_by_type' => $actor?->getMorphClass(),
+                'reopened_by_id' => $actor === null ? null : (string) $actor->getKey(),
+            ])->save());
 
             return $period->refresh();
         });

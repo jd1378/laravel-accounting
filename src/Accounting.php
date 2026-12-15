@@ -221,7 +221,7 @@ final class Accounting
         return $this->periods->softClose($ledger, $key, $actor);
     }
 
-    /** Undo a soft close (never a hard one). Records who reopened it. */
+    /** Undo a soft close (never a hard one), and every later one. Records the actor, when given. */
     public function reopenPeriod(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
         return $this->periods->reopen($ledger, $key, $actor);

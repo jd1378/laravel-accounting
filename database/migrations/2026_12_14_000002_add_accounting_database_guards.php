@@ -498,8 +498,9 @@ BEGIN
     -- The counts below would read a snapshot from before the ledger wait.
     RAISE EXCEPTION 'accounting: close period % under READ COMMITTED', OLD.key;
   END IF;
-  IF NEW.status IN ('soft_closed', 'closed') AND NEW.status <> OLD.status THEN
-    -- The posting/close lock, for a raw close too. PostgreSQL has locked this
+  IF NEW.status <> OLD.status THEN
+    -- The posting/close lock, for a raw close or reopen too: a reopen's check
+    -- for a later hard close must wait for one in flight. PostgreSQL has locked this
     -- period row before the trigger runs, so a raw close that did not lock
     -- the ledger first (as the package does) can deadlock with a posting in
     -- flight into this period, which holds the ledger and then needs this
@@ -507,6 +508,8 @@ BEGIN
     -- in flight commits first (and is counted), or waits and is refused by
     -- the entry guard.
     PERFORM 1 FROM accounting_ledgers WHERE id = NEW.ledger_id FOR UPDATE;
+  END IF;
+  IF NEW.status IN ('soft_closed', 'closed') AND NEW.status <> OLD.status THEN
     -- A new version of the ledger row, not only a lock: a REPEATABLE READ
     -- posting whose snapshot predates this close then fails to serialize on
     -- its ledger lock, whichever period it posts into.

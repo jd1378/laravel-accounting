@@ -1115,6 +1115,22 @@ PHP;
         }
     }
 
+    public function test_a_raw_reopen_waits_for_a_close_in_flight(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $january = $this->accounting->softClosePeriod($this->ledger, '2026-01')->getKey();
+        DB::beginTransaction();
+        // A hard close of a later period holds the ledger until it commits.
+        DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->lockForUpdate()->first();
+        try {
+            $this->assertSame('55P03', $this->otherSession(fn (\PDO $pdo) => $pdo->exec(
+                "update accounting_periods set status = 'open' where id = '{$january}'",
+            )));
+        } finally {
+            DB::rollBack();
+        }
+    }
+
     public function test_guard_functions_ignore_tables_that_shadow_theirs(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));

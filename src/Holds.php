@@ -5,7 +5,6 @@ namespace Jd1378\Accounting;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Jd1378\Accounting\Enums\AccountType;
-use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
@@ -284,9 +283,9 @@ final class Holds
      * result):
      *   - a retry of the standing outcome: the value that outcome used;
      *   - the hold is the whole (account, currency, party) balance: all of it;
-     *   - that balance was revalued on or after the placement's date: the
-     *     hold's share of it at the latest revaluation's date (every unit
-     *     then carried the same rate);
+     *   - a revaluation run re-measured that balance with the hold in it and
+     *     still stands: the hold's share of the balance as the latest such
+     *     run left it (every unit then carried the closing rate);
      *   - otherwise: the base amount the placement recorded.
      *
      * @param  array{0: ?string, 1: ?string}  $party
@@ -301,23 +300,59 @@ final class Holds
         if ($nowUnits === $units) {
             return $nowBase;
         }
-        [$partyType, $partyId] = $party;
-        $revalued = AccountingDb::connection()->table('accounting_transfer_sides')
-            ->where('account_id', $heldIn->getKey())
-            ->where('currency', $currency)
-            ->when($partyId === null, fn ($q) => $q->whereNull('party_id'), fn ($q) => $q->where('party_type', $partyType)->where('party_id', $partyId))
-            ->where('kind', TransferKind::Revaluation->value)
-            ->whereBetween('entry_date', [$hold->entry_date->toDateString(), $today])
-            ->max('entry_date');
-        if ($revalued === null) {
+        $revaluation = $this->lastRevaluationOf($hold, $heldIn, $currency, $party, $today);
+        if ($revaluation === null) {
             return $placedBase;
         }
-        [$thenUnits, $thenBase] = $this->balances->unitsAndBase($heldIn, substr((string) $revalued, 0, 10), $party, $currency);
+        // The balance as that run left it: rows dated after it, or on its
+        // date but written after it, were not re-measured.
+        $day = $revaluation->entry_date->toDateString();
+        [$thenUnits, $thenBase] = $this->balances->unitsAndBase($heldIn, $day, $party, $currency);
+        $later = $this->onBalance($heldIn, $currency, $party)
+            ->where('s.entry_date', $day)
+            ->where('s.entry_id', '>', $revaluation->getKey())
+            ->selectRaw('sum(s.amount) as amount, sum(s.base_amount) as base_amount')
+            ->first();
+        $thenUnits = Ints::add($thenUnits, Ints::neg($heldIn->natural(Ints::fromDb($later->amount ?? 0))));
+        $thenBase = Ints::add($thenBase, Ints::neg($heldIn->natural(Ints::fromDb($later->base_amount ?? 0))));
         if ($thenUnits < $units || $thenBase < 0) {
             return $placedBase;
         }
 
         return Allocation::split($thenBase, ['hold' => $units, 'rest' => $thenUnits - $units])['hold'];
+    }
+
+    /**
+     * The latest revaluation run that re-measured the held balance with the
+     * hold in it (dated on or after the placement and written after it) and
+     * still stands today. A reversal mirrors its rows, kind included, but
+     * leaves the balance at mixed historical values, so it never counts.
+     *
+     * @param  array{0: ?string, 1: ?string}  $party
+     */
+    private function lastRevaluationOf(Entry $hold, Account $heldIn, string $currency, array $party, string $today): ?Entry
+    {
+        return Entry::query()
+            ->where('ledger_id', $this->ledger->getKey())
+            ->where('source_type', Poster::REVALUATION_SOURCE)
+            ->where('id', '>', $hold->getKey())
+            ->whereBetween('entry_date', [$hold->entry_date->toDateString(), $today])
+            ->whereIn('id', $this->onBalance($heldIn, $currency, $party)->select('s.entry_id'))
+            ->with('reversal')
+            ->orderByDesc('entry_date')->orderByDesc('id')
+            ->get()
+            ->first(fn (Entry $e) => $e->reversal === null || $e->reversal->entry_date->toDateString() > $today);
+    }
+
+    /** @param  array{0: ?string, 1: ?string}  $party */
+    private function onBalance(Account $heldIn, string $currency, array $party): \Illuminate\Database\Query\Builder
+    {
+        [$partyType, $partyId] = $party;
+
+        return AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->where('s.account_id', $heldIn->getKey())
+            ->where('s.currency', $currency)
+            ->when($partyId === null, fn ($q) => $q->whereNull('s.party_id'), fn ($q) => $q->where('s.party_type', $partyType)->where('s.party_id', $partyId));
     }
 
     private function entry(Model $source, string $purpose): ?Entry

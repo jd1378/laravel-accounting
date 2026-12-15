@@ -527,4 +527,66 @@ class WalletTest extends TestCase
         $this->assertSame(0, $this->bal('7900'));
         $this->assertTrue($this->accounting->verify()->ok());
     }
+
+    /** USDT accounts that a revaluation re-measures, for holds. */
+    private function revaluableHolds(): void
+    {
+        config(['accounting.exchange.account' => '7900']);
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '7900', 'name' => 'Exchange gains and losses', 'type' => 'revenue'],
+            ['code' => '1151', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
+            ['code' => '2151', 'name' => 'User balances', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true, 'revaluable' => true],
+            ['code' => '2161', 'name' => 'Pending', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required', 'never_negative' => true, 'revaluable' => true],
+        ]);
+    }
+
+    private function revaluableDeposit(string $ref, int $base): void
+    {
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', $ref, 'deposit', '2026-03-15', 'Deposit')
+            ->increase('1151', 100_000000, currency: 'USDT', baseAmount: $base)
+            ->increase('2151', 100_000000, $this->customer, 'USDT', $base));
+    }
+
+    public function test_a_reversed_revaluation_does_not_average_the_holds_it_touched(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 12_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 12_000);
+        $run = $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units, 10_000));
+        $this->accounting->reverse($run, 'Wrong rate');
+
+        // Back at historical values: A carries 10_000 and B 12_000, not 11_000 each.
+        $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 10_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $this->assertSame(0, $this->bal('7900'));
+        $holds->release($b);
+        $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
+        $this->assertSame([100_000000, 12_000], [$user->amount, $user->baseAmount]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_hold_placed_after_a_revaluation_on_its_date_was_not_revalued(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        // Revalued at 1.10 today, then more is deposited and held today at 1.20.
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->revaluableDeposit('3', 12_000);
+        $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 12_000);
+
+        // A carries the closing rate (11_000), B its own (12_000), not 11_500 each.
+        $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([100_000000, 12_000], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame(0, $this->bal('7900'));
+    }
 }

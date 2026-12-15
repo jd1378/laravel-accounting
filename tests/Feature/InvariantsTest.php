@@ -328,6 +328,15 @@ class InvariantsTest extends TestCase
             ->assertExitCode(1);
     }
 
+    public function test_verify_fails_when_no_invariant_is_configured(): void
+    {
+        config(['accounting.invariants' => []]);
+
+        $this->artisan('accounting:verify')
+            ->expectsOutputToContain('nothing was checked')
+            ->assertExitCode(1);
+    }
+
     public function test_a_hard_closed_period_set_back_to_open_is_reported(): void
     {
         if (self::usingPgsql()) {

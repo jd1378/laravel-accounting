@@ -435,6 +435,20 @@ class PeriodCloseTest extends TestCase
         $this->assertSame('2026-02', $this->accounting->hardClosePeriod($this->ledger, '2026-02')->key);
     }
 
+    public function test_reopening_a_month_with_no_row_reopens_the_later_soft_closes(): void
+    {
+        $this->freezeAt('2026-04-15 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
+        $this->accounting->softClosePeriod($this->ledger, '2026-02');
+        $this->accounting->softClosePeriod($this->ledger, '2026-03');
+
+        $this->assertSame('open', $this->accounting->reopenPeriod($this->ledger, '2026-01')->status->value);
+        $this->assertSame(['open'], $this->ledger->periods()->pluck('status')->map(fn ($s) => $s->value)->unique()->values()->all());
+        $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-15'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->assertSame('2026-02', $this->accounting->hardClosePeriod($this->ledger, '2026-02')->key);
+    }
+
     public function test_no_period_past_a_year_end_closes_before_that_year_is_closed(): void
     {
         config(['accounting.periods.sequential_close' => false]);
