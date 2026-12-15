@@ -1,0 +1,50 @@
+<?php
+
+namespace Jd1378\Accounting\Support;
+
+use Carbon\CarbonImmutable;
+use DateTimeInterface;
+use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+use Illuminate\Database\Eloquent\Model;
+
+/**
+ * A recorded time stored as UTC wall time in a column without a timezone,
+ * on every driver (the PostgreSQL triggers stamp these columns in UTC too).
+ * Read back as that instant in the application's timezone, whatever
+ * app.timezone is.
+ *
+ * @internal
+ *
+ * @implements CastsAttributes<CarbonImmutable, DateTimeInterface|string>
+ */
+final class UtcDateTime implements CastsAttributes
+{
+    /** @param  array<string, mixed>  $attributes */
+    public function get(Model $model, string $key, mixed $value, array $attributes): ?CarbonImmutable
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        return CarbonImmutable::parse((string) $value, 'UTC')->setTimezone(date_default_timezone_get());
+    }
+
+    /** @param  array<string, mixed>  $attributes */
+    public function set(Model $model, string $key, mixed $value, array $attributes): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        // A string comes from Eloquent's own timestamp handling, formatted in
+        // the application's timezone.
+        $time = $value instanceof DateTimeInterface ? CarbonImmutable::instance($value) : CarbonImmutable::parse((string) $value);
+
+        return $time->utc()->format('Y-m-d H:i:s');
+    }
+
+    /** Now, as these columns store it. */
+    public static function now(): string
+    {
+        return CarbonImmutable::now('UTC')->format('Y-m-d H:i:s');
+    }
+}

@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Jd1378\Accounting\Currencies\CurrencyBook;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Tests\TestCase;
 
 class CurrencyTest extends TestCase
@@ -69,5 +70,23 @@ class CurrencyTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('at most 255 characters');
         $this->accounting->defineCurrency('XYZ', 2, str_repeat('x', 256));
+    }
+
+    public function test_a_draft_refuses_a_currency_code_that_is_not_upper_case(): void
+    {
+        // A case-insensitive collation would find 'usd' as USD while the
+        // poster books it as a foreign currency.
+        foreach ([
+            fn () => EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')->increase('1100', 100, currency: 'usd', baseAmount: 100),
+            fn () => EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')->exchangeGain('usdt', 1),
+            fn () => EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')->exchangeLoss('US D', 1),
+        ] as $build) {
+            try {
+                $build();
+                $this->fail('a malformed currency code was accepted');
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('upper-case', $e->getMessage());
+            }
+        }
     }
 }

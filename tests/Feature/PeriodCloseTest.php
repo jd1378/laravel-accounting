@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Tests\Feature;
 
+use Illuminate\Support\Facades\DB;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Exceptions\PeriodClosed;
 use Jd1378\Accounting\Exceptions\PeriodNotClosable;
@@ -413,5 +414,48 @@ class PeriodCloseTest extends TestCase
         $this->accounting->hardClosePeriod($this->ledger, '2025-12');
         $this->assertSame([100, 0], [$this->bal('3900'), $this->bal('4000')]);
         $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_detailed_statement_reads_counter_accounts_from_the_whole_entry(): void
+    {
+        // Cash and fees up; receivable and revenue down: the pairing splits cash between two credits.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('t', '1', 'p', '2026-03-02', 'Mixed')
+            ->increase('1100', 50)->increase('5000', 10)
+            ->decrease('1200', 30, $this->customer)->increase('4000', 30));
+
+        $lines = $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31', detailed: true)->all();
+
+        $this->assertGreaterThan(1, count($lines));
+        foreach ($lines as $line) {
+            $this->assertSame(['1200', '4000'], $line->counterAccounts);
+        }
+    }
+
+    public function test_recorded_times_are_utc_instants_whatever_the_app_timezone(): void
+    {
+        $zone = date_default_timezone_get();
+        date_default_timezone_set('Asia/Tokyo');
+        try {
+            $entry = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+            $period = $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+            foreach ([
+                [$entry->created_at, DB::table('accounting_entries')->where('id', $entry->getKey())->value('created_at'), true],
+                [$period->closed_at, DB::table('accounting_periods')->where('id', $period->getKey())->value('closed_at'), true],
+                [$period->created_at, DB::table('accounting_periods')->where('id', $period->getKey())->value('created_at'), false],
+            ] as [$read, $stored, $stampedByTrigger]) {
+                // Stored as UTC wall time, read back as that instant.
+                $this->assertSame(substr((string) $stored, 0, 19), $read->utc()->format('Y-m-d H:i:s'));
+                if (self::usingPgsql() && $stampedByTrigger) {
+                    $this->assertEqualsWithDelta(time(), $read->getTimestamp(), 120);   // the database clock
+                }
+            }
+            if (! self::usingPgsql()) {
+                // The frozen test clock, 10:00 UTC, not Tokyo's 19:00.
+                $this->assertSame('2026-03-15 10:00:00', substr((string) DB::table('accounting_entries')->value('created_at'), 0, 19));
+            }
+        } finally {
+            date_default_timezone_set($zone);
+        }
     }
 }

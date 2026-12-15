@@ -3,8 +3,9 @@
 namespace Jd1378\Accounting\Reports;
 
 /**
- * An account's balance in one currency, natural sign (positive when the
- * account holds what its type normally holds).
+ * An account's balance in one currency, natural sign: positive when the
+ * account holds what it normally holds (for a contra account, the opposite
+ * of its type, e.g. accumulated depreciation positive when credit).
  */
 final class Balance
 {

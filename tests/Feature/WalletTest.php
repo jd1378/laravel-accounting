@@ -459,4 +459,33 @@ class WalletTest extends TestCase
             $this->assertSame([$admin->getMorphClass(), (string) $admin->getKey()], [$e->actor_type, $e->actor_id]);
         }
     }
+
+    public function test_settle_takes_the_paying_asset_out_at_its_own_carrying_value(): void
+    {
+        config(['accounting.exchange.account' => '7900']);
+        $this->accounting->seedChart($this->ledger, [['code' => '7900', 'name' => 'Exchange gains and losses', 'type' => 'revenue']]);
+        // The house buys 100 USDT for $90; a user deposits 100 USDT worth $100.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('buy', '1', 'convert', '2026-03-10', 'Buy USDT')
+            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 9_000)->decrease('1100', 9_000));
+        $this->deposit('1', 100_000000);
+        $holds = $this->accounting->holds($this->ledger);
+        $wallet = fn () => $this->accounting->balance($this->ledger->account('1150'));
+
+        // Weighted average 95: paying 50 USDT relieves 4_750, the user's liability 5_000.
+        $first = Invoice::query()->create(['number' => 'WD-1']);
+        $holds->place($first, from: '2150', heldIn: '2160', amount: 50_000000, party: $this->customer, currency: 'USDT', baseAmount: 5_000);
+        $settled = $holds->settle($first, paidFrom: '1150', paidBaseAmount: 4_750);
+        $this->assertSame([150_000000, 14_250], [$wallet()->amount, $wallet()->baseAmount]);
+        $this->assertSame(250, $this->bal('7900'));
+        $this->assertContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+
+        // Paid at more than the liability carried: a loss.
+        $second = Invoice::query()->create(['number' => 'WD-2']);
+        $holds->place($second, from: '2150', heldIn: '2160', amount: 50_000000, party: $this->customer, currency: 'USDT', baseAmount: 5_000);
+        $holds->settle($second, paidFrom: '1150', paidBaseAmount: 5_250);
+        $this->assertSame([100_000000, 9_000], [$wallet()->amount, $wallet()->baseAmount]);
+        $this->assertSame(0, $this->bal('7900'));
+        $this->assertSame([0, 0], [$this->usdt('2160'), $this->accounting->balance($this->ledger->account('2160'), party: $this->customer)->baseAmount]);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
 }

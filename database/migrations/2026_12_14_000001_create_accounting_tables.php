@@ -28,8 +28,15 @@ return new class extends Migration
         }
         // MySQL's default collation is case-insensitive and ignores trailing
         // spaces: idempotency keys and party ids must compare byte for byte,
-        // as elsewhere ('Ali' and 'ali' are two parties).
-        $binary = in_array(DB::connection($this->getConnection())->getDriverName(), ['mysql', 'mariadb'], true) ? 'utf8mb4_bin' : null;
+        // as elsewhere ('Ali' and 'ali', 'abc' and 'abc ' are two). utf8mb4_bin
+        // is not enough: it pads with spaces. The NO PAD binary collation is
+        // utf8mb4_0900_bin on MySQL 8 and utf8mb4_nopad_bin on MariaDB.
+        $db = DB::connection($this->getConnection());
+        $binary = match (true) {
+            $db->getDriverName() === 'mariadb', $db->getDriverName() === 'mysql' && $db->isMaria() => 'utf8mb4_nopad_bin',
+            $db->getDriverName() === 'mysql' => 'utf8mb4_0900_bin',
+            default => null,
+        };
 
         // Currencies a ledger may use. Amounts are integers in each currency's
         // minor unit; `decimals` only records how many decimals that unit is

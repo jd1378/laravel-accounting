@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * @property string $id
@@ -39,9 +40,10 @@ class Period extends Model
             'starts_on' => 'immutable_date',
             'ends_before' => 'immutable_date',
             'status' => PeriodStatus::class,
-            'soft_closed_at' => 'immutable_datetime',
-            'reopened_at' => 'immutable_datetime',
-            'closed_at' => 'immutable_datetime',
+            'soft_closed_at' => UtcDateTime::class,
+            'reopened_at' => UtcDateTime::class,
+            'closed_at' => UtcDateTime::class,
+            'created_at' => UtcDateTime::class,
             'entry_count' => 'integer',
         ];
     }

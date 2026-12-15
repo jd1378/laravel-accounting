@@ -127,7 +127,7 @@ final class EntryDraft
      */
     public function exchangeGain(string $currency, int $baseAmount): self
     {
-        self::utf8($currency, 'currency');
+        self::currency($currency);
         $this->exchangeResults[] = [$currency, -$this->positive($baseAmount, 'baseAmount')];
 
         return $this;
@@ -136,7 +136,7 @@ final class EntryDraft
     /** A realized exchange loss in $currency (see exchangeGain()). */
     public function exchangeLoss(string $currency, int $baseAmount): self
     {
-        self::utf8($currency, 'currency');
+        self::currency($currency);
         $this->exchangeResults[] = [$currency, $this->positive($baseAmount, 'baseAmount')];
 
         return $this;
@@ -254,7 +254,7 @@ final class EntryDraft
         }
         self::utf8($account instanceof Account ? $account->code : $account, 'account code');
         if ($currency !== null) {
-            self::utf8($currency, 'currency');
+            self::currency($currency);
         }
         if ($memo !== null) {
             self::utf8($memo, 'memo');
@@ -301,6 +301,19 @@ final class EntryDraft
     {
         if (! mb_check_encoding($value, 'UTF-8')) {
             throw new InvalidArgumentException("An entry's {$what} is not valid UTF-8.");
+        }
+    }
+
+    /**
+     * A currency code as CurrencyBook::define() accepts it. Checked here, not
+     * by the lookup: a case-insensitive collation would match 'usd' to 'USD'
+     * while the poster, comparing exactly, books it as another currency.
+     */
+    private static function currency(string $code): void
+    {
+        self::utf8($code, 'currency');
+        if (! preg_match('/\A[A-Z0-9]{2,10}\z/', $code)) {
+            throw new InvalidArgumentException("A currency code is 2-10 upper-case letters or digits (got {$code}).");
         }
     }
 

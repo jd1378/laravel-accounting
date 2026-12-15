@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Jd1378\Accounting\Models\Concerns\AppendOnly;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * Write through Accounting::post(), never directly.
@@ -44,6 +45,7 @@ class Entry extends Model
     {
         return [
             'entry_date' => 'immutable_date',
+            'created_at' => UtcDateTime::class,
             'transfer_count' => 'integer',
             'is_reversal' => 'boolean',
             'reversed_is_reversal' => 'boolean',

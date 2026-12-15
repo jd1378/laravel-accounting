@@ -17,8 +17,11 @@ use Jd1378\Accounting\Support\Ints;
  * count and the same totals per account, currency and party; and the stored
  * period totals (used by balance roll-forward) still match. An edit that
  * keeps those (a description, source, actor, memo or date inside the period
- * rewritten, a transfer moved between entries) is not seen here. Only a
- * bypass (disabled trigger, raw SQL, non-pgsql driver) can break this.
+ * rewritten, a transfer moved between entries) is not seen here. A hard
+ * close is final: a period that is not closed but still carries its close
+ * record or certificate rows was un-closed by a bypass, is reported, and is
+ * still compared with the certificate it kept. Only a bypass (disabled
+ * trigger, raw SQL, non-pgsql driver) can break this.
  */
 final class ClosedPeriodsUnchanged implements Invariant
 {
@@ -35,11 +38,23 @@ final class ClosedPeriodsUnchanged implements Invariant
     {
         $closed = Period::query()
             ->where('ledger_id', $ledger->getKey())
-            ->where('status', PeriodStatus::Closed->value)
+            ->where(fn ($q) => $q->where('status', PeriodStatus::Closed->value)
+                ->orWhereNotNull('closed_at')
+                ->orWhereNotNull('checksum')
+                ->orWhereExists(fn ($q) => $q->selectRaw('1')->from('accounting_period_balances as b')
+                    ->whereColumn('b.period_id', 'accounting_periods.id')))
             ->orderBy('starts_on')
             ->get();
 
         foreach ($closed as $period) {
+            if (! $period->isClosed()) {
+                yield new Breach($this->name(), $ledger->getKey(), "period {$period->key} is {$period->status->value} but carries a hard-close record or certificate; a hard close is final", [
+                    'period' => $period->key,
+                ]);
+                if ($period->checksum === null) {
+                    continue;
+                }
+            }
             $live = $this->periods->certify($period);
 
             if ($live->checksum !== $period->checksum || $live->entryCount !== $period->entry_count) {

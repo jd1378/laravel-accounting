@@ -558,4 +558,41 @@ class MultiCurrencyTest extends TestCase
         $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
         $this->assertSame(['empty_holdings_carry_no_value: account 1170 holds no USDT but carries -1000 in the base currency'], $messages);
     }
+
+    public function test_a_later_revaluation_reversed_on_a_later_date_still_blocks_an_earlier_run(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
+        $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
+        $later = $this->accounting->revalue($this->ledger, '2026-03-12', $at(120));
+        // Auto-reversed the next day: it stands on 03-12.
+        $this->accounting->reverse($later, 'auto-reverse', date: '2026-03-13');
+
+        try {
+            $this->accounting->revalue($this->ledger, '2026-03-10', $at(110));
+            $this->fail('revalued under a revaluation that stands on 03-12');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('A revaluation dated 2026-03-12 exists', $e->getMessage());
+        }
+        $this->assertSame([12_000, 10_000], [$this->bal('1150', '2026-03-12'), $this->bal('1150', '2026-03-13')]);
+    }
+
+    public function test_an_earlier_revaluation_is_not_reversed_into_the_days_a_reversed_later_one_stood(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
+        $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
+        $first = $this->accounting->revalue($this->ledger, '2026-03-05', $at(110));
+        $later = $this->accounting->revalue($this->ledger, '2026-03-12', $at(120));
+        $this->accounting->reverse($later, 'auto-reverse', date: '2026-03-13');
+
+        try {
+            // Dated 03-05, it would leave 11_000 on 03-12 instead of the closing-rate 12_000.
+            $this->accounting->reverse($first, 'rate error');
+            $this->fail('reversed under a revaluation that stood on 03-12');
+        } catch (CannotReverse) {
+        }
+
+        // From the later one's reversal on, nothing stands on top of it.
+        $this->accounting->reverse($first, 'rate error', date: '2026-03-13');
+        $this->assertSame([12_000, 10_000], [$this->bal('1150', '2026-03-12'), $this->bal('1150', '2026-03-13')]);
+    }
 }

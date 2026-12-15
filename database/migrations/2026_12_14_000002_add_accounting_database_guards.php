@@ -13,9 +13,10 @@ use Illuminate\Support\Facades\DB;
  * Close policy (a period has ended, earlier ones are closed: both
  * configurable) and the certificate checksum stay in the application and
  * the invariant checker. They assume READ COMMITTED, as the
- * package does: a close under another isolation level is refused, and a
- * posting whose period closed after its snapshot fails to serialize. On
- * other drivers the application guards and the invariant checker still apply.
+ * package does: a close or a new period under another isolation level is
+ * refused, and a posting whose snapshot predates a close fails to serialize.
+ * On other drivers the application guards and the invariant checker still
+ * apply.
  *
  * Escape hatch, for erasing one whole ledger: inside a transaction,
  * `SELECT set_config('accounting.purge_ledger', '<ledger id>', true)` allows
@@ -203,9 +204,10 @@ CREATE CONSTRAINT TRIGGER accounting_period_balances_purged AFTER DELETE ON acco
 
 -- ---- Entry insert --------------------------------------------------------
 -- The ledger row is locked FOR SHARE: every posting shares it, a close takes
--- it FOR UPDATE, so a close and a backdated posting cannot interleave. The
--- period row is locked FOR SHARE too: a transaction whose snapshot predates
--- the close of its period then fails to serialize instead of reading it open.
+-- it FOR UPDATE, so a close and a backdated posting cannot interleave. A
+-- close also writes a new version of the ledger row (see the period guard),
+-- so a transaction whose snapshot predates a close of any period fails to
+-- serialize here instead of reading that period open.
 CREATE OR REPLACE FUNCTION accounting_entries_insert_guard() RETURNS trigger AS $$
 DECLARE
   l record;
@@ -214,8 +216,6 @@ BEGIN
   IF accounting_purging(NEW.ledger_id) THEN
     RAISE EXCEPTION 'accounting: ledger % is being purged', NEW.ledger_id;
   END IF;
-  -- When it was recorded: the database clock (UTC), not a writer's.
-  NEW.created_at := now() AT TIME ZONE 'UTC';
   SELECT starts_on INTO l FROM accounting_ledgers WHERE id = NEW.ledger_id FOR SHARE;
   IF l.starts_on IS NOT NULL AND NEW.entry_date < l.starts_on THEN
     RAISE EXCEPTION 'accounting: entry date % is before the books start (%)', NEW.entry_date, l.starts_on;
@@ -232,6 +232,11 @@ BEGIN
   IF NEW.entry_date < p.starts_on OR NEW.entry_date >= p.ends_before THEN
     RAISE EXCEPTION 'accounting: entry date % is outside its period [%, %)', NEW.entry_date, p.starts_on, p.ends_before;
   END IF;
+  -- When it was recorded: the database clock (UTC), not a writer's. The
+  -- statement's time, after the locks above, not the transaction's start:
+  -- the gapless counter is held until commit, so later numbers get later
+  -- times, and each entry of a batch gets its own.
+  NEW.created_at := clock_timestamp() AT TIME ZONE 'UTC';
   -- Nothing is written behind a hard close; behind a soft close only
   -- adjusting entries.
   IF EXISTS (
@@ -449,9 +454,12 @@ BEGIN
     END IF;
     -- Periods tile time: an entry belongs to exactly one. (The same key is
     -- the unique index's business, so INSERT ... ON CONFLICT still works.)
-    -- Inserts of one ledger's periods take turns, so the check below (a
-    -- fresh snapshot under READ COMMITTED) sees a racing insert once it
-    -- commits.
+    -- Inserts of one ledger's periods take turns, so the check below sees a
+    -- racing insert once it commits. Only with a fresh snapshot: under
+    -- REPEATABLE READ it would miss a period committed after the snapshot.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+      RAISE EXCEPTION 'accounting: create period % under READ COMMITTED (or ahead of time with preparePeriods())', NEW.key;
+    END IF;
     PERFORM pg_advisory_xact_lock(hashtext('accounting_periods:' || NEW.ledger_id));
     IF EXISTS (
       SELECT 1 FROM accounting_periods
@@ -465,38 +473,45 @@ BEGIN
   IF OLD.status = 'closed' THEN
     RAISE EXCEPTION 'accounting: period % is closed and final; corrections post into an open period', OLD.key;
   END IF;
+  IF NEW.status = 'closed' AND current_setting('transaction_isolation') <> 'read committed' THEN
+    -- The counts below would read a snapshot from before the ledger wait.
+    RAISE EXCEPTION 'accounting: close period % under READ COMMITTED', OLD.key;
+  END IF;
+  IF NEW.status IN ('soft_closed', 'closed') AND NEW.status <> OLD.status THEN
+    -- The posting/close lock, for a raw close too. PostgreSQL has locked this
+    -- period row before the trigger runs, so a raw close that did not lock
+    -- the ledger first (as the package does) can deadlock with a posting in
+    -- flight into this period, which holds the ledger and then needs this
+    -- row; one of the two is aborted. With the ledger locked first, an entry
+    -- in flight commits first (and is counted), or waits and is refused by
+    -- the entry guard.
+    PERFORM 1 FROM accounting_ledgers WHERE id = NEW.ledger_id FOR UPDATE;
+    -- A new version of the ledger row, not only a lock: a REPEATABLE READ
+    -- posting whose snapshot predates this close then fails to serialize on
+    -- its ledger lock, whichever period it posts into.
+    UPDATE accounting_ledgers SET name = name WHERE id = NEW.ledger_id;
+  END IF;
   -- Who and when: a transition writes its own record, stamped with the
-  -- database clock (UTC); every other record stays as it was.
+  -- database clock (UTC) once the ledger lock is held; every other record
+  -- stays as it was.
   IF NEW.status = 'soft_closed' AND OLD.status <> 'soft_closed' THEN
-    NEW.soft_closed_at := now() AT TIME ZONE 'UTC';
+    NEW.soft_closed_at := clock_timestamp() AT TIME ZONE 'UTC';
   ELSIF (NEW.soft_closed_at, NEW.soft_closed_by_type, NEW.soft_closed_by_id)
         IS DISTINCT FROM (OLD.soft_closed_at, OLD.soft_closed_by_type, OLD.soft_closed_by_id) THEN
     RAISE EXCEPTION 'accounting: period % keeps its soft-close record; only a soft close writes it', OLD.key;
   END IF;
   IF NEW.status = 'open' AND OLD.status = 'soft_closed' THEN
-    NEW.reopened_at := now() AT TIME ZONE 'UTC';
+    NEW.reopened_at := clock_timestamp() AT TIME ZONE 'UTC';
   ELSIF (NEW.reopened_at, NEW.reopened_by_type, NEW.reopened_by_id)
         IS DISTINCT FROM (OLD.reopened_at, OLD.reopened_by_type, OLD.reopened_by_id) THEN
     RAISE EXCEPTION 'accounting: period % keeps its reopen record; only a reopen writes it', OLD.key;
   END IF;
   IF NEW.status = 'closed' THEN
-    NEW.closed_at := now() AT TIME ZONE 'UTC';
+    NEW.closed_at := clock_timestamp() AT TIME ZONE 'UTC';
   ELSIF num_nonnulls(NEW.closed_by_type, NEW.closed_by_id) > 0 THEN
     RAISE EXCEPTION 'accounting: period % is not closed and has no closer', OLD.key;
   END IF;
-  IF NEW.status = 'soft_closed' AND OLD.status <> 'soft_closed' THEN
-    -- The posting/close lock for a soft close too: an ordinary entry in
-    -- flight commits first, or waits and is refused by the entry guard.
-    PERFORM 1 FROM accounting_ledgers WHERE id = NEW.ledger_id FOR UPDATE;
-  END IF;
   IF NEW.status = 'closed' THEN
-    -- The posting/close lock, for a raw close too: in-flight postings commit
-    -- first and are counted. Under REPEATABLE READ the counts below would
-    -- read a snapshot from before that wait.
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-      RAISE EXCEPTION 'accounting: close period % under READ COMMITTED', OLD.key;
-    END IF;
-    PERFORM 1 FROM accounting_ledgers WHERE id = NEW.ledger_id FOR UPDATE;
     -- The certificate must be exactly what the period holds: balances roll
     -- forward from it, so a forged one would change every later balance.
     IF NEW.entry_count IS DISTINCT FROM (SELECT count(*) FROM accounting_entries WHERE period_id = NEW.id) THEN

@@ -1129,4 +1129,94 @@ PHP;
         $config = DB::selectOne("select array_to_string(proconfig, ',') as c from pg_proc where proname = 'accounting_periods_guard'")->c;
         $this->assertStringContainsString('search_path=pg_catalog, public, pg_temp', $config);
     }
+
+    public function test_a_repeatable_read_posting_behind_a_later_hard_close_fails_to_serialize(): void
+    {
+        config(['accounting.numbering.enabled' => false, 'accounting.periods.sequential_close' => false]);
+        $manager = app(PeriodManager::class);
+        $manager->ensure($this->ledger, '2026-01');
+        $manager->ensure($this->ledger, '2026-02');
+
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        DB::select('select 1 from accounting_ledgers limit 1');          // the snapshot starts here
+        // The close only locks the ledger and updates another period's row.
+        $this->assertNull($this->onSecondConnection(fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-02')));
+
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-20'));
+            $this->fail('posted behind a hard close committed after the snapshot');
+        } catch (\Illuminate\Database\DeadlockException $e) {
+            $this->assertStringContainsString('40001', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_repeatable_read_posting_behind_a_later_raw_soft_close_fails_to_serialize(): void
+    {
+        config(['accounting.numbering.enabled' => false, 'accounting.periods.sequential_close' => false]);
+        $manager = app(PeriodManager::class);
+        $manager->ensure($this->ledger, '2026-01');
+        $feb = $manager->ensure($this->ledger, '2026-02')->getKey();
+
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        DB::select('select 1 from accounting_ledgers limit 1');
+        $this->otherConnection()->exec("update accounting_periods set status = 'soft_closed' where id = '{$feb}'");
+
+        try {
+            // Trigger only: the application check reads the stale snapshot.
+            DB::table('accounting_entries')->insert([
+                'id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(),
+                'period_id' => $manager->ensure($this->ledger, '2026-01')->getKey(), 'entry_date' => '2026-01-20',
+                'description' => 'raw', 'source_type' => 'raw', 'source_id' => 'R1', 'purpose' => 'raw',
+                'fingerprint' => str_repeat('0', 64), 'transfer_count' => 0, 'created_at' => now(),
+            ]);
+            $this->fail('an ordinary entry went in behind a soft close committed after the snapshot');
+        } catch (PDOException $e) {
+            $this->assertStringContainsString('40001', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_a_period_is_created_under_read_committed_only(): void
+    {
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        try {
+            // Its overlap check would miss a period committed after the snapshot.
+            $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
+            $this->fail('created a period under REPEATABLE READ');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('READ COMMITTED', $e->getMessage());
+        } finally {
+            DB::rollBack();
+        }
+
+        DB::beginTransaction();
+        DB::statement('set transaction isolation level repeatable read');
+        try {
+            $this->assertRefused(fn () => DB::table('accounting_periods')->insert([
+                'id' => (string) Str::ulid(), 'ledger_id' => $this->ledger->getKey(), 'key' => '2027-01', 'fiscal_year' => '2027',
+                'starts_on' => '2027-01-01', 'ends_before' => '2027-02-01', 'status' => 'open',
+            ]), 'raw period under REPEATABLE READ', 'under READ COMMITTED');
+        } finally {
+            DB::rollBack();
+        }
+    }
+
+    public function test_an_entry_records_the_time_it_was_written_not_its_transaction_start(): void
+    {
+        DB::beginTransaction();
+        $start = (float) DB::selectOne('select extract(epoch from now()) as t')->t;
+        usleep(1_500_000);
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1', 100));
+        DB::commit();
+
+        $stored = DB::table('accounting_entries')->where('id', $entry->getKey())->value('created_at');
+        // timestamp(0) rounds to the second: the transaction start would stay within half a second of $start.
+        $this->assertGreaterThanOrEqual(1.0, \Carbon\CarbonImmutable::parse($stored, 'UTC')->getTimestamp() - $start);
+    }
 }

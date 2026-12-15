@@ -243,4 +243,12 @@ class ReversalTest extends TestCase
         $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
         $this->assertSame(["reversals_mirror_originals: entry {$id} is dated before the entry it reverses"], $messages);
     }
+
+    public function test_a_reason_that_is_not_utf8_is_an_invalid_argument(): void
+    {
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->accounting->reverse($entry, "bad \xC3\x28 reason");
+    }
 }

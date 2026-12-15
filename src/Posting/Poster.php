@@ -24,6 +24,7 @@ use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Dates;
+use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * The single writer of the journal. Lines are checked here for a clear error
@@ -144,6 +145,9 @@ final class Poster
         if ($original->source_type === self::FISCAL_YEAR_SOURCE) {
             throw new CannotReverse('A year-end close is not reversed: post the adjustment and run postYearEndClose() again.');
         }
+        if (! mb_check_encoding($reason, 'UTF-8')) {
+            throw new \InvalidArgumentException('A reversal reason is not valid UTF-8.');
+        }
         if (trim($reason) === '') {
             throw new CannotReverse('A reversal needs a reason.');
         }
@@ -204,19 +208,26 @@ final class Poster
         return $reversal;
     }
 
-    /** A revaluation of the same ledger, posted after $revaluation, that is not reversed. */
-    private function laterRevaluation(Entry $revaluation): ?Entry
+    /**
+     * The first revaluation of $ledgerId after $day (and, on $day itself,
+     * after $after) that still stands on some date on or after $from. A
+     * revaluation stands from its own date until its reversal's date: one
+     * reversed on its own date never stood, one reversed later stood in
+     * between, and its target there was measured against the book values a
+     * change effective from $from would shift. @internal
+     */
+    public static function revaluationStandingAfter(string $ledgerId, string $day, ?Entry $after, string $from): ?Entry
     {
-        $day = $revaluation->entry_date->toDateString();
-
         return Entry::query()
-            ->where('ledger_id', $revaluation->ledger_id)
+            ->where('ledger_id', $ledgerId)
             ->where('source_type', self::REVALUATION_SOURCE)
-            ->whereKeyNot($revaluation->getKey())
             ->where(fn ($q) => $q->where('entry_date', '>', $day)
-                ->orWhere(fn ($q) => $q->where('entry_date', $day)->where('id', '>', $revaluation->getKey())))
-            ->whereDoesntHave('reversal')
-            ->first();
+                ->when($after !== null, fn ($q) => $q->orWhere(fn ($q) => $q->where('entry_date', $day)->where('id', '>', $after->getKey()))))
+            ->with('reversal')
+            ->orderBy('entry_date')->orderBy('id')
+            ->get()
+            ->first(fn (Entry $e) => $e->reversal === null
+                || $e->reversal->entry_date->toDateString() > max($e->entry_date->toDateString(), $from));
     }
 
     /**
@@ -310,7 +321,7 @@ final class Poster
                 // revalue() holds the ledger exclusively, so under this shared
                 // lock a later run is either committed and seen, or waits.
                 AccountingDb::assertReadCommitted('Reversing a revaluation');
-                if ($this->laterRevaluation($reversed) !== null) {
+                if (self::revaluationStandingAfter($ledger->getKey(), $reversed->entry_date->toDateString(), $reversed, $date->toDateString()) !== null) {
                     // Like revaluing before a standing run: it would shift the
                     // book values that later run already brought to target.
                     throw new CannotReverse('A later revaluation stands on top of this one; reverse the later revaluation first.');
@@ -353,7 +364,7 @@ final class Poster
             'actor_type' => $actor?->getMorphClass(),
             'actor_id' => $actor === null ? null : (string) $actor->getKey(),
             'meta' => $meta === null ? null : json_encode($meta, JSON_THROW_ON_ERROR),
-            'created_at' => CarbonImmutable::now(),
+            'created_at' => UtcDateTime::now(),
         ]);
 
         $rows = [];

@@ -57,15 +57,10 @@ final class PeriodEnd
 
     private function revalueLocked(Ledger $ledger, string $day, callable $toBaseAmount, ?Model $actor): ?Entry
     {
-        $later = Entry::query()
-            ->where('ledger_id', $ledger->getKey())
-            ->where('source_type', Poster::REVALUATION_SOURCE)
-            ->where('entry_date', '>', $day)
-            ->whereDoesntHave('reversal')   // a reversed one left nothing at target
-            ->value('entry_date');
+        $later = Poster::revaluationStandingAfter($ledger->getKey(), $day, null, $day)?->entry_date;
         if ($later !== null) {
             // An earlier revaluation would shift the book values a later one
-            // already brought to target.
+            // already brought to target, on every date it stands.
             throw new InvalidEntry("A revaluation dated {$later->toDateString()} exists; revalue on or after it.");
         }
         // A later reversal of a revaluation dated on or before $day would undo

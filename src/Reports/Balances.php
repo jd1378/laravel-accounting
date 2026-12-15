@@ -131,14 +131,18 @@ final class Balances
      * balance, oldest first. One line per entry by default, so an invoice
      * with 20 revenue lines shows once, with the accounts on the other side
      * of the entry as counter-accounts (an entry that nets to zero on the
-     * account is left out); $detailed shows every row with its memo.
+     * account is left out); $detailed shows every row with its memo, and the
+     * same counter-accounts of the whole entry (never the row's pairing
+     * partner, which carries no meaning).
      * $currency null: base amounts across currencies; a code: that
      * currency's amounts. Streams in keyset pages: safe on any history size,
      * and an entry committed mid-stream is never shown twice. Each page is
-     * its own read, so an entry backdated into a page already streamed is
-     * left out (and the last running balance then differs from balance()):
-     * for one consistent statement, enumerate it inside a REPEATABLE READ
-     * transaction.
+     * its own read, so an entry committed mid-stream that sorts at or before
+     * the last row streamed is left out (and the last running balance then
+     * differs from balance()): a backdated one, and also one dated on the
+     * cursor's date whose id (a ULID made before it committed) sorts below
+     * the cursor's. For one consistent statement, enumerate it inside a
+     * REPEATABLE READ transaction.
      *
      * @return LazyCollection<int, StatementLine>
      */
@@ -180,8 +184,7 @@ final class Balances
 
         if ($detailed) {
             $keys = ['entry_date', 'entry_id', 'seq', 'side'];
-            $query->leftJoin('accounting_accounts as c', 'c.id', '=', 's.counter_account_id')
-                ->select(['s.entry_date', 's.entry_id', 's.seq', 's.side', 'e.number', 'e.description', 's.memo', 'c.code as counter', "{$column} as net"]);
+            $query->select(['s.entry_date', 's.entry_id', 's.seq', 's.side', 'e.number', 'e.description', 's.memo', "{$column} as net"]);
         } else {
             $keys = ['entry_date', 'entry_id'];
             $query->groupBy('s.entry_id', 's.entry_date', 'e.number', 'e.description')
@@ -210,20 +213,22 @@ final class Balances
                     $last = $chunk->last();
                     $after = array_map(fn (string $k) => $last->{$k}, $keys);
                 }
-                $counters = $detailed ? [] : $this->counterAccounts($accountId, $chunk->pluck('entry_id')->all());
+                $counters = $this->counterAccounts($accountId, $chunk->pluck('entry_id')->unique()->values()->all());
                 foreach ($chunk as $r) {
                     $net = Ints::fromDb($r->net);
                     if ($net === 0 && ! $detailed) {
                         continue;
                     }
                     $running = Ints::add($running, $account->natural($net));
-                    $side = $net >= 0 ? 'credit' : 'debit';
+                    // The other side of the entry: a row's own side when
+                    // detailed (its net can be 0 in units), else the net's.
+                    $side = $detailed ? ($r->side === 'debit' ? 'credit' : 'debit') : ($net >= 0 ? 'credit' : 'debit');
                     yield new StatementLine(
                         CarbonImmutable::parse(substr((string) $r->entry_date, 0, 10), 'UTC'),
                         (string) $r->entry_id,
                         $r->number,
                         (string) $r->description,
-                        $detailed ? array_filter([$r->counter]) : ($counters[$r->entry_id][$side] ?? []),
+                        $counters[$r->entry_id][$side] ?? [],
                         $detailed ? $r->memo : null,
                         max($net, 0),
                         $net < 0 ? Ints::neg($net) : 0,

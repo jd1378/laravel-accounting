@@ -28,7 +28,7 @@ final class TrialBalanceRow
         return max(Ints::neg($this->net), 0);
     }
 
-    /** Positive when the account holds what its type normally holds. */
+    /** Positive when the account holds what it normally holds (for a contra account, the opposite of its type). */
     public function balance(): int
     {
         return $this->type->increasesOnDebit($this->contra) ? $this->net : Ints::neg($this->net);

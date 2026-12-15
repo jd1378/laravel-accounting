@@ -16,6 +16,7 @@ use Jd1378\Accounting\Models\PeriodBalance;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Ints;
+use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * Locking protocol: every posting holds the ledger row FOR SHARE until it
@@ -124,6 +125,9 @@ final class PeriodManager
             return $existing;
         }
 
+        // The overlap guard reads the periods other writers committed; a
+        // REPEATABLE READ snapshot could miss one (and a racing insert's row).
+        AccountingDb::assertReadCommitted('Creating a period');
         [$start, $end] = $this->calendar->bounds($key);
         Period::query()->insertOrIgnore([
             'id' => (string) Str::ulid(),
@@ -133,7 +137,7 @@ final class PeriodManager
             'starts_on' => $start->toDateString(),
             'ends_before' => $end->toDateString(),
             'status' => PeriodStatus::Open->value,
-            'created_at' => CarbonImmutable::now(),
+            'created_at' => UtcDateTime::now(),
         ]);
 
         return Period::query()
@@ -196,7 +200,8 @@ final class PeriodManager
                 'soft_closed_by_id' => $actor === null ? null : (string) $actor->getKey(),
             ])->save();
 
-            return $period;
+            // On PostgreSQL the trigger stamps the time: return what is stored.
+            return $period->refresh();
         });
     }
 
@@ -372,7 +377,7 @@ final class PeriodManager
                 'checksum' => $certificate->checksum,
             ])->save();
 
-            return $period;
+            return $period->refresh();
         });
     }
 

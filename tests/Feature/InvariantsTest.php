@@ -281,4 +281,21 @@ class InvariantsTest extends TestCase
             ->expectsOutputToContain('nothing was checked')
             ->assertExitCode(0);
     }
+
+    public function test_a_hard_closed_period_set_back_to_open_is_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses to reopen a hard-closed period.');
+        }
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+
+        DB::table('accounting_periods')->where('key', '2026-01')->update(['status' => 'open']);
+        $this->accounting->post($this->ledger, $this->sale('S2', 500, '2026-01-15'));
+
+        $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
+        $this->assertContains('period 2026-01 is open but carries a hard-close record or certificate; a hard close is final', $messages);
+        $this->assertContains('closed period 2026-01 changed since its close', $messages);
+        $this->artisan('accounting:verify')->assertExitCode(1);
+    }
 }

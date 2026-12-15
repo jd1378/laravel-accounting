@@ -21,7 +21,7 @@ use Jd1378\Accounting\Support\AccountingDb;
  *
  *   $holds->place($withdrawal, from: '2150', heldIn: '2160', amount: 100_000000,
  *       party: $user, currency: 'USDT', baseAmount: 10_000);
- *   $holds->settle($withdrawal, paidFrom: '1150');   // the USDT left the hot wallet
+ *   $holds->settle($withdrawal, paidFrom: '1150', paidBaseAmount: 9_500);   // the USDT left the hot wallet, at its carrying value
  *   // or
  *   $holds->release($withdrawal);                    // cancelled: back to the user
  *
@@ -89,14 +89,37 @@ final class Holds
         return $placed;
     }
 
-    /** The held money left the business: it comes out of the held account and out of $paidFrom (e.g. the hot wallet). */
-    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null): Entry
+    /**
+     * The held money left the business: it comes out of the held account and
+     * out of $paidFrom (e.g. the hot wallet). The held account leaves at the
+     * base amount the placement recorded. For a foreign-currency hold, give
+     * $paidBaseAmount: what the units paid carry on $paidFrom under your cost
+     * formula. The difference to the held base amount is posted as an
+     * exchange gain or loss in the same entry. Left null, the asset leaves
+     * at the held base amount, which is right only when the two carry the
+     * units at the same value.
+     */
+    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, ?int $paidBaseAmount = null): Entry
     {
         $paid = $paidFrom instanceof Account ? $paidFrom : $this->ledger->account($paidFrom);
 
-        return $this->end($source, fn (array $line) => $this->draft($source, $this->endPurpose($source), $description ?? 'Hold settled', $actor)
-            ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
-            ->decrease($paid, $line['amount'], null, $line['currency'], $line['base'], 'Settled'));
+        return $this->end($source, function (array $line) use ($source, $paid, $description, $actor, $paidBaseAmount) {
+            if ($paidBaseAmount !== null && $line['base'] === null && $paidBaseAmount !== $line['amount']) {
+                throw new InvalidEntry('A hold in the base currency is paid at its amount; it takes no other paidBaseAmount.');
+            }
+            $paidBase = $line['base'] === null ? null : ($paidBaseAmount ?? $line['base']);
+            $draft = $this->draft($source, $this->endPurpose($source), $description ?? 'Hold settled', $actor)
+                ->decrease($line['heldIn'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Settled')
+                ->decrease($paid, $line['amount'], null, $line['currency'], $paidBase, 'Settled');
+            // The liability is relieved at more than the asset carried: a gain.
+            $result = $paidBase === null ? 0 : $line['base'] - $paidBase;
+
+            return match (true) {
+                $result > 0 => $draft->exchangeGain($line['currency'], $result),
+                $result < 0 => $draft->exchangeLoss($line['currency'], -$result),
+                default => $draft,
+            };
+        });
     }
 
     /** The hold is cancelled: the money goes back where it came from. */
