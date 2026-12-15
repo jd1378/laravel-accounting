@@ -291,21 +291,6 @@ final class Balances
     }
 
     /**
-     * Natural [units, base] of one (account, currency, party) balance at the
-     * end of $asOfDay, both from the same read. [null, null] = rows without
-     * a party. @internal
-     *
-     * @param  array{0: ?string, 1: ?string}  $party
-     * @return array{0: int, 1: int}
-     */
-    public function unitsAndBase(Account $account, string $asOfDay, array $party, string $currency): array
-    {
-        [$units, $base] = $this->sums($account->ledger_id, $asOfDay, [$account->getKey()], $party, $currency)[$account->getKey()] ?? [0, 0];
-
-        return [$account->natural($units), $account->natural($base)];
-    }
-
-    /**
      * Signed (debit-positive) sums per account id: base amounts, or the
      * units of $currency ($units).
      *

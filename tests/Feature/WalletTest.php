@@ -53,9 +53,9 @@ class WalletTest extends TestCase
     }
 
     /** Units and base value one hold keeps on the held account. */
-    private function heldFor(Invoice $withdrawal, string $code = '2161'): array
+    private function heldFor(Invoice $withdrawal, string $code = '2161', ?string $asOf = null): array
     {
-        $b = $this->accounting->balance($this->ledger->account($code), party: $withdrawal);
+        $b = $this->accounting->balance($this->ledger->account($code), $asOf, party: $withdrawal);
 
         return [$b->amount, $b->baseAmount];
     }
@@ -503,7 +503,7 @@ class WalletTest extends TestCase
         $holds->settle($second, paidFrom: '1150', paidBaseAmount: 5_250);
         $this->assertSame([100_000000, 9_000], [$wallet()->amount, $wallet()->baseAmount]);
         $this->assertSame(0, $this->bal('7900'));
-        $this->assertSame([0, 0], [$this->pending()[0], $this->accounting->balance($this->ledger->account('2160'), party: $this->customer)->baseAmount]);
+        $this->assertSame([0, 0], $this->pending());
         $this->assertTrue($this->accounting->verify()->ok());
     }
 
@@ -666,7 +666,7 @@ class WalletTest extends TestCase
         $this->assertGreaterThan($settled->getKey(), $later->getKey());
     }
 
-    public function test_a_hold_outside_a_revaluation_does_not_take_a_share_of_it(): void
+    public function test_a_release_is_not_reversed_once_a_revaluation_remeasured_the_released_money(): void
     {
         $this->revaluableHolds();
         $this->revaluableDeposit('1', 10_000);
@@ -676,16 +676,36 @@ class WalletTest extends TestCase
         $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
         $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
         $released = $holds->release($a);
-        // The run re-measures B alone (to 11_000); A's release is reversed after it.
+        // The run re-measures A's released units on the user's balance, and B on its own (to 11_000).
         $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
-        $this->accounting->reverse($released, 'chain tx failed');
-        $this->assertSame([200_000000, 21_000], $this->pending('2161'));
-        $this->assertSame([100_000000, 10_000], $this->heldFor($a));
 
-        // A came back at 10_000 and leaves at it; B keeps its closing-rate value.
+        // The mirror would take the units off the user's balance at 10_000 and leave 1_000 there with no units.
+        try {
+            $this->accounting->reverse($released, 'chain tx failed');
+            $this->fail('a release was reversed under a revaluation of the released money');
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('Place a new hold', $e->getMessage());
+        }
+        $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
+        $this->assertSame([100_000000, 11_000], [$user->amount, $user->baseAmount]);
+        $this->assertSame([[0, 0], [100_000000, 11_000]], [$this->heldFor($a), $this->heldFor($b)]);
+    }
+
+    public function test_a_reversed_release_restores_the_hold_at_its_own_value(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 12_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 12_000);
+        $this->accounting->reverse($holds->release($a), 'chain tx failed');
+
+        $this->assertSame([[100_000000, 10_000], [100_000000, 12_000]], [$this->heldFor($a), $this->heldFor($b)]);
         $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 10_000);
         $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
-        $this->assertSame([100_000000, 11_000], $this->pending('2161'));
+        $this->assertSame([100_000000, 12_000], $this->pending('2161'));
     }
 
     public function test_each_hold_is_revalued_on_its_own(): void
@@ -757,5 +777,203 @@ class WalletTest extends TestCase
         $this->expectException(InvalidEntry::class);
         $this->expectExceptionMessage('something other than Holds posted under the held document');
         $holds->settle($withdrawal, paidFrom: '1150');
+    }
+
+    /** USD accounts for a hold in the base currency. */
+    private function baseCurrencyHold(Invoice $withdrawal): \Jd1378\Accounting\Models\Entry
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2250', 'name' => 'User USD balances', 'type' => 'liability', 'fixed_currency' => 'USD', 'parties' => 'required', 'never_negative' => true],
+            ['code' => '2260', 'name' => 'USD withdrawals pending', 'type' => 'liability', 'fixed_currency' => 'USD', 'parties' => 'required'],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'usd', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100_00)->increase('2250', 100_00, $this->customer));
+
+        return $this->accounting->holds($this->ledger)->place($withdrawal, from: '2250', heldIn: '2260', amount: 100_00, party: $this->customer);
+    }
+
+    public function test_a_base_currency_hold_does_not_end_when_other_rows_sit_under_its_document(): void
+    {
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $placed = $this->baseCurrencyHold($withdrawal);
+        // A fee posted under the document: only 95.00 is still held.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('fee', '1', 'fee', '2026-03-15', 'Fee')
+            ->decrease('2260', 5_00, $withdrawal)->increase('4000', 5_00));
+
+        try {
+            $this->accounting->holds($this->ledger)->settle($withdrawal, paidFrom: '1100');
+            $this->fail('a base-currency hold paid out more than it holds');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('something other than Holds posted under the held document', $e->getMessage());
+        }
+        try {
+            $this->accounting->reverse($placed, 'cancelled');
+            $this->fail('a base-currency hold was reversed past a stray row');
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('something else was posted under the held document', $e->getMessage());
+        }
+        $this->assertSame(95_00, $this->bal('2260', party: $withdrawal));
+    }
+
+    public function test_a_placement_reversal_is_not_dated_before_the_rows_under_its_document(): void
+    {
+        $this->freezeAt('2026-03-10 10:00:00');
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $placed = $holds->place($withdrawal, '2150', '2160', 100_000000, $this->customer, 'USDT', 10_000);
+        $this->freezeAt('2026-03-12 10:00:00');
+        $settled = $holds->settle($withdrawal, paidFrom: '1150');
+        $this->freezeAt('2026-03-15 10:00:00');
+        $this->accounting->reverse($settled, 'chain tx failed', date: '2026-03-14');
+
+        // On the placement's date the hold would be undone on Mar 10 and paid out again on Mar 12.
+        try {
+            $this->accounting->reverse($placed, 'cancelled', date: '2026-03-10');
+            $this->fail('a placement reversal was dated before its outcome');
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('on or after that day', $e->getMessage());
+        }
+        $reversal = $this->accounting->reverse($placed, 'cancelled');
+        $this->assertSame('2026-03-14', $reversal->entry_date->toDateString());
+        foreach (['2026-03-10', '2026-03-12', '2026-03-13', '2026-03-14'] as $day) {
+            $this->assertGreaterThanOrEqual(0, $this->accounting->balance($this->ledger->account('2160'), $day, party: $withdrawal)->amount, $day);
+        }
+        $this->assertSame([0, 0], $this->pending());
+        $this->assertSame(100_000000, $this->usdt('2150'));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_a_hold_does_not_end_before_a_reversal_dated_ahead_reopens_it(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '2163', 'name' => 'Pending, may go negative', 'type' => 'liability', 'fixed_currency' => 'USDT', 'parties' => 'required'],
+        ]);
+        $this->freezeAt('2026-03-12 10:00:00');
+        $this->deposit('1', 100_000000);
+        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
+        $holds = $this->accounting->holds($this->ledger);
+        $holds->place($withdrawal, '2150', '2163', 100_000000, $this->customer, 'USDT', 10_000);
+        $this->accounting->reverse($holds->settle($withdrawal, paidFrom: '1150'), 'chain tx failed', date: '2026-03-14');
+
+        // Released today, the user would have the money back two days before the wallet does.
+        try {
+            $holds->release($withdrawal);
+            $this->fail('a hold ended before the reversal that reopens it');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('dated up to 2026-03-14', $e->getMessage());
+        }
+        $this->assertSame(0, $this->usdt('2150'));
+
+        $this->freezeAt('2026-03-14 10:00:00');
+        $holds->release($withdrawal);
+        $this->assertSame(100_000000, $this->usdt('2150'));
+        $this->assertSame([0, 0], $this->heldFor($withdrawal, '2163'));
+    }
+
+    public function test_a_placement_reversal_after_revaluations_that_cancel_out_is_dated_after_them(): void
+    {
+        $this->revaluableHolds();
+        $this->freezeAt('2026-03-10 10:00:00');
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1151', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('2151', 100_000000, $this->customer, 'USDT', 10_000));
+        $a = Invoice::query()->create(['number' => 'WD-1']);
+        $placed = $this->accounting->holds($this->ledger)->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $this->freezeAt('2026-03-15 10:00:00');
+        $this->accounting->revalue($this->ledger, '2026-03-12', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->accounting->revalue($this->ledger, '2026-03-13', fn ($acc, $c, int $units) => intdiv($units, 10_000));
+
+        // Dated on the placement (Mar 10), the Mar 12 run's 1_000 would sit on the document with no units.
+        $reversal = $this->accounting->reverse($placed, 'requested by mistake');
+        $this->assertSame('2026-03-13', $reversal->entry_date->toDateString());
+        $this->assertSame([100_000000, 11_000], $this->heldFor($a, asOf: '2026-03-12'));
+        $this->assertSame([0, 0], $this->heldFor($a));
+        $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
+        $this->assertSame([100_000000, 10_000], [$user->amount, $user->baseAmount]);
+    }
+
+    public function test_a_revaluation_is_not_reversed_once_a_hold_it_remeasured_ended_at_that_value(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        $a = Invoice::query()->create(['number' => 'WD-1']);
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $run = $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
+
+        // The settle took the run's 1_000 out; reversing the run would leave -1_000 on the document with no units.
+        try {
+            $this->accounting->reverse($run, 'Wrong rate');
+            $this->fail('a revaluation was reversed under a hold that ended at its value');
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('Run a new revaluation', $e->getMessage());
+        }
+        $this->assertSame([0, 0], $this->heldFor($a));
+    }
+
+    public function test_reversing_a_run_dated_before_an_earlier_written_outcome_clears_what_it_left(): void
+    {
+        $this->revaluableHolds();
+        $this->freezeAt('2026-03-10 10:00:00');
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1151', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('2151', 100_000000, $this->customer, 'USDT', 10_000));
+        $holds = $this->accounting->holds($this->ledger);
+        $a = Invoice::query()->create(['number' => 'WD-1']);
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $this->freezeAt('2026-03-12 10:00:00');
+        $holds->settle($a, paidFrom: '1151', paidBaseAmount: 10_000);
+        // Run later for Mar 11: it measures the hold as still open, and leaves 1_000 on it from Mar 12 on.
+        $run = $this->accounting->revalue($this->ledger, '2026-03-11', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->assertSame([0, 1_000], $this->heldFor($a));
+
+        // Reversed the next day, as a run in a close-later workflow is: nothing is left.
+        $this->accounting->reverse($run, 'auto-reversal', date: '2026-03-12');
+        $this->assertSame([0, 0], $this->heldFor($a));
+    }
+
+    public function test_a_document_that_cannot_be_a_party_is_not_held(): void
+    {
+        $this->deposit('1', 100_000000);
+        $withdrawal = new class extends Invoice
+        {
+            protected $table = 'test_invoices';
+
+            public function getKey(): mixed
+            {
+                return '0x'.str_repeat('ab', 32); // a 66-character chain tx hash
+            }
+
+            public function getMorphClass(): string
+            {
+                return Invoice::class;
+            }
+        };
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('at most 64 characters');
+        $this->accounting->holds($this->ledger)->place($withdrawal, '2150', '2160', 100, $this->customer, 'USDT', 1);
+    }
+
+    public function test_a_revaluation_does_not_ask_for_holds_that_ended(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        foreach (['WD-1', 'WD-2'] as $number) {
+            $wd = Invoice::query()->create(['number' => $number]);
+            $holds->place($wd, from: '2151', heldIn: '2161', amount: 50_000000, party: $this->customer, currency: 'USDT', baseAmount: 5_000);
+            $holds->release($wd);
+        }
+
+        $asked = [];
+        $this->accounting->revalue($this->ledger, '2026-03-15', function ($acc, $c, int $units) use (&$asked) {
+            $asked[] = [$acc->code, $units];
+
+            return intdiv($units * 11, 100_000);
+        });
+        $this->assertEqualsCanonicalizing([['1151', 100_000000], ['2151', -100_000000]], $asked);
     }
 }

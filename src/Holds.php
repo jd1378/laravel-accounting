@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PartyRule;
+use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
@@ -42,10 +43,18 @@ use Jd1378\Accounting\Support\Ints;
  * reversed, the hold is open again and can end once more (reversing a
  * release takes the money back from `from`, so a never_negative `from` must
  * still hold it). A reversed hold cannot end at all, and a hold's placement
- * cannot be reversed while its outcome stands, or once a revaluation changed
- * its held value (release it instead). These rules are checked under
- * a lock on the placement, which settle, release and every reversal of a
- * placement or outcome take, so they cannot interleave. place() on a
+ * cannot be reversed while its outcome stands, or while its balance is not
+ * what the placement put there (release it instead). Nothing else is
+ * posted under a held document on the held account: an outcome is refused
+ * unless the hold's balance there is exactly its units. An outcome is
+ * dated today, and a placement reversal no earlier than the last row under
+ * the document, so the hold never goes below zero on a date in between.
+ * A release is not reversed once a standing revaluation re-measured the
+ * released money on `from`, nor a revaluation once a hold it re-measured
+ * ended at that value (either would leave a value with no units). These
+ * rules are checked under a lock on the placement, which settle, release
+ * and the reversal of a placement, an outcome or a revaluation that
+ * re-measured the hold take, so they cannot interleave. place() on a
  * document whose hold was reversed or has ended is refused, not replayed.
  * The purposes 'hold' and 'hold_end[:n]' belong to Holds: EntryDraft
  * refuses them.
@@ -88,6 +97,9 @@ final class Holds
         }
         if ($heldAccount->parties === PartyRule::None) {
             throw new InvalidEntry("Account {$heldAccount->code} takes no party, but a hold is kept on its held account under the held document as party.");
+        }
+        if (mb_strlen((string) $source->getKey()) > 64 || str_contains($source->getMorphClass(), ':')) {
+            throw new InvalidEntry("A held document is the party on the held account, so its key has at most 64 characters and its morph type no ':'.");
         }
 
         $placed = $this->poster->post($this->ledger, $this->draft($source, self::PLACE, $description ?? 'Hold placed', $actor)
@@ -201,21 +213,113 @@ final class Holds
     }
 
     /**
-     * Whether the hold's balance on the held account is still exactly what
-     * this placement put there. Otherwise (a revaluation re-measured it) a
-     * reversal, which mirrors the placement, would leave a base value with no
-     * units behind: release the hold instead. @internal
+     * Refuse a reversal of $placement dated $day unless it leaves the hold's
+     * balance on the held account at zero on every date from $day: no outcome
+     * stands, the balance is still exactly what the placement put there (a
+     * mirror of it would otherwise leave a base value with no units behind)
+     * and no row under the document is dated after $day. @internal
      */
-    public static function keepsPlacedValue(Entry $placement): bool
+    public static function assertPlacementReversible(Entry $placement, string $day): void
     {
+        if (self::standingOutcome($placement) !== null) {
+            throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
+        }
         $t = $placement->transfers()->first();
         if ($t === null) {
-            return true;
+            return;
         }
         $heldIn = Account::query()->findOrFail($t->credit_account_id);
-        [$units, $base] = self::heldBalance($heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id]);
+        $party = [$t->credit_party_type, $t->credit_party_id];
+        [$units, $base] = self::heldBalance($heldIn, $t->currency, $party);
+        if ($units !== $t->amount || $base !== $t->base_amount) {
+            throw new CannotReverse("This hold's balance on account {$heldIn->code} is no longer what its placement put there (a revaluation re-measured it, or something else was posted under the held document); release the hold instead of reversing it.");
+        }
+        if (($last = self::lastDay($heldIn, $t->currency, $party)) > $day) {
+            throw new CannotReverse("Rows under this hold's document are dated up to {$last}; date the reversal of its placement on or after that day.");
+        }
+    }
 
-        return $units === $t->amount && $base === $t->base_amount;
+    /** The latest date of a row under the placement's document on its held account. @internal */
+    public static function lastDayOf(Entry $placement): ?string
+    {
+        $t = $placement->transfers()->first();
+
+        return $t === null ? null : self::lastDay(Account::query()->findOrFail($t->credit_account_id), $t->currency, [$t->credit_party_type, $t->credit_party_id]);
+    }
+
+    /**
+     * Refuse reversing a release dated $day when a revaluation written after
+     * it re-measured the released units on `from` and still stands on $day
+     * or later: the mirror takes the units out of the user's balance at the
+     * release's value and would leave the re-measurement there with no
+     * units. Place a new hold instead. @internal
+     */
+    public static function assertOutcomeReversible(Entry $outcome, string $day): void
+    {
+        $placement = Entry::query()
+            ->where('ledger_id', $outcome->ledger_id)
+            ->where('source_type', $outcome->source_type)
+            ->where('source_id', $outcome->source_id)
+            ->where('purpose', self::PLACE)
+            ->first();
+        $t = $placement?->transfers()->first();
+        if ($t === null) {
+            return;
+        }
+        $released = $outcome->transfers()
+            ->where('credit_account_id', $t->debit_account_id)
+            ->where('credit_party_type', $t->debit_party_type)
+            ->where('credit_party_id', $t->debit_party_id)
+            ->where('currency', $t->currency)
+            ->exists();
+        if (! $released) {
+            return; // a settle: nothing went back to `from`
+        }
+        $revaluation = Poster::revaluationStandingAfter($outcome->ledger_id, $outcome->entry_date->toDateString(), $outcome, $day,
+            fn ($q) => $q->whereExists(fn ($q) => $q->selectRaw('1')->from('accounting_transfer_sides as s')
+                ->whereColumn('s.entry_id', 'accounting_entries.id')
+                ->where('s.account_id', $t->debit_account_id)
+                ->where('s.currency', $t->currency)
+                ->where('s.party_type', $t->debit_party_type)
+                ->where('s.party_id', $t->debit_party_id)));
+        if ($revaluation !== null) {
+            throw new CannotReverse("The revaluation of {$revaluation->entry_date->toDateString()} re-measured the released money on the user's balance; reversing the release would leave that difference there with no units. Place a new hold instead.");
+        }
+    }
+
+    /**
+     * Refuse reversing $revaluation when that would leave a hold it
+     * re-measured with no units but a base value: the hold ended after the
+     * run and its outcome took the re-measurement out with it. Locks those
+     * placements first, as settle() and release() do. @internal
+     */
+    public static function assertRevaluationReversible(Entry $revaluation): void
+    {
+        $touched = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_entries as e', fn ($j) => $j->on('e.ledger_id', '=', 's.ledger_id')
+                ->on('e.source_type', '=', 's.party_type')->on('e.source_id', '=', 's.party_id'))
+            ->join('accounting_transfers as t', fn ($j) => $j->on('t.entry_id', '=', 'e.id')
+                ->on('t.credit_account_id', '=', 's.account_id')->on('t.currency', '=', 's.currency'))
+            ->where('s.entry_id', $revaluation->getKey())
+            ->where('e.purpose', self::PLACE)
+            ->groupBy('e.id', 's.account_id', 's.currency', 's.party_type', 's.party_id')
+            ->orderBy('e.id')
+            ->selectRaw('e.id as placement_id, s.account_id as account_id, s.currency as currency, s.party_type as party_type, s.party_id as party_id, sum(s.base_amount) as base_amount')
+            ->get();
+        if ($touched->isEmpty()) {
+            return;
+        }
+        Entry::query()->whereKey($touched->pluck('placement_id')->all())->orderBy('id')->lockForUpdate()->get();
+        // The balances below must include outcomes that committed while this
+        // waited for the locks.
+        AccountingDb::assertReadCommitted('Reversing a revaluation');
+        foreach ($touched as $r) {
+            $heldIn = Account::query()->findOrFail($r->account_id);
+            [$units, $base] = self::heldBalance($heldIn, (string) $r->currency, [$r->party_type, $r->party_id]);
+            if ($units === 0 && $base !== $heldIn->natural(Ints::fromDb($r->base_amount))) {
+                throw new CannotReverse("A hold this revaluation re-measured on account {$heldIn->code} has ended since, at the re-measured value; reversing the run would leave that difference there with no units. Run a new revaluation instead.");
+            }
+        }
     }
 
     /**
@@ -302,8 +406,10 @@ final class Holds
             // deleted or scoped-out party still ends its hold.
             $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->debit_party_id]);
         }
-        $base = $t->currency === $this->ledger->base_currency ? null
-            : $this->heldCarrying($hold, $heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id], $t->amount);
+        $base = $this->heldCarrying($hold, $heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id], $t->amount);
+        if ($t->currency === $this->ledger->base_currency) {
+            $base = null;
+        }
 
         return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => $party, 'held' => $source];
     }
@@ -311,6 +417,9 @@ final class Holds
     /**
      * What the held units carry on the held account: the hold's whole balance
      * there (a retry of the standing outcome: the value that outcome used).
+     * The outcome is dated today, so a row under the document dated later
+     * (a reversal of an earlier outcome dated ahead) must come first: until
+     * then the units are not back.
      *
      * @param  array{0: string, 1: string}  $party
      */
@@ -322,6 +431,9 @@ final class Holds
         [$heldUnits, $base] = self::heldBalance($heldIn, $currency, $party);
         if ($heldUnits !== $units) {
             throw new InvalidEntry("The hold's balance on account {$heldIn->code} is {$heldUnits} units, not the {$units} it holds: something other than Holds posted under the held document.");
+        }
+        if (($last = self::lastDay($heldIn, $currency, $party)) > ($today = $this->ledger->today()->toDateString())) {
+            throw new InvalidEntry("Rows under the held document are dated up to {$last}, after today ({$today}); the hold ends on or after that day.");
         }
 
         return $base;
@@ -345,6 +457,19 @@ final class Holds
             ->first();
 
         return [$heldIn->natural(Ints::fromDb($sum->amount ?? 0)), $heldIn->natural(Ints::fromDb($sum->base_amount ?? 0))];
+    }
+
+    /** @param  array{0: ?string, 1: ?string}  $party */
+    private static function lastDay(Account $heldIn, string $currency, array $party): ?string
+    {
+        $day = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->where('s.account_id', $heldIn->getKey())
+            ->where('s.currency', $currency)
+            ->where('s.party_type', $party[0])
+            ->where('s.party_id', $party[1])
+            ->max('s.entry_date');
+
+        return $day === null ? null : substr((string) $day, 0, 10);
     }
 
     private function entry(Model $source, string $purpose): ?Entry

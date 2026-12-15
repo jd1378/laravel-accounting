@@ -660,10 +660,10 @@ class MultiCurrencyTest extends TestCase
         }
         $this->assertSame(1, $this->entryCount());
 
-        // A balance with no units is worth nothing.
+        // A balance with no units is worth nothing (one left empty in both units and base is not even asked).
         $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdrawal')
-            ->decrease('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
-            ->decrease('2150', 100_000000, $this->customer, 'USDT', 10_000));
+            ->decrease('1150', 100_000000, currency: 'USDT', baseAmount: 9_000)
+            ->decrease('2150', 100_000000, $this->customer, 'USDT', 9_000));
         try {
             $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $units) => 1);
             $this->fail('a value was given to no units');

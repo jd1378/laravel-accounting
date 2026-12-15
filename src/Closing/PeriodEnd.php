@@ -47,7 +47,8 @@ final class PeriodEnd
      * $amount is the balance's units signed debit-positive (negative for a
      * liability), and the result carries the same sign: a magnitude would
      * rewrite a liability as an asset, so a result of the other sign, or a
-     * value for no units, is refused. A run dated after today is refused: the
+     * value for no units, is refused. A balance with neither units nor base
+     * value is skipped. A run dated after today is refused: the
      * closing rate of a later date is not known yet, and postings dated
      * before the run but written after it would leave its re-measurement
      * behind on units that are gone by its date.
@@ -93,10 +94,12 @@ final class PeriodEnd
             ->where('s.currency', '<>', $ledger->base_currency)
             ->where('s.entry_date', '<=', $day)
             ->groupBy('s.account_id', 'a.code', 's.currency', 's.party_type', 's.party_id')
+            // An empty balance (an ended hold, a settled invoice) has nothing to re-measure.
+            ->havingRaw('sum(s.amount) <> 0 or sum(s.base_amount) <> 0')
             ->selectRaw('s.account_id as account_id, a.code as code, s.currency as currency, s.party_type as party_type, s.party_id as party_id, sum(s.amount) as amount, sum(s.base_amount) as base_amount')
             ->get();
 
-        $accounts = Account::query()->whereKey($rows->pluck('account_id')->unique()->all())->get()->keyBy('id');
+        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->where('revaluable', true)->get()->keyBy('id');
         $lines = [];
         $toExchange = [];
         foreach ($rows as $r) {
