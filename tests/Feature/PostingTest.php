@@ -21,6 +21,7 @@ class PostingTest extends TestCase
 {
     public function test_a_sale_with_tax_is_stored_as_balanced_transfers(): void
     {
+        config(['accounting.numbering.enabled' => true]);
         $draft = EntryDraft::forRef('test_invoice', 'INV-1', InvoicePurpose::Issue, '2026-03-10', 'Invoice INV-1')
             ->increase('1200', 11_000, $this->customer)
             ->increase('4000', 10_000)
@@ -196,6 +197,7 @@ class PostingTest extends TestCase
 
     public function test_a_failed_post_leaves_nothing_behind(): void
     {
+        config(['accounting.numbering.enabled' => true]);
         try {
             $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'bad')
                 ->increase('1100', 100)->increase('9999', 100));

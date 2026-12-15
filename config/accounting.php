@@ -68,14 +68,14 @@ return [
 
     'numbering' => [
         // Give every entry a gapless number per ledger and fiscal year
-        // (SERIES-FY-000001). The cost: all postings of one ledger-year
-        // serialize on one counter row until they commit, which also makes
-        // withdrawals of different users wait for each other. Turn it off
-        // where the law does not ask for numbered journal entries.
+        // (SERIES-FY-000001). Off by default because of its cost: all
+        // postings of one ledger-year then wait for each other on one counter
+        // row until they commit. Turn it on, before the first posting, where
+        // the law or your auditor asks for numbered journal entries.
         //
         // A fiscal year keeps the numbering of its first posting: a change
         // here applies from the next fiscal year with no posting.
-        'enabled' => true,
+        'enabled' => false,
         // No '-', and at most 16 characters with a four-digit fiscal year.
         'series' => 'JE',
     ],

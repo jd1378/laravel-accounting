@@ -272,7 +272,7 @@ final class Poster
         if (($series = $this->numberedSeries($ledger, $fiscalYear)) !== null) {
             return [$series, false];
         }
-        if ($started() || ! config('accounting.numbering.enabled', true)) {
+        if ($started() || ! config('accounting.numbering.enabled', false)) {
             return [null, false];
         }
         $series = (string) config('accounting.numbering.series', 'JE');

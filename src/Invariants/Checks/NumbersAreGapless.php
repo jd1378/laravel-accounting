@@ -32,7 +32,7 @@ final class NumbersAreGapless implements Invariant
         $db = AccountingDb::connection();
         // A fiscal year keeps the numbering it started with, so the years
         // numbered before numbering was turned off are still checked.
-        $configured = config('accounting.numbering.enabled', true) ? [(string) config('accounting.numbering.series', 'JE')] : [];
+        $configured = config('accounting.numbering.enabled', false) ? [(string) config('accounting.numbering.series', 'JE')] : [];
 
         // A series numbered entries if the first number of one of its
         // counters is an entry's (an exact, indexed lookup); the others

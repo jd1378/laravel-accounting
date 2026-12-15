@@ -228,6 +228,7 @@ class ReversalTest extends TestCase
         if (self::usingPgsql()) {
             $this->markTestSkipped('Raw entries need the triggers bypassed.');
         }
+        config(['accounting.numbering.enabled' => true]);
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
         $id = (string) \Illuminate\Support\Str::ulid();
         \Illuminate\Support\Facades\DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $original->period_id,

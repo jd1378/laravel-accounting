@@ -450,6 +450,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_first_postings_of_a_year_with_different_settings_wait_for_each_other(): void
     {
+        config(['accounting.numbering.enabled' => true]);
         $this->startBooksOn('2025-06-01');
         $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2025-06-01'), new \DateTimeImmutable('2025-07-31'));
         DB::beginTransaction();
@@ -467,6 +468,26 @@ class PostgresGuardsTest extends TestCase
         DB::commit();
         config(['accounting.numbering.series' => 'GL']);
         $this->assertSame('JE-2025-000002', $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-07-10'))->number);
+    }
+
+    public function test_postings_of_one_year_wait_for_each_other_only_when_numbered(): void
+    {
+        $this->startBooksOn('2025-01-01');
+        foreach (['2025' => false, '2026' => true] as $year => $numbered) {
+            config(['accounting.numbering.enabled' => $numbered]);
+            $this->accounting->post($this->ledger, $this->sale("{$year}-1", 100, "{$year}-02-10"));
+
+            DB::beginTransaction();
+            try {
+                $this->accounting->post($this->ledger, $this->sale("{$year}-2", 100, "{$year}-02-11"));
+                $error = $this->onSecondConnection(fn () => $this->accounting->post($this->ledger, $this->sale("{$year}-3", 100, "{$year}-02-12")));
+            } finally {
+                DB::rollBack();
+            }
+            $numbered
+                ? $this->assertStringContainsString('55P03', (string) $error, 'numbered postings wait on the counter')
+                : $this->assertNull($error, 'unnumbered postings do not wait');
+        }
     }
 
     /** Run $work with the package on a second database session (lock_timeout 300ms); returns the error message, or null. */
@@ -1443,6 +1464,7 @@ PHP;
 
     public function test_recorded_times_keep_microseconds_so_later_numbers_get_later_times(): void
     {
+        config(['accounting.numbering.enabled' => true]);
         foreach (['accounting_entries.created_at', 'accounting_periods.soft_closed_at', 'accounting_periods.reopened_at', 'accounting_periods.closed_at', 'accounting_periods.created_at'] as $column) {
             [$table, $name] = explode('.', $column);
             $this->assertSame('timestamp(6) without time zone', DB::selectOne(
@@ -1529,6 +1551,7 @@ PHP;
 
     public function test_verify_finds_breaches_planted_past_the_triggers(): void
     {
+        config(['accounting.numbering.enabled' => true]);
         $this->startBooksOn('2026-02-01');
         $this->accounting->post($this->ledger, $this->sale('S1', 300, '2026-02-10'));
         $this->accounting->hardClosePeriod($this->ledger, '2026-02');

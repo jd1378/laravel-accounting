@@ -8,6 +8,30 @@ use LogicException;
 
 class SequenceTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['accounting.numbering.enabled' => true]);
+    }
+
+    public function test_entries_are_not_numbered_by_default(): void
+    {
+        $default = (require __DIR__.'/../../config/accounting.php')['numbering'];
+        $this->assertFalse($default['enabled']);
+
+        // Both the shipped config and a published copy that leaves the key out.
+        foreach ([$default, []] as $i => $numbering) {
+            config(['accounting.numbering' => $numbering]);
+            $this->assertNull($this->accounting->post($this->ledger, $this->sale("S{$i}"))->number);
+        }
+        $this->assertSame(0, DB::table('accounting_sequences')->where('series', 'JE')->count());
+        $this->assertSame([], $this->accounting->verify()->breaches);
+
+        // The journal's series stays reserved, so numbering can be turned on for a later year.
+        $this->expectException(\InvalidArgumentException::class);
+        DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'JE', '2027'));
+    }
+
     public function test_entry_numbers_restart_each_fiscal_year(): void
     {
         $this->startBooksOn('2025-12-01');

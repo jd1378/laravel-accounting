@@ -171,8 +171,9 @@ class InvariantsTest extends TestCase
 
     public function test_a_non_ascii_entry_series_is_gapless(): void
     {
+        config(['accounting.numbering.enabled' => true]);
         config(['accounting.numbering.series' => 'فاکتور']);
-        $this->accounting->post($this->ledger, $this->sale('S1'));
+        $this->assertSame('فاکتور-2026-000001', $this->accounting->post($this->ledger, $this->sale('S1'))->number);
 
         $this->assertSame([], $this->accounting->verify()->breaches);
     }
@@ -214,6 +215,7 @@ class InvariantsTest extends TestCase
         if (self::usingPgsql()) {
             $this->markTestSkipped('PostgreSQL refuses these writes itself.');
         }
+        config(['accounting.numbering.enabled' => true]);
         foreach (['S1', 'S2', 'S3'] as $ref) {
             $this->accounting->post($this->ledger, $this->sale($ref));
         }
@@ -235,6 +237,7 @@ class InvariantsTest extends TestCase
         if (self::usingPgsql()) {
             $this->markTestSkipped('PostgreSQL refuses these writes itself.');
         }
+        config(['accounting.numbering.enabled' => true]);
         foreach (range(1, 12) as $i) {
             $this->accounting->post($this->ledger, $this->sale("S{$i}", 100));
         }
@@ -325,6 +328,7 @@ class InvariantsTest extends TestCase
         if (self::usingPgsql()) {
             $this->markTestSkipped('PostgreSQL refuses these writes itself.');
         }
+        config(['accounting.numbering.enabled' => true]);
         foreach (['S1', 'S2', 'S3'] as $ref) {
             $this->accounting->post($this->ledger, $this->sale($ref));
         }
