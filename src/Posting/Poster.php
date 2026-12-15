@@ -7,6 +7,7 @@ use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Jd1378\Accounting\Currencies\CurrencyBook;
 use Jd1378\Accounting\Enums\PartyRule;
 use Jd1378\Accounting\Enums\TransferKind;
@@ -232,6 +233,35 @@ final class Poster
     }
 
     /**
+     * Whether and in which series a fiscal year is numbered is fixed by its
+     * first posting, so the year's late entries (the year-end close,
+     * adjustments, reversals) follow it after the numbering settings change
+     * for the next year. null: the year is not numbered.
+     */
+    private static function seriesOfYear(string $ledgerId, string $fiscalYear): ?string
+    {
+        $inYear = fn () => AccountingDb::connection()->table('accounting_entries as e')
+            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
+            ->where('e.ledger_id', $ledgerId)
+            ->where('p.fiscal_year', $fiscalYear);
+        $numbered = $inYear()->whereNotNull('e.number')->value('e.number');
+        if ($numbered !== null) {
+            return strstr((string) $numbered, '-', true) ?: throw new InvalidEntry("Entry number {$numbered} has no series.");
+        }
+        if (! config('accounting.numbering.enabled', true) || $inYear()->exists()) {
+            return null;
+        }
+        $series = (string) config('accounting.numbering.series', 'JE');
+        SequenceAllocator::assertSeries($series);
+        // Room for ten digits in the 32-character number column.
+        if (mb_strlen(SequenceAllocator::format($series, $fiscalYear, 0)) > 32 - 4) {
+            throw new InvalidArgumentException("numbering.series '{$series}' is too long: {$series}-{$fiscalYear}-<number> must fit 32 characters with room for ten digits.");
+        }
+
+        return $series;
+    }
+
+    /**
      * A fiscal year is numbered in one continuous series: a series that
      * starts in a year whose entries are numbered in another one means
      * numbering.series changed mid-year.
@@ -372,10 +402,9 @@ final class Poster
         }
 
         $number = null;
-        if (config('accounting.numbering.enabled', true)) {
-            $calendar = $this->periods->calendar();
-            $fiscalYear = $calendar->fiscalYear($calendar->key($date));
-            $series = (string) config('accounting.numbering.series', 'JE');
+        $calendar = $this->periods->calendar();
+        $fiscalYear = $calendar->fiscalYear($calendar->key($date));
+        if (($series = self::seriesOfYear($ledger->getKey(), $fiscalYear)) !== null) {
             $value = $this->sequences->next($ledger, $series, $fiscalYear);
             if ($value === 1) {
                 self::assertOneSeries($ledger->getKey(), $series, $fiscalYear);

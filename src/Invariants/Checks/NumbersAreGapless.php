@@ -12,8 +12,9 @@ use Jd1378\Accounting\Support\AccountingDb;
  * Each entry-number counter has issued exactly as many numbers as there are
  * numbered entries in its scope, the lowest is 1 and the highest is the
  * last issued. With the unique (ledger, number) index that means 1..n with
- * no gap and no duplicate. Entry counters are those of numbering.series and
- * of every series that numbered an entry (the setting may have changed).
+ * no gap and no duplicate. Entry counters are those of numbering.series
+ * (while numbering is on) and of every series that numbered an entry (the
+ * settings may have changed).
  * Numbered entries of a scope with no counter (a deleted counter), a fiscal
  * year numbered in more than one series, and entries without a number in a
  * fiscal year that has a counter, are reported too.
@@ -27,12 +28,10 @@ final class NumbersAreGapless implements Invariant
 
     public function check(Ledger $ledger): iterable
     {
-        if (! config('accounting.numbering.enabled', true)) {
-            return;
-        }
-
         $db = AccountingDb::connection();
-        $configured = (string) config('accounting.numbering.series', 'JE');
+        // A fiscal year keeps the numbering it started with, so the years
+        // numbered before numbering was turned off are still checked.
+        $configured = config('accounting.numbering.enabled', true) ? [(string) config('accounting.numbering.series', 'JE')] : [];
 
         // A series numbered entries if the first number of one of its
         // counters is an entry's (an exact, indexed lookup); the others
@@ -47,7 +46,7 @@ final class NumbersAreGapless implements Invariant
                 $used[$n] = true;
             }
         }
-        $entrySeries = $all->filter(fn ($c) => isset($used[$first($c)]))->pluck('series')->push($configured)->unique()->all();
+        $entrySeries = $all->filter(fn ($c) => isset($used[$first($c)]))->pluck('series')->merge($configured)->unique()->all();
         $counters = $all->filter(fn ($c) => in_array($c->series, $entrySeries, true))->values();
 
         // substr, not LIKE: LIKE escaping differs per driver. substr counts

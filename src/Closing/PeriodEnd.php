@@ -129,9 +129,9 @@ final class PeriodEnd
     private function closeYearLocked(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor): ?Entry
     {
         $retained = $ledger->account($retainedEarningsCode);
-        if ($retained->type !== AccountType::Equity || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required
+        if ($retained->type !== AccountType::Equity || $retained->contra || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required
             || ! $retained->is_postable || $retained->isArchived()) {
-            throw new InvalidEntry('Retained earnings must be a postable, unarchived equity account open to every currency, without parties.');
+            throw new InvalidEntry('Retained earnings must be a postable, unarchived, non-contra equity account open to every currency, without parties.');
         }
 
         [$start, $end] = $this->calendar->fiscalYearBounds($fiscalYear);

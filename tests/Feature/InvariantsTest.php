@@ -221,11 +221,11 @@ class InvariantsTest extends TestCase
 
     public function test_an_entry_without_a_number_in_a_numbered_year_is_a_breach(): void
     {
-        $this->accounting->post($this->ledger, $this->sale('S1'));
+        // An unnumbered year, then a counter for it (a raw write).
         config(['accounting.numbering.enabled' => false]);
-        $this->accounting->post($this->ledger, $this->sale('S2'));
+        $this->accounting->post($this->ledger, $this->sale('S1'));
         config(['accounting.numbering.enabled' => true]);
-        $this->accounting->post($this->ledger, $this->sale('S3'));
+        DB::table('accounting_sequences')->insert(['ledger_id' => $this->ledger->getKey(), 'series' => 'JE', 'scope' => '2026', 'next_value' => 1]);
 
         $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
         $this->assertSame(['1 entries of fiscal year 2026 have no JE number'], $messages);

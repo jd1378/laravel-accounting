@@ -3,7 +3,6 @@
 namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
-use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Tests\TestCase;
 use LogicException;
 
@@ -75,20 +74,15 @@ class SequenceTest extends TestCase
         $this->assertSame(1, DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'A', '1-2')));
     }
 
-    public function test_the_entry_series_changes_only_between_fiscal_years(): void
+    public function test_a_fiscal_year_keeps_the_series_it_started_with(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));
         config(['accounting.numbering.series' => 'GL']);
-        try {
-            $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-12-31'));
-            $this->fail('numbered 2025 in a second series');
-        } catch (InvalidEntry $e) {
-            $this->assertStringContainsString('JE-2025-000001', $e->getMessage());
-        }
-        $this->assertSame('GL-2026-000001', $this->accounting->post($this->ledger, $this->sale('S3', 100, '2026-01-02'))->number);
-        // The refused posting gave its number back.
-        config(['accounting.numbering.series' => 'JE']);
-        $this->assertSame('JE-2025-000002', $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-12-31'))->number);
+        $this->assertSame('GL-2026-000001', $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-02'))->number);
+        // 2025's late postings (a late entry, its year-end close) stay in its series.
+        $this->assertSame('JE-2025-000002', $this->accounting->post($this->ledger, $this->sale('S3', 100, '2025-12-31'))->number);
+        $this->assertSame('JE-2025-000003', $this->accounting->postYearEndClose($this->ledger, '2025', '3900')->number);
+        $this->assertSame('GL-2026-000002', $this->accounting->post($this->ledger, $this->sale('S4', 100, '2026-01-03'))->number);
         $this->assertSame([], $this->accounting->verify()->breaches);
 
         // A series that numbered entries is the ledger's, whatever the setting says now.
@@ -100,6 +94,41 @@ class SequenceTest extends TestCase
                 $this->assertStringContainsString('numbers journal entries', $e->getMessage());
             }
         }
+    }
+
+    public function test_a_fiscal_year_keeps_whether_it_is_numbered(): void
+    {
+        config(['accounting.numbering.enabled' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2024-12-30'));
+        config(['accounting.numbering.enabled' => true]);
+        $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-12-30'));
+        $this->assertSame('JE-2025-000001', DB::table('accounting_entries')->whereNotNull('number')->value('number'));
+        // Switched on from 2025: 2024's close stays unnumbered, so 2024 has no gap.
+        $this->assertNull($this->accounting->postYearEndClose($this->ledger, '2024', '3900')->number);
+        config(['accounting.numbering.enabled' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S3', 100, '2026-01-02'));
+        // Switched off from 2026: 2025's close is still numbered, and 2025 still checked.
+        $this->assertSame('JE-2025-000002', $this->accounting->postYearEndClose($this->ledger, '2025', '3900')->number);
+        $this->assertNull(DB::table('accounting_entries')->where('entry_date', '2026-01-02')->value('number'));
+        $this->assertSame([], $this->accounting->verify()->breaches);
+
+        DB::table('accounting_sequences')->where('series', 'JE')->increment('next_value');
+        $this->assertSame(['JE-2025-* has 2 entries numbered 1..2 for 3 issued numbers'], array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches));
+    }
+
+    public function test_an_entry_series_too_long_for_the_number_is_refused(): void
+    {
+        config(['accounting.numbering.series' => str_repeat('S', 17)]);
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S1'));
+            $this->fail('took a series whose numbers overflow the column');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('too long', $e->getMessage());
+        }
+        $this->assertSame(0, $this->entryCount());
+
+        config(['accounting.numbering.series' => str_repeat('S', 16)]);
+        $this->assertSame(str_repeat('S', 16).'-2026-000001', $this->accounting->post($this->ledger, $this->sale('S1'))->number);
     }
 
     public function test_verify_checks_every_series_entries_were_numbered_in(): void

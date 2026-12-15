@@ -383,12 +383,16 @@ final class Balances
         $db = AccountingDb::connection();
         [$partyType, $partyId] = $party ?? [null, null];
         $net = [];
+        // Units of several currencies add up to nothing, and their sum could
+        // overflow where every real balance fits.
+        $closedUnits = $currency === null ? '0' : 'sum(b.net_amount)';
+        $openUnits = $currency === null ? '0' : 'sum(s.amount)';
 
         if ($cutoff !== null) {
             $closed = $db->table('accounting_period_balances as b')
                 ->whereIn('b.period_id', $closedIds)
                 ->groupBy('b.account_id')
-                ->selectRaw('b.account_id as account_id, sum(b.net_amount) as units, sum(b.base_debit) - sum(b.base_credit) as base');
+                ->selectRaw("b.account_id as account_id, {$closedUnits} as units, sum(b.base_debit) - sum(b.base_credit) as base");
             if ($currency !== null) {
                 $closed->where('b.currency', $currency);
             }
@@ -406,7 +410,7 @@ final class Balances
         $open = $db->table('accounting_transfer_sides as s')
             ->where('s.ledger_id', $ledgerId)
             ->groupBy('s.account_id')
-            ->selectRaw('s.account_id as account_id, sum(s.amount) as units, sum(s.base_amount) as base');
+            ->selectRaw("s.account_id as account_id, {$openUnits} as units, sum(s.base_amount) as base");
         if ($cutoff !== null) {
             $open->where('s.entry_date', '>=', $cutoff);
         }

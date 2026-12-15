@@ -592,6 +592,29 @@ class WalletTest extends TestCase
         $this->assertSame(0, $this->bal('7900'));
     }
 
+    public function test_a_row_backdated_behind_a_revaluation_does_not_dilute_a_held_share(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        // Written after the run, dated before it: the run never measured it.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('late', '1', 'pending', '2026-03-12', 'Late pending')
+            ->increase('1151', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('2161', 100_000000, $this->customer, 'USDT', 10_000));
+
+        // A carries its share as the run left it (11_000), not 32_000 / 3.
+        $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([200_000000, 21_000], [$pending->amount, $pending->baseAmount]);
+        $this->assertSame(0, $this->bal('7900'));
+    }
+
     public function test_an_entry_written_after_a_revaluation_sorts_after_it_whatever_its_clock(): void
     {
         $this->revaluableHolds();

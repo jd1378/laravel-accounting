@@ -63,12 +63,14 @@ return [
     'numbering' => [
         // Give every entry a gapless number per ledger and fiscal year.
         // Costs: postings within one ledger-year serialize on one row lock.
-        // Switch it only before a fiscal year's first posting: accounting:verify
-        // reports entries without a number in a year that has numbered ones.
+        // Both settings apply to fiscal years with no posting yet: a year
+        // keeps the numbering its first posting had, so its late entries
+        // (year-end close, adjustments) follow it after a change.
         'enabled' => true,
-        // The entry-number prefix (SERIES-FY-000001). Change it only between
-        // fiscal years: a posting that would start a second series in a year
-        // is refused, and nextNumber() refuses every series entries used.
+        // The entry-number prefix (SERIES-FY-000001): no '-', and short enough
+        // that the number fits 32 characters with ten digits (16 characters
+        // with a four-digit fiscal year). nextNumber() refuses every series
+        // entries used.
         'series' => 'JE',
     ],
 

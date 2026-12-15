@@ -133,6 +133,21 @@ class YearEndTest extends TestCase
         $this->accounting->postYearEndClose($this->ledger, '2025', '4000');
     }
 
+    public function test_retained_earnings_is_not_a_contra_account(): void
+    {
+        $this->freezeAt('2027-01-15 10:00:00');
+        $this->accounting->seedChart($this->ledger, [['code' => '3950', 'name' => 'Drawings', 'type' => 'equity', 'contra' => true]]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-06-10'));
+
+        try {
+            $this->accounting->postYearEndClose($this->ledger, '2026', '3950');
+            $this->fail('swept the profit into a contra account');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('non-contra', $e->getMessage());
+        }
+        $this->assertSame(1_000, $this->bal('4000'));
+    }
+
     public function test_soft_close_and_reopen_record_who_did_them(): void
     {
         $this->accounting->softClosePeriod($this->ledger, '2026-02', $this->customer);

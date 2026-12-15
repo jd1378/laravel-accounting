@@ -128,6 +128,22 @@ class PostgresGuardsTest extends TestCase
         }
     }
 
+    public function test_the_side_guard_finds_its_account_by_index(): void
+    {
+        // A text key compares as id::text, which no index serves: every
+        // transfer would scan the accounts of every ledger.
+        $types = DB::selectOne("select array_to_string(array(select format_type(t, null) from unnest(proargtypes[0:1]) t), ',') as t
+            from pg_proc where proname = 'accounting_transfer_side_ok'")->t;
+        [$acct, $ledger] = explode(',', $types);
+        $plan = DB::transaction(function () use ($acct, $ledger) {
+            DB::statement('set local enable_seqscan = off');
+
+            return implode("\n", array_map(fn ($r) => $r->{'QUERY PLAN'}, DB::select(
+                "explain select is_postable from accounting_accounts where id = 'x'::{$acct} and ledger_id = 'y'::{$ledger} for share")));
+        });
+        $this->assertStringContainsString('Index', $plan);
+    }
+
     public function test_a_reversal_of_a_reversal_is_impossible(): void
     {
         $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');

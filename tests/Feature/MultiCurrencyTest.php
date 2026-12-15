@@ -343,6 +343,23 @@ class MultiCurrencyTest extends TestCase
         $this->assertSame('2026-03-12', $earlier->entry_date->toDateString());
     }
 
+    public function test_base_reads_do_not_add_up_units_of_different_currencies(): void
+    {
+        // Each currency's units fit 64 bits; their meaningless sum does not.
+        foreach (['USDT', 'EUR'] as $i => $currency) {
+            foreach (['2026-02-10', '2026-03-10'] as $j => $date) {
+                $this->accounting->post($this->ledger, EntryDraft::forRef('big', "{$i}{$j}", 'sale', $date, 'Big sale')
+                    ->increase('1100', 3_000_000_000_000_000_000, currency: $currency, baseAmount: 100)
+                    ->increase('4000', 3_000_000_000_000_000_000, currency: $currency, baseAmount: 100));
+            }
+        }
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+
+        $this->assertSame(400, $this->accounting->baseBalance($this->ledger->account('1100')));
+        $this->assertSame(400, collect($this->accounting->trialBalance($this->ledger)->rows)->firstWhere('code', '1100')->debit());
+        $this->assertSame(6_000_000_000_000_000_000, $this->accounting->balance($this->ledger->account('1100'), currency: 'EUR')->amount);
+    }
+
     public function test_revaluation_totals_past_64_bits_are_refused(): void
     {
         $this->accounting->post($this->ledger, $this->deposit('1', 100_000000, 10_000));

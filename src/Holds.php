@@ -304,12 +304,12 @@ final class Holds
         if ($revaluation === null) {
             return $placedBase;
         }
-        // The balance as that run left it: rows dated after it, or on its
-        // date but written after it, were not re-measured.
+        // The balance as that run left it: rows dated after it, or written
+        // after it (a larger id) whatever their date, were not re-measured.
         $day = $revaluation->entry_date->toDateString();
         [$thenUnits, $thenBase] = $this->balances->unitsAndBase($heldIn, $day, $party, $currency);
         $later = $this->onBalance($heldIn, $currency, $party)
-            ->where('s.entry_date', $day)
+            ->where('s.entry_date', '<=', $day)
             ->where('s.entry_id', '>', $revaluation->getKey())
             ->selectRaw('sum(s.amount) as amount, sum(s.base_amount) as base_amount')
             ->first();

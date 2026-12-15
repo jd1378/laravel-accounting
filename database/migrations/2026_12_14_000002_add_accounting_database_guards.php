@@ -261,7 +261,9 @@ CREATE TRIGGER accounting_entries_insert_guard BEFORE INSERT ON accounting_entri
   FOR EACH ROW EXECUTE FUNCTION accounting_entries_insert_guard();
 
 -- ---- Transfer insert -----------------------------------------------------
-CREATE OR REPLACE FUNCTION accounting_transfer_side_ok(acct text, ledger text, cur text, ptype text, pid text) RETURNS void AS $$
+-- The keys are bpchar like the columns: a text parameter would compare as
+-- id::text = acct, which no index serves (a scan of every ledger's accounts).
+CREATE OR REPLACE FUNCTION accounting_transfer_side_ok(acct bpchar, ledger bpchar, cur text, ptype text, pid text) RETURNS void AS $$
 DECLARE
   a record;
 BEGIN
@@ -302,8 +304,8 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'accounting: % is inside a closed period', NEW.entry_date;
   END IF;
-  PERFORM accounting_transfer_side_ok(NEW.debit_account_id::text, NEW.ledger_id::text, NEW.currency::text, NEW.debit_party_type::text, NEW.debit_party_id::text);
-  PERFORM accounting_transfer_side_ok(NEW.credit_account_id::text, NEW.ledger_id::text, NEW.currency::text, NEW.credit_party_type::text, NEW.credit_party_id::text);
+  PERFORM accounting_transfer_side_ok(NEW.debit_account_id::bpchar, NEW.ledger_id::bpchar, NEW.currency::text, NEW.debit_party_type::text, NEW.debit_party_id::text);
+  PERFORM accounting_transfer_side_ok(NEW.credit_account_id::bpchar, NEW.ledger_id::bpchar, NEW.currency::text, NEW.credit_party_type::text, NEW.credit_party_id::text);
   RETURN NEW;
 END
 $$ LANGUAGE plpgsql;
@@ -605,7 +607,7 @@ BEGIN
   FOREACH f IN ARRAY ARRAY[
     'accounting_purging(text)', 'accounting_refuse_change()', 'accounting_refuse_truncate()',
     'accounting_sequences_guard()', 'accounting_purge_complete()', 'accounting_entries_insert_guard()',
-    'accounting_transfer_side_ok(text, text, text, text, text)', 'accounting_transfers_insert_guard()',
+    'accounting_transfer_side_ok(bpchar, bpchar, text, text, text)', 'accounting_transfers_insert_guard()',
     'accounting_entry_complete()', 'accounting_accounts_guard()', 'accounting_ledgers_guard()',
     'accounting_currencies_guard()', 'accounting_periods_guard()', 'accounting_period_balances_insert_guard()',
     'accounting_certificate_matches(bpchar)'
@@ -664,7 +666,7 @@ DROP FUNCTION IF EXISTS accounting_ledgers_guard();
 DROP FUNCTION IF EXISTS accounting_accounts_guard();
 DROP FUNCTION IF EXISTS accounting_entry_complete();
 DROP FUNCTION IF EXISTS accounting_transfers_insert_guard();
-DROP FUNCTION IF EXISTS accounting_transfer_side_ok(text, text, text, text, text);
+DROP FUNCTION IF EXISTS accounting_transfer_side_ok(bpchar, bpchar, text, text, text);
 DROP FUNCTION IF EXISTS accounting_entries_insert_guard();
 DROP FUNCTION IF EXISTS accounting_refuse_change();
 DROP FUNCTION IF EXISTS accounting_purging(text);
