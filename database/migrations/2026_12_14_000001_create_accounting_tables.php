@@ -49,8 +49,10 @@ return new class extends Migration
             $t->string('name')->nullable();
         });
 
-        // A ledger is one set of books: a tenant, a company, a branch.
-        $schema->create('accounting_ledgers', function (Blueprint $t) {
+        // A ledger is one set of books: a tenant, a company, a branch. Every
+        // setting that gives its rows their meaning is stored here, so two
+        // ledgers can differ and a config change cannot split one's history.
+        $schema->create('accounting_ledgers', function (Blueprint $t) use ($binary) {
             $t->ulid('id')->primary();
             $t->string('owner_type', 100)->nullable();
             $t->string('owner_id', 64)->nullable();
@@ -62,7 +64,12 @@ return new class extends Migration
             $t->string('timezone', 64);
             // Nothing may be posted before this date (books start).
             $t->date('starts_on');
-            $t->timestamps();
+            // The PeriodCalendar class and the month its fiscal year starts in.
+            $t->string('calendar');
+            $t->unsignedTinyInteger('fiscal_year_start_month');
+            // Code of the exchange account (null: entries cannot mix currencies).
+            $t->string('exchange_account', 32)->nullable()->collation($binary);
+            $t->datetimes();
 
             $t->foreign('base_currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
             $t->unique(['id', 'base_currency']); // target of transfers' base-currency FK
@@ -98,9 +105,9 @@ return new class extends Migration
             // The balance (per currency and party) may not go below zero
             // through ordinary postings; reversals may, and are reported.
             $t->boolean('never_negative')->default(false);
-            $t->timestamp('archived_at')->nullable();
+            $t->dateTime('archived_at', 6)->nullable();
             $t->json('meta')->nullable();
-            $t->timestamps();
+            $t->datetimes();
 
             $t->unique(['ledger_id', 'code']);
             $t->unique(['ledger_id', 'id']); // target of transfers' account FKs
@@ -122,19 +129,19 @@ return new class extends Migration
             $t->date('ends_before');          // exclusive: the next period's start
             // open -> soft_closed (adjusting entries only) -> closed (final).
             $t->string('status', 12)->default('open');
-            $t->timestamp('soft_closed_at', 6)->nullable();
+            $t->dateTime('soft_closed_at', 6)->nullable();
             $t->string('soft_closed_by_type', 100)->nullable();
             $t->string('soft_closed_by_id', 64)->nullable();
-            $t->timestamp('reopened_at', 6)->nullable();
+            $t->dateTime('reopened_at', 6)->nullable();
             $t->string('reopened_by_type', 100)->nullable();
             $t->string('reopened_by_id', 64)->nullable();
-            $t->timestamp('closed_at', 6)->nullable();
+            $t->dateTime('closed_at', 6)->nullable();
             $t->string('closed_by_type', 100)->nullable();
             $t->string('closed_by_id', 64)->nullable();
             // The certificate written at hard close: what the period contained.
             $t->unsignedInteger('entry_count')->nullable();
             $t->char('checksum', 64)->nullable();
-            $t->timestamp('created_at', 6)->nullable();
+            $t->dateTime('created_at', 6)->nullable();
 
             $t->unique(['ledger_id', 'key']);
             $t->unique(['id', 'ledger_id']); // target of entries' period FK
@@ -155,7 +162,7 @@ return new class extends Migration
             $t->string('source_type', 100)->collation($binary);
             $t->string('source_id', 128)->collation($binary);     // fits a 0x-prefixed 32-byte hash
             $t->string('purpose', 64)->collation($binary);
-            // sha256 of the resolved lines, to tell a replay from a conflict.
+            // sha256 of the lines as written, to tell a replay from a conflict.
             $t->char('fingerprint', 64);
             // How many transfer rows the entry has: none may be added or lost.
             $t->unsignedInteger('transfer_count');
@@ -164,28 +171,29 @@ return new class extends Migration
             $t->ulid('reverses_entry_id')->nullable();
             // is_reversal mirrors reverses_entry_id; reversed_is_reversal is
             // the reversed entry's is_reversal, forced to false by a composite
-            // FK + CHECK: a reversal can never itself be reversed.
+            // FK + CHECK: a reversal reverses an entry of its own ledger and
+            // can never itself be reversed.
             $t->boolean('is_reversal')->default(false);
             $t->boolean('reversed_is_reversal')->nullable();
             $t->string('actor_type', 100)->nullable();
             $t->string('actor_id', 64)->nullable();
             $t->json('meta')->nullable();
-            // System (recorded) time, to the microsecond so later numbers do
-            // not share a second. Entries are never updated: no updated_at.
-            $t->timestamp('created_at', 6);
+            // System (recorded) time, UTC, to the microsecond so later numbers
+            // do not share a second. Entries are never updated: no updated_at.
+            $t->dateTime('created_at', 6);
 
             $t->unique(['ledger_id', 'source_type', 'source_id', 'purpose'], 'accounting_entries_source_unique');
             $t->unique(['ledger_id', 'number']);
             $t->unique('reverses_entry_id'); // reversed at most once
             $t->unique(['id', 'ledger_id', 'entry_date']); // target of transfers' entry FK
-            $t->unique(['id', 'is_reversal']);             // target of the reversal FK
+            $t->unique(['id', 'ledger_id', 'is_reversal']); // target of the reversal FK
             $t->index(['ledger_id', 'entry_date', 'id']);
             $t->index('period_id');                        // close certificates, roll-forward checks
             $t->foreign(['period_id', 'ledger_id'], 'accounting_entries_period_fk')
                 ->references(['id', 'ledger_id'])->on('accounting_periods')->restrictOnDelete();
             // With the table, as for the accounts' parent key.
-            $t->foreign(['reverses_entry_id', 'reversed_is_reversal'], 'accounting_entries_reverses_fk')
-                ->references(['id', 'is_reversal'])->on('accounting_entries')->restrictOnDelete();
+            $t->foreign(['reverses_entry_id', 'ledger_id', 'reversed_is_reversal'], 'accounting_entries_reverses_fk')
+                ->references(['id', 'ledger_id', 'is_reversal'])->on('accounting_entries')->restrictOnDelete();
         });
 
         // One balanced transfer: `amount` of `currency` (and `base_amount` of
@@ -240,9 +248,10 @@ return new class extends Migration
             // Plain CHECKs on transfers, entries and accounts, for PostgreSQL
             // and MySQL 8.0.16+. (SQLite cannot add constraints to an
             // existing table; there the same rules are enforced by the
-            // application and the invariants.) The remaining CHECKs (account
-            // type, period status and range, currency format) are added on
-            // PostgreSQL only, with its triggers.
+            // application and the invariants.) The other CHECKs (account
+            // type, period status and range, currency format) come with the
+            // PostgreSQL triggers in the next migration: on MySQL nothing runs
+            // them in CI, and its DDL is not transactional.
             $db->statement('ALTER TABLE accounting_transfers
                 ADD CONSTRAINT accounting_transfers_amounts_check
                     CHECK (amount >= 0 AND base_amount >= 0 AND (amount > 0 OR base_amount > 0)),
@@ -265,21 +274,23 @@ return new class extends Migration
             $db->statement("ALTER TABLE accounting_accounts
                 ADD CONSTRAINT accounting_accounts_parties_check CHECK (parties IN ('none', 'optional', 'required')),
                 ADD CONSTRAINT accounting_accounts_revaluable_check CHECK (NOT revaluable OR type IN ('asset', 'liability'))");
+            $db->statement('ALTER TABLE accounting_ledgers
+                ADD CONSTRAINT accounting_ledgers_fiscal_year_check CHECK (fiscal_year_start_month BETWEEN 1 AND 12)');
         }
 
         // Each transfer seen from each side: the signed, debit-positive view
         // every reader uses (balances, statements, certificates, invariants).
+        // A row's pairing partner carries no meaning, so the view has none:
+        // sum sides per entry, account, party and currency.
         $db->statement(<<<'SQL'
 CREATE VIEW accounting_transfer_sides AS
 SELECT t.id AS transfer_id, t.entry_id, t.ledger_id, t.entry_date, t.seq, 'debit' AS side,
        t.debit_account_id AS account_id, t.debit_party_type AS party_type, t.debit_party_id AS party_id,
-       t.credit_account_id AS counter_account_id,
        t.currency, t.amount AS amount, t.base_amount AS base_amount, t.debit_memo AS memo, t.kind
 FROM accounting_transfers t
 UNION ALL
 SELECT t.id, t.entry_id, t.ledger_id, t.entry_date, t.seq, 'credit',
        t.credit_account_id, t.credit_party_type, t.credit_party_id,
-       t.debit_account_id,
        t.currency, -t.amount, -t.base_amount, t.credit_memo, t.kind
 FROM accounting_transfers t
 SQL);

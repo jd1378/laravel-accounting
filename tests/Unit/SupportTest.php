@@ -10,8 +10,10 @@ class SupportTest extends TestCase
 {
     public function test_a_certificate_checksum_cannot_collide_through_party_ids(): void
     {
-        $a = PeriodCertificate::of(['acc|USD|T:x:1:0:0/acc|USD|T:y' => [5, 0, 0]], 2);
-        $b = PeriodCertificate::of(['acc|USD|T:x' => [1, 0, 0], 'acc|USD|T:y' => [5, 0, 0]], 2);
+        $row = fn (string $party, int $net) => (object) ['account_id' => 'acc', 'currency' => 'USD', 'party_key' => $party,
+            'net_amount' => $net, 'base_debit' => 0, 'base_credit' => 0];
+        $a = PeriodCertificate::of([$row('T:x", 1, 0, 0]'."\n".'["acc", "USD", "T:y', 5)], 2);
+        $b = PeriodCertificate::of([$row('T:x', 1), $row('T:y', 5)], 2);
 
         $this->assertNotSame($a->checksum, $b->checksum);
     }

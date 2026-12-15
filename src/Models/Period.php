@@ -10,7 +10,6 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
-use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
@@ -33,13 +32,14 @@ class Period extends Model
 
     protected $table = 'accounting_periods';
 
+    /** Open to assignment, so a write reaches the hooks below and is refused there. */
     protected $guarded = ['id'];
 
     protected function casts(): array
     {
         return [
-            'starts_on' => 'immutable_date',
-            'ends_before' => 'immutable_date',
+            'starts_on' => 'immutable_date:Y-m-d',
+            'ends_before' => 'immutable_date:Y-m-d',
             'status' => PeriodStatus::class,
             'soft_closed_at' => UtcDateTime::class,
             'reopened_at' => UtcDateTime::class,
@@ -49,49 +49,18 @@ class Period extends Model
         ];
     }
 
-    private const IDENTITY = ['ledger_id', 'key', 'fiscal_year', 'starts_on', 'ends_before'];
-
+    /**
+     * Only PeriodManager writes period rows (through the query builder, under
+     * the ledger lock and the close rules). An Eloquent write would skip
+     * those rules where no trigger backs them (SQLite, MySQL).
+     */
     protected static function booted(): void
     {
-        // Checked against the stored row, locked: this model may have been
-        // loaded before another process closed the period.
-        static::updating(function (Period $period) {
-            $live = $period->live();
-            if ($live->status === PeriodStatus::Closed) {
-                throw new ImmutableRecord("Period {$live->key} is closed and final.");
-            }
-            // Periods tile time: moved bounds would put a closed month's dates in an open period.
-            if ($period->isDirty(self::IDENTITY)) {
-                throw new ImmutableRecord("Period {$live->key}: its ledger, key, fiscal year and bounds never change.");
-            }
-        });
-        static::deleting(function (Period $period) {
-            // Only an open period may go (it holds nothing a close relied on),
-            // and not one whose soft close and reopen are on record.
-            $live = $period->live();
-            if ($live->status !== PeriodStatus::Open) {
-                throw new ImmutableRecord("Period {$live->key} is {$live->status->value}; only an open period can be deleted.");
-            }
-            if ($live->soft_closed_at !== null || $live->reopened_at !== null) {
-                throw new ImmutableRecord("Period {$live->key} was soft-closed and reopened; it keeps that record and cannot be deleted.");
-            }
-        });
-    }
-
-    /** In a transaction, so the hooks' row lock is held through the write. */
-    public function save(array $options = []): bool
-    {
-        return $this->exists ? AccountingDb::connection()->transaction(fn () => parent::save($options)) : parent::save($options);
-    }
-
-    public function delete(): ?bool
-    {
-        return AccountingDb::connection()->transaction(fn () => parent::delete());
-    }
-
-    private function live(): self
-    {
-        return static::query()->whereKey($this->getKey())->lockForUpdate()->firstOrFail();
+        foreach (['creating', 'updating', 'deleting'] as $event) {
+            static::$event(function (Period $period): never {
+                throw new ImmutableRecord("Period {$period->key} is written by the package only: use Accounting's period methods.");
+            });
+        }
     }
 
     public function ledger(): BelongsTo
@@ -107,6 +76,16 @@ class Period extends Model
     public function balances(): HasMany
     {
         return $this->hasMany(PeriodBalance::class);
+    }
+
+    public function softClosedBy(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    public function reopenedBy(): MorphTo
+    {
+        return $this->morphTo();
     }
 
     public function closedBy(): MorphTo

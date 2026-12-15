@@ -34,7 +34,7 @@ final class EntryDraft
     /** @var list<DraftLine> */
     private array $lines = [];
 
-    /** @var list<array{0: string, 1: int}> currency => signed base amount on the exchange account (debit > 0) */
+    /** @var list<array{0: string, 1: int}> [currency, signed base amount on the exchange account (debit > 0, a loss)] */
     private array $exchangeResults = [];
 
     private ?Model $actor = null;
@@ -71,6 +71,10 @@ final class EntryDraft
      * @param  Model  $source  the saved document that causes this entry (the Payment, not the Invoice it pays)
      * @param  string|BackedEnum  $purpose  which posting of that document this is ('issue', 'cogs',
      *                                      'receive'...); (ledger, source, purpose) is the idempotency key
+     * @param  DateTimeInterface|string  $date  the accounting date. Not part of the key or the
+     *                                          fingerprint: a recurring event with the same lines
+     *                                          needs the occurrence in its source or purpose
+     *                                          ('fee-2026-02'), or it replays the first one
      */
     public static function for(Model $source, string|BackedEnum $purpose, DateTimeInterface|string $date, string $description): self
     {
@@ -128,7 +132,10 @@ final class EntryDraft
     public function exchangeGain(string $currency, int $baseAmount): self
     {
         self::currency($currency);
-        $this->exchangeResults[] = [$currency, -$this->positive($baseAmount, 'baseAmount')];
+        if ($baseAmount <= 0) {
+            throw new InvalidArgumentException("exchangeGain() takes a positive base amount (got {$baseAmount}); record a loss with exchangeLoss().");
+        }
+        $this->exchangeResults[] = [$currency, -$baseAmount];
 
         return $this;
     }
@@ -137,7 +144,10 @@ final class EntryDraft
     public function exchangeLoss(string $currency, int $baseAmount): self
     {
         self::currency($currency);
-        $this->exchangeResults[] = [$currency, $this->positive($baseAmount, 'baseAmount')];
+        if ($baseAmount <= 0) {
+            throw new InvalidArgumentException("exchangeLoss() takes a positive base amount (got {$baseAmount}); record a gain with exchangeGain().");
+        }
+        $this->exchangeResults[] = [$currency, $baseAmount];
 
         return $this;
     }
@@ -275,13 +285,11 @@ final class EntryDraft
         return $this;
     }
 
-    private function positive(int $amount, string $name): int
+    private function positive(int $amount, string $name): void
     {
         if ($amount <= 0) {
             throw new InvalidArgumentException("{$name} must be a positive integer in minor units (got {$amount}); increase() and decrease() set the direction.");
         }
-
-        return $amount;
     }
 
     private static function purpose(string|BackedEnum $purpose): string

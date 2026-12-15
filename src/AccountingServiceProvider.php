@@ -6,9 +6,6 @@ use Illuminate\Support\ServiceProvider;
 use Jd1378\Accounting\Closing\PeriodEnd;
 use Jd1378\Accounting\Console\VerifyCommand;
 use Jd1378\Accounting\Currencies\CurrencyBook;
-use Jd1378\Accounting\Periods\JalaliMonthlyCalendar;
-use Jd1378\Accounting\Periods\MonthlyCalendar;
-use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Reports\Balances;
@@ -20,17 +17,6 @@ class AccountingServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/accounting.php', 'accounting');
 
-        $this->app->singleton(PeriodCalendar::class, function ($app) {
-            $class = config('accounting.calendar', MonthlyCalendar::class);
-
-            $startMonth = (int) config('accounting.fiscal_year_start_month', 1);
-
-            return match ($class) {
-                MonthlyCalendar::class => new MonthlyCalendar($startMonth),
-                JalaliMonthlyCalendar::class => new JalaliMonthlyCalendar($startMonth),
-                default => $app->make($class),
-            };
-        });
         $this->app->singleton(CurrencyBook::class);
         $this->app->singleton(PeriodEnd::class);
         $this->app->singleton(PeriodManager::class);

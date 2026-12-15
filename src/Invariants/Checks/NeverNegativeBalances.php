@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Invariants\Checks;
 
+use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
@@ -31,14 +32,15 @@ final class NeverNegativeBalances implements Invariant
         $today = $ledger->today()->toDateString();
 
         // Natural units (up = positive), with every row up to today in today's bucket.
+        $debitNormal = array_values(array_map(fn (AccountType $t) => $t->value, array_filter(AccountType::cases(), fn (AccountType $t) => $t->isDebitNormal())));
         $rows = $db->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('a.ledger_id', $ledger->getKey())
             ->where('a.never_negative', true)
             ->selectRaw('s.account_id, a.code, s.currency, s.party_type, s.party_id, '
                 .'case when s.entry_date < ? then ? else s.entry_date end as d, '
-                ."s.amount * (case when a.type in ('asset', 'expense') then 1 else -1 end) * (case when a.contra then -1 else 1 end) as units",
-                [$today, $today]);
+                .'s.amount * (case when a.type in ('.implode(', ', array_fill(0, count($debitNormal), '?')).') then 1 else -1 end) * (case when a.contra then -1 else 1 end) as units',
+                [$today, $today, ...$debitNormal]);
         $running = $db->query()->fromSub($rows, 'r')
             ->groupBy('account_id', 'code', 'currency', 'party_type', 'party_id', 'd')
             ->selectRaw('account_id, code, currency, party_type, party_id, '

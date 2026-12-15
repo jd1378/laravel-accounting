@@ -22,14 +22,14 @@ use Illuminate\Support\Facades\DB;
  *
  * Escape hatch, for erasing one whole ledger: inside a transaction,
  * `SELECT set_config('accounting.purge_ledger', '<ledger id>', true)` allows
- * DELETE (never UPDATE) of that ledger's rows, and refuses INSERT of its
- * entries, transfers, accounts, periods and certificate rows for the rest of
- * the transaction. At commit, every entry, transfer, account, closed or
- * soft-closed period and counter deleted that way must have taken its ledger
- * with it, and a closed period that stays must still hold a certificate equal
- * to what its entries sum to (whatever the flag says by then): the flag erases
- * a whole ledger, never single rows. Any SQL session can set it: the real
- * control is that only the application role can write these tables.
+ * DELETE (never UPDATE) of that ledger's rows. The guarantee is checked at
+ * commit: every entry, transfer, account, counter and period with a close
+ * history deleted that way must have taken its ledger with it, and a closed
+ * period that stays must still hold a certificate equal to what its entries
+ * sum to (whatever the flag says by then): the flag erases a whole ledger,
+ * never single rows. Inserts of that ledger's rows are refused while the flag
+ * is set, which only makes a misuse fail earlier. Any SQL session can set it:
+ * the real control is that only the application role can write these tables.
  *
  * The functions run with search_path = pg_catalog, <schema>, pg_temp, so a
  * table or function of another schema, or a temporary one, cannot stand in
@@ -232,10 +232,6 @@ BEGIN
   IF p.ledger_id IS DISTINCT FROM NEW.ledger_id THEN
     RAISE EXCEPTION 'accounting: period % does not belong to ledger %', NEW.period_id, NEW.ledger_id;
   END IF;
-  IF NEW.reverses_entry_id IS NOT NULL
-     AND (SELECT ledger_id FROM accounting_entries WHERE id = NEW.reverses_entry_id) IS DISTINCT FROM NEW.ledger_id THEN
-    RAISE EXCEPTION 'accounting: entry % reverses an entry of another ledger', NEW.id;
-  END IF;
   IF NEW.entry_date < p.starts_on OR NEW.entry_date >= p.ends_before THEN
     RAISE EXCEPTION 'accounting: entry date % is outside its period [%, %)', NEW.entry_date, p.starts_on, p.ends_before;
   END IF;
@@ -367,10 +363,17 @@ BEGIN
        AND current_setting('transaction_isolation') <> 'read committed' THEN
       RAISE EXCEPTION 'accounting: change account %''s posting rules under READ COMMITTED', OLD.code;
     END IF;
-    IF (NEW.is_postable, NEW.parties, NEW.fixed_currency, NEW.contra, NEW.never_negative)
-         IS DISTINCT FROM (OLD.is_postable, OLD.parties, OLD.fixed_currency, OLD.contra, OLD.never_negative)
+    -- Turning never_negative on only guards postings from now on, so it is
+    -- allowed after use; turning it off is not.
+    IF ((NEW.is_postable, NEW.parties, NEW.fixed_currency, NEW.contra)
+          IS DISTINCT FROM (OLD.is_postable, OLD.parties, OLD.fixed_currency, OLD.contra)
+        OR (OLD.never_negative AND NOT NEW.never_negative))
        AND EXISTS (SELECT 1 FROM accounting_transfers WHERE debit_account_id = OLD.id OR credit_account_id = OLD.id) THEN
       RAISE EXCEPTION 'accounting: account % has transfers; its posting rules are fixed', OLD.id;
+    END IF;
+    IF NEW.never_negative AND NOT OLD.never_negative
+       AND EXISTS (SELECT 1 FROM accounting_ledgers WHERE id = OLD.ledger_id AND exchange_account = OLD.code) THEN
+      RAISE EXCEPTION 'accounting: account % is its ledger''s exchange account, which is never never_negative', OLD.code;
     END IF;
     -- The row is locked before this runs, and a child insert share-locks
     -- its parent: a concurrent child is seen here, or sees this change.
@@ -421,19 +424,42 @@ CREATE TRIGGER accounting_accounts_guard BEFORE INSERT OR UPDATE OR DELETE ON ac
   FOR EACH ROW EXECUTE FUNCTION accounting_accounts_guard();
 
 -- ---- Ledgers -------------------------------------------------------------
+-- The settings that give the ledger's rows their meaning (see Ledger::booted).
 CREATE OR REPLACE FUNCTION accounting_ledgers_guard() RETURNS trigger AS $$
 BEGIN
+  IF (NEW.base_currency, NEW.timezone, NEW.starts_on, NEW.calendar, NEW.fiscal_year_start_month, NEW.exchange_account)
+       IS NOT DISTINCT FROM (OLD.base_currency, OLD.timezone, OLD.starts_on, OLD.calendar, OLD.fiscal_year_start_month, OLD.exchange_account) THEN
+    RETURN NEW;
+  END IF;
   -- As for accounts: a posting only share-locks the ledger, so only a fresh
   -- snapshot sees an entry committed meanwhile.
-  IF (NEW.base_currency, NEW.timezone, NEW.starts_on)
-       IS DISTINCT FROM (OLD.base_currency, OLD.timezone, OLD.starts_on)
-     AND current_setting('transaction_isolation') <> 'read committed' THEN
-    RAISE EXCEPTION 'accounting: change a ledger''s base currency, timezone or start date under READ COMMITTED';
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'accounting: change a ledger''s settings under READ COMMITTED';
   END IF;
-  IF (NEW.base_currency, NEW.timezone, NEW.starts_on)
-       IS DISTINCT FROM (OLD.base_currency, OLD.timezone, OLD.starts_on)
+  IF (NEW.base_currency, NEW.timezone) IS DISTINCT FROM (OLD.base_currency, OLD.timezone)
      AND EXISTS (SELECT 1 FROM accounting_entries WHERE ledger_id = OLD.id) THEN
-    RAISE EXCEPTION 'accounting: a ledger with entries keeps its base currency, timezone and start date';
+    RAISE EXCEPTION 'accounting: a ledger with entries keeps its base currency and timezone';
+  END IF;
+  IF NEW.starts_on <> OLD.starts_on AND (
+       EXISTS (SELECT 1 FROM accounting_periods WHERE ledger_id = OLD.id AND status = 'closed')
+       OR EXISTS (SELECT 1 FROM accounting_entries WHERE ledger_id = OLD.id AND entry_date < NEW.starts_on)) THEN
+    RAISE EXCEPTION 'accounting: the books start moves only while no period is hard-closed, and never past an entry';
+  END IF;
+  IF (NEW.calendar, NEW.fiscal_year_start_month) IS DISTINCT FROM (OLD.calendar, OLD.fiscal_year_start_month)
+     AND EXISTS (SELECT 1 FROM accounting_periods WHERE ledger_id = OLD.id) THEN
+    RAISE EXCEPTION 'accounting: a ledger with periods keeps its calendar and fiscal year start';
+  END IF;
+  IF NEW.exchange_account IS DISTINCT FROM OLD.exchange_account AND EXISTS (
+       SELECT 1 FROM accounting_accounts a
+        WHERE a.ledger_id = OLD.id AND a.code = OLD.exchange_account
+          AND EXISTS (SELECT 1 FROM accounting_transfers t WHERE t.debit_account_id = a.id OR t.credit_account_id = a.id)) THEN
+    RAISE EXCEPTION 'accounting: the exchange account % has transfers; it stays the exchange account', OLD.exchange_account;
+  END IF;
+  IF NEW.exchange_account IS DISTINCT FROM OLD.exchange_account AND EXISTS (
+       SELECT 1 FROM accounting_accounts a
+        WHERE a.ledger_id = OLD.id AND a.code = NEW.exchange_account
+          AND EXISTS (SELECT 1 FROM accounting_transfers t WHERE t.debit_account_id = a.id OR t.credit_account_id = a.id)) THEN
+    RAISE EXCEPTION 'accounting: account % has transfers; only an unused account becomes the exchange account', NEW.exchange_account;
   END IF;
   RETURN NEW;
 END
@@ -486,7 +512,10 @@ BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
       RAISE EXCEPTION 'accounting: create period % under READ COMMITTED (or ahead of time with preparePeriods())', NEW.key;
     END IF;
-    PERFORM pg_advisory_xact_lock(hashtext('accounting_periods:' || NEW.ledger_id));
+    -- The two-key form keeps this lock apart from single-key advisory locks
+    -- an application takes. Every path that creates a period holds the
+    -- ledger row lock first, so this comes after it in the lock order.
+    PERFORM pg_advisory_xact_lock(hashtext('accounting_periods'), hashtext(NEW.ledger_id::text));
     IF EXISTS (
       SELECT 1 FROM accounting_periods
       WHERE ledger_id = NEW.ledger_id AND key <> NEW.key
@@ -600,18 +629,13 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER accounting_period_balances_insert_guard BEFORE INSERT ON accounting_period_balances
   FOR EACH ROW EXECUTE FUNCTION accounting_period_balances_insert_guard();
 
+-- Every function above, found rather than listed, so none is left out.
 DO $$
 DECLARE
-  f text;
+  f regprocedure;
 BEGIN
-  FOREACH f IN ARRAY ARRAY[
-    'accounting_purging(text)', 'accounting_refuse_change()', 'accounting_refuse_truncate()',
-    'accounting_sequences_guard()', 'accounting_purge_complete()', 'accounting_entries_insert_guard()',
-    'accounting_transfer_side_ok(bpchar, bpchar, text, text, text)', 'accounting_transfers_insert_guard()',
-    'accounting_entry_complete()', 'accounting_accounts_guard()', 'accounting_ledgers_guard()',
-    'accounting_currencies_guard()', 'accounting_periods_guard()', 'accounting_period_balances_insert_guard()',
-    'accounting_certificate_matches(bpchar)'
-  ] LOOP
+  FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = current_schema() AND p.proname LIKE 'accounting\_%' LOOP
     EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
   END LOOP;
 END

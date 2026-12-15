@@ -16,7 +16,7 @@ class ReversalTest extends TestCase
             EntryDraft::forRef('test_invoice', 'INV-1', 'issue', '2026-03-10', 'Invoice')
                 ->increase('1200', 11_000, $this->customer)->increase('4000', 10_000)->increase('2300', 1_000));
 
-        $reversal = $this->accounting->reverse($original, 'wrong customer');
+        $reversal = $this->accounting->reverse($this->ledger, $original, 'wrong customer');
 
         $this->assertSame($original->getKey(), $reversal->reverses_entry_id);
         $this->assertTrue($reversal->is_reversal);
@@ -36,8 +36,8 @@ class ReversalTest extends TestCase
     {
         $original = $this->accounting->post($this->ledger, $this->sale('S1'));
 
-        $a = $this->accounting->reverse($original, 'typo');
-        $b = $this->accounting->reverse($original->fresh(), 'typo again');
+        $a = $this->accounting->reverse($this->ledger, $original, 'typo');
+        $b = $this->accounting->reverse($this->ledger, $original->fresh(), 'typo again');
 
         $this->assertSame($a->getKey(), $b->getKey());
         $this->assertSame(2, $this->entryCount());
@@ -45,16 +45,16 @@ class ReversalTest extends TestCase
 
     public function test_a_reversal_cannot_be_reversed(): void
     {
-        $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
+        $reversal = $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
 
         $this->expectException(CannotReverse::class);
-        $this->accounting->reverse($reversal, 'undo the undo');
+        $this->accounting->reverse($this->ledger, $reversal, 'undo the undo');
     }
 
     public function test_a_reversal_needs_a_reason(): void
     {
         $this->expectException(CannotReverse::class);
-        $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), '  ');
+        $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S1')), '  ');
     }
 
     public function test_an_archived_account_can_still_be_reversed(): void
@@ -62,7 +62,7 @@ class ReversalTest extends TestCase
         $original = $this->accounting->post($this->ledger, $this->expense('rent', 300));
         $this->ledger->account('5000')->update(['archived_at' => now()]);
 
-        $this->accounting->reverse($original, 'duplicate bill');
+        $this->accounting->reverse($this->ledger, $original, 'duplicate bill');
 
         $this->assertSame(0, $this->bal('5000'));
     }
@@ -72,7 +72,7 @@ class ReversalTest extends TestCase
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
-        $this->assertSame('2026-03-15', $this->accounting->reverse($original, 'late find')->entry_date->toDateString());
+        $this->assertSame('2026-03-15', $this->accounting->reverse($this->ledger, $original, 'late find')->entry_date->toDateString());
     }
 
     public function test_today_is_the_ledgers_day_not_utc(): void
@@ -89,15 +89,15 @@ class ReversalTest extends TestCase
         $this->accounting->hardClosePeriod($tehran, '2026-01');
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
 
-        $this->assertSame('2026-03-15', $this->accounting->reverse($there, 'late find')->entry_date->toDateString());
-        $this->assertSame('2026-03-14', $this->accounting->reverse($here, 'late find')->entry_date->toDateString());
+        $this->assertSame('2026-03-15', $this->accounting->reverse($tehran, $there, 'late find')->entry_date->toDateString());
+        $this->assertSame('2026-03-14', $this->accounting->reverse($this->ledger, $here, 'late find')->entry_date->toDateString());
     }
 
     public function test_reversal_works_with_an_enforced_morph_map(): void
     {
         Relation::enforceMorphMap([]);
         try {
-            $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
+            $reversal = $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
             $this->assertSame('accounting_entry', $reversal->source_type);
         } finally {
             Relation::requireMorphMap(false);
@@ -110,7 +110,7 @@ class ReversalTest extends TestCase
 
         foreach (['2099-01-01' => InvalidEntry::class, '2026-02-30' => \InvalidArgumentException::class, 'not-a-date' => \InvalidArgumentException::class] as $date => $error) {
             try {
-                $this->accounting->reverse($original, 'typo', null, $date);
+                $this->accounting->reverse($this->ledger, $original, 'typo', null, $date);
                 $this->fail("reversal dated {$date} accepted");
             } catch (\Throwable $e) {
                 $this->assertInstanceOf($error, $e, $date);
@@ -124,7 +124,7 @@ class ReversalTest extends TestCase
         $original = $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->expectException(CannotReverse::class);
-        $this->accounting->reverse($original, str_repeat('x', 490));
+        $this->accounting->reverse($this->ledger, $original, str_repeat('x', 490));
     }
 
     public function test_a_lowered_line_cap_does_not_block_a_reversal(): void
@@ -132,7 +132,7 @@ class ReversalTest extends TestCase
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 50_000_000_000));
         config(['accounting.posting.max_line_amount' => 1_000_000_000]);
 
-        $this->accounting->reverse($original, 'wrong amount');
+        $this->accounting->reverse($this->ledger, $original, 'wrong amount');
 
         $this->assertSame(0, $this->bal('1100'));
     }
@@ -140,22 +140,22 @@ class ReversalTest extends TestCase
     public function test_a_second_reversal_with_another_date_is_refused(): void
     {
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
-        $first = $this->accounting->reverse($original, 'typo');
+        $first = $this->accounting->reverse($this->ledger, $original, 'typo');
 
         // Same date (or none): the same reversal.
-        $this->assertSame($first->getKey(), $this->accounting->reverse($original, 'typo', date: '2026-03-10')->getKey());
-        $this->assertSame($first->getKey(), $this->accounting->reverse($original, 'typo')->getKey());
+        $this->assertSame($first->getKey(), $this->accounting->reverse($this->ledger, $original, 'typo', date: '2026-03-10')->getKey());
+        $this->assertSame($first->getKey(), $this->accounting->reverse($this->ledger, $original, 'typo')->getKey());
 
         $this->expectException(CannotReverse::class);
         $this->expectExceptionMessage('already reversed by '.$first->getKey().' on 2026-03-10');
-        $this->accounting->reverse($original, 'late fix', date: '2026-03-14');
+        $this->accounting->reverse($this->ledger, $original, 'late fix', date: '2026-03-14');
     }
 
     public function test_an_unsaved_entry_is_refused_as_an_invalid_argument(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('Reverse a saved entry.');
-        $this->accounting->reverse(new \Jd1378\Accounting\Models\Entry(), 'typo');
+        $this->expectExceptionMessage('Reverse a saved entry of a saved ledger.');
+        $this->accounting->reverse($this->ledger, new \Jd1378\Accounting\Models\Entry(), 'typo');
     }
 
     public function test_an_actor_too_long_for_its_columns_is_refused_before_writing(): void
@@ -176,7 +176,7 @@ class ReversalTest extends TestCase
         $actor->exists = true;
 
         foreach ([
-            'reverse' => fn () => $this->accounting->reverse($sale, 'typo', $actor),
+            'reverse' => fn () => $this->accounting->reverse($this->ledger, $sale, 'typo', $actor),
             'softClosePeriod' => fn () => $this->accounting->softClosePeriod($this->ledger, '2026-01', $actor),
             'reopenPeriod' => fn () => $this->accounting->reopenPeriod($this->ledger, '2026-01', $actor),
             'hardClosePeriod' => fn () => $this->accounting->hardClosePeriod($this->ledger, '2026-01', $actor),
@@ -202,7 +202,7 @@ class ReversalTest extends TestCase
         // A statement or admin view loaded only part of the entry's transfers.
         $partial = \Jd1378\Accounting\Models\Entry::query()->with(['transfers' => fn ($q) => $q->where('seq', 1)])->find($original->getKey());
         $partial->is_reversal = true; // a stale in-memory attribute is ignored too
-        $reversal = $this->accounting->reverse($partial, 'wrong customer');
+        $reversal = $this->accounting->reverse($this->ledger, $partial, 'wrong customer');
 
         $this->assertSame(2, $reversal->transfer_count);
         $this->assertSame([0, 0, 0], [$this->bal('1200'), $this->bal('4000'), $this->bal('2300')]);
@@ -214,13 +214,13 @@ class ReversalTest extends TestCase
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
 
         try {
-            $this->accounting->reverse($original, 'typo', date: '2026-03-01');
+            $this->accounting->reverse($this->ledger, $original, 'typo', date: '2026-03-01');
             $this->fail('reversed an event before it happened');
         } catch (CannotReverse $e) {
             $this->assertStringContainsString('on or after its original (2026-03-10)', $e->getMessage());
         }
         $this->assertSame(1, $this->entryCount());
-        $this->assertSame('2026-03-10', $this->accounting->reverse($original, 'typo', date: '2026-03-10')->entry_date->toDateString());
+        $this->assertSame('2026-03-10', $this->accounting->reverse($this->ledger, $original, 'typo', date: '2026-03-10')->entry_date->toDateString());
     }
 
     public function test_a_raw_reversal_dated_before_its_original_is_reported(): void
@@ -250,6 +250,43 @@ class ReversalTest extends TestCase
         $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
 
         $this->expectException(\InvalidArgumentException::class);
-        $this->accounting->reverse($entry, "bad \xC3\x28 reason");
+        $this->accounting->reverse($this->ledger, $entry, "bad \xC3\x28 reason");
+    }
+
+    public function test_an_entry_of_another_ledger_is_not_reversed_through_this_one(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
+        $this->accounting->seedChart($other, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $theirs = $this->accounting->post($other, $this->sale('S1'));
+
+        // An id from a request, looked up without a tenant filter.
+        try {
+            $this->accounting->reverse($this->ledger, \Jd1378\Accounting\Models\Entry::query()->findOrFail($theirs->getKey()), 'crafted id');
+            $this->fail("reversed another ledger's entry");
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('is not an entry of ledger', $e->getMessage());
+        }
+        $this->assertSame(1, $this->entryCount());
+    }
+
+    public function test_the_database_refuses_a_reversal_of_another_ledgers_entry(): void
+    {
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
+        $this->accounting->seedChart($other, [
+            ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
+        ]);
+        $theirs = $this->accounting->post($other, $this->sale('S1'));
+        $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-03');
+
+        // The reversal foreign key carries the ledger, on every driver.
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        \Illuminate\Support\Facades\DB::table('accounting_entries')->insert([
+            'id' => strtolower((string) \Illuminate\Support\Str::ulid()), 'ledger_id' => $this->ledger->getKey(), 'period_id' => $period->getKey(),
+            'entry_date' => '2026-03-10', 'description' => 'forged', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
+            'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'reverses_entry_id' => $theirs->getKey(),
+            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => '2026-03-15 10:00:00',
+        ]);
     }
 }

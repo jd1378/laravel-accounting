@@ -9,6 +9,22 @@ use Throwable;
 
 final class InvariantChecker
 {
+    /**
+     * Always run, whatever the config says: a published config that copied
+     * an older list must not silently drop a check added since.
+     */
+    public const BUILT_IN = [
+        Checks\EntriesAreWellFormed::class,
+        Checks\LedgerBalances::class,
+        Checks\TransfersMatchTheirAccounts::class,
+        Checks\EntriesWithinTheirPeriod::class,
+        Checks\ReversalsMirrorOriginals::class,
+        Checks\ClosedPeriodsUnchanged::class,
+        Checks\NumbersAreGapless::class,
+        Checks\NeverNegativeBalances::class,
+        Checks\EmptyHoldingsCarryNoValue::class,
+    ];
+
     public function __construct(private readonly Container $container)
     {
     }
@@ -30,7 +46,7 @@ final class InvariantChecker
     private function checkLedger(Ledger $ledger): array
     {
         $breaches = [];
-        foreach ((array) config('accounting.invariants', []) as $class) {
+        foreach (array_unique([...self::BUILT_IN, ...(array) config('accounting.invariants', [])]) as $class) {
             $name = (string) $class;
             try {
                 /** @var Invariant $invariant */
@@ -55,7 +71,8 @@ final class InvariantChecker
      * One ledger's checks read one snapshot, so a posting that commits
      * meanwhile cannot make two reads disagree (e.g. a counter and its
      * entries). Outside a caller's transaction only (inside one, the
-     * caller's isolation applies); SQLite writers are serialized anyway.
+     * caller's isolation applies). On SQLite each check runs in its own
+     * transaction (checkLedger()), which reads one snapshot of the database.
      *
      * @param  callable(): list<Breach>  $work
      * @return list<Breach>

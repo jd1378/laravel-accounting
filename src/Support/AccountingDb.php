@@ -18,7 +18,9 @@ final class AccountingDb
      * Some reads happen after waiting for a lock: a close reads balances
      * after the ledger lock, a never-negative check after the balance lock.
      * Under REPEATABLE READ the snapshot can predate the wait and miss rows
-     * that committed meanwhile, without any error: refuse instead.
+     * that committed meanwhile, without any error: refuse instead. On MySQL
+     * the check is best effort: it reads the session's level, which a
+     * one-shot SET TRANSACTION may leave unchanged.
      *
      * @param  list<string>  $drivers  where the check applies
      */
@@ -30,8 +32,9 @@ final class AccountingDb
         }
         $level = self::isolationLevel();
         if ($level !== null && $level !== 'read committed') {
-            throw new LogicException("{$what} must run under READ COMMITTED (got {$level}). "
-                .'MySQL and MariaDB default to REPEATABLE READ: set transaction_isolation = READ-COMMITTED on the accounting connection.');
+            throw new LogicException("{$what} must run under READ COMMITTED (got {$level}). ".($db->getDriverName() === 'pgsql'
+                ? 'An outer transaction or SET TRANSACTION chose another level: open the transaction with the default level.'
+                : "MySQL and MariaDB default to REPEATABLE READ: set 'isolation_level' => 'READ COMMITTED' on the accounting connection."));
         }
     }
 

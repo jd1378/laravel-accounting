@@ -2,17 +2,20 @@
 
 namespace Jd1378\Accounting\Invariants\Checks;
 
+use Jd1378\Accounting\Holds;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
  * A reversal is the exact mirror of its original, transfer by transfer (each
  * with its sides swapped: same accounts, parties, currency, amounts and
- * kind), is dated on or after it, and is never itself reversed. An entry is
- * flagged a reversal exactly when it names what it reverses (the CHECK that
- * SQLite lacks).
+ * kind), is dated on or after it, and is never itself reversed. Year-end
+ * closes and hold entries are never reversed either (Poster::reverse()
+ * refuses them). An entry is flagged a reversal exactly when it names what
+ * it reverses (the CHECK that SQLite lacks).
  */
 final class ReversalsMirrorOriginals implements Invariant
 {
@@ -43,6 +46,14 @@ final class ReversalsMirrorOriginals implements Invariant
             ->limit(Breach::LIST_LIMIT + 1)
             ->pluck('r.id');
         yield from $this->list($ledger, $chained, 'reverses a reversal', 'reversals of reversals');
+
+        $final = $db->table('accounting_entries as r')
+            ->join('accounting_entries as o', 'o.id', '=', 'r.reverses_entry_id')
+            ->where('r.ledger_id', $ledger->getKey())
+            ->where(fn ($q) => $q->where('o.source_type', Poster::FISCAL_YEAR_SOURCE)->orWhereIn('o.purpose', [Holds::PLACE, Holds::END]))
+            ->limit(Breach::LIST_LIMIT + 1)
+            ->pluck('r.id');
+        yield from $this->list($ledger, $final, 'reverses a year-end close or a hold entry, which are never reversed', 'reversals of year-end closes or hold entries');
 
         $foreign = $db->table('accounting_entries as r')
             ->leftJoin('accounting_entries as o', fn ($j) => $j->on('o.id', '=', 'r.reverses_entry_id')->on('o.ledger_id', '=', 'r.ledger_id'))

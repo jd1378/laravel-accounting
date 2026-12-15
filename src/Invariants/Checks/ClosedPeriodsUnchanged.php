@@ -9,8 +9,6 @@ use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
 use Jd1378\Accounting\Periods\PeriodCertificate;
 use Jd1378\Accounting\Periods\PeriodManager;
-use Jd1378\Accounting\Support\AccountingDb;
-use Jd1378\Accounting\Support\Ints;
 
 /**
  * A closed period still holds what its close certified: the same entry
@@ -64,13 +62,8 @@ final class ClosedPeriodsUnchanged implements Invariant
                 ]);
             }
 
-            // One period at a time, as plain rows: a ledger with many parties
-            // never holds every period's certificate in memory at once.
-            $stored = [];
-            foreach (AccountingDb::connection()->table('accounting_period_balances')->where('period_id', $period->getKey())->cursor() as $b) {
-                $stored["{$b->account_id}|{$b->currency}|{$b->party_key}"] = [Ints::fromDb($b->net_amount), Ints::fromDb($b->base_debit), Ints::fromDb($b->base_credit)];
-            }
-            if (PeriodCertificate::of($stored, $live->entryCount)->checksum !== $live->checksum) {
+            // Streamed and hashed like the live totals: never held in memory.
+            if (PeriodCertificate::of(PeriodManager::storedTotals($period)->cursor(), $live->entryCount)->checksum !== $live->checksum) {
                 yield new Breach($this->name(), $ledger->getKey(), "stored totals of period {$period->key} disagree with its lines", [
                     'period' => $period->key,
                 ]);

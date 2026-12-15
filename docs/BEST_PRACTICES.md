@@ -65,9 +65,9 @@ This is the model of TigerBeetle (its "linked transfers" are the entry) and of t
 
 **Write lines, store transfers.** People think of an invoice as lines: receivable up 110, sales up 100, tax up 10. Make that the only way to write: each line says an account goes **up** or **down** by an amount; the ledger knows each account's type, decides debit or credit, checks the lines balance, and pairs them into transfers (receivable ← sales 100, receivable ← tax 10). Nobody types "debit" or "credit", and nobody chooses pairs. One way to write means one way to get it wrong, and the error message can show the journal it would have produced.
 
-Pair deterministically: sort lines by (account, currency, party), then match debits to credits in that order. The same lines then always give the same transfers, whatever order they were written in, so replays and reversals compare cleanly. **The pairing carries no meaning.** "Receivable ← sales 100" does not say the tax was not part of the sale; reports that need the other side of a line (statements, audit trails) read the counter-accounts from the whole **entry**, never from the pairing.
+Pair deterministically: per currency, sort the lines by a key of their own content (side, account, party, amounts, memo), then match debits to credits in that order. The same lines then always give the same transfers, whatever order they were written in, so replays and reversals compare cleanly. **The pairing carries no meaning.** "Receivable ← sales 100" does not say the tax was not part of the sale, and one written line may be stored over several transfers. Reports that need a line or the other side of one (statements, audit trails, reconciliation) sum the sides per entry, account, party and currency, and read the counter-accounts from the whole **entry**, never from a transfer's pairing.
 
-In the rest of this guide a **line** means one account's side of the journal: one side of a transfer (a row of the signed view, section 2.3), or one row in the header + lines model. Every rule holds in both.
+In the rest of this guide a **line** means one account's side of the journal: the sides of an entry summed per account, party and currency (section 2.3), or one row in the header + lines model. Every rule holds in both. Nothing outside the ledger should key on a transfer's id or sequence number: they identify a pairing, not a line.
 
 ### 2.2 Header + signed lines, and why we did not choose it
 
@@ -77,10 +77,12 @@ The textbook ERP model stores one row per line with a signed amount and checks `
 |---|---|---|
 | Unbalanced entry possible in storage? | Only until commit; a deferred check (PostgreSQL) or software (MySQL) refuses it | No: every row balances |
 | Guarantee on MySQL / SQLite | Software only | Row CHECKs on MySQL; on SQLite (no CHECKs on an existing table) the invariant checker reports the same rules |
-| Rows per compound entry | One per line | One per line minus one (or fewer) |
+| Rows per compound entry | One per line | About one per line, more where lines of one currency carry different rates, plus the generated exchange rows (a plain exchange of two lines: 2) |
 | "Which accounts were on the other side?" | Read the entry | Read the entry (not the pairing) |
 | Multi-currency | Line carries currency, amount, base amount | Same, per transfer |
 | Balance query | `SUM(amount)` | `SUM` over a two-sided view (debit side +, credit side −) |
+
+The extra rows are the price of exact lines without multiplication: where lines of one currency carry different rates, the pairing stores a row that moves units at base 0 next to a row that moves only base value. Each is harmless in a sum and meaningless alone.
 
 What the transfer model does **not** buy: it does not stop a wrong account, a wrong amount, a double posting or a missing row. Those need the same idempotency key, account rules and invariant checks either way (sections 7 and 10). The real gain is narrower and still worth having: an unbalanced row cannot be stored by any writer, on any database with these CHECKs, at any isolation level, and you need no deferred trigger to get there.
 
@@ -88,7 +90,7 @@ The completeness of an entry ("all its transfers are there") still needs one che
 
 ### 2.3 Unsigned amounts, signed views
 
-Store `amount` (and `base_amount`) **unsigned** on the transfer; the side is in the column name. Read through a view that unfolds each transfer into two signed rows: the debit side `+amount`, the credit side `-amount`, each with its account, party, memo and the counter-account. Then:
+Store `amount` (and `base_amount`) **unsigned** on the transfer; the side is in the column name. Read through a view that unfolds each transfer into two signed rows: the debit side `+amount`, the credit side `-amount`, each with its account, party and memo. Leave the pairing partner out of the view: a column that names it invites reports that depend on the pairing. Then:
 
 - a balance is `SUM(amount)` over the view for one account;
 - presentation converts to a *natural* balance (positive when an account holds what its type normally holds; reversed for contra accounts);
@@ -113,7 +115,9 @@ What you MUST NOT do is store a positive amount plus a free-text "side" without 
 
 ### 2.5 Dimensions
 
-Analytic dimensions (cost centre, branch, project, sales channel) SHOULD be **columns or a dimension table on the transfer side** (or on the entry, when they apply to all of it), not new accounts. Multiplying accounts by dimensions ("Sales - Branch A - Delivery") explodes the chart and makes cross-cutting reports impossible. The studied system put a sales channel id on the row, which is the right instinct.
+Analytic dimensions (cost centre, branch, project, sales channel) SHOULD be **columns or a dimension table**, not new accounts. Multiplying accounts by dimensions ("Sales - Branch A - Delivery") explodes the chart and makes cross-cutting reports impossible. The studied system put a sales channel id on the row, which is the right instinct.
+
+In a transfer model a per-line dimension must be part of the line the ledger pairs on, like the party, or the pairing scrambles it across transfers; it shapes immutable rows, so it belongs in the core schema from the start. A dimension of the whole entry is simpler: keep it in a table of your own keyed by the entry id and written in the same transaction, or in the entry's metadata with an expression index. The companion package has no per-line dimension beyond the party.
 
 ---
 
@@ -123,7 +127,7 @@ Analytic dimensions (cost centre, branch, project, sales channel) SHOULD be **co
 
 Exactly five types: **asset, liability, equity, revenue, expense**. Normal side: assets and expenses are debit-normal; liabilities, equity and revenue are credit-normal. Decide direction in **one exhaustive function** (a `match`/`switch` with no default). A sixth type then becomes a compile or runtime error, not a silently wrong sign.
 
-Contra accounts (sales returns, accumulated depreciation, allowance for doubtful debts) keep their parent's type and simply carry the opposite balance. Do not invent "contra" types; an `is_contra` display flag is enough.
+Contra accounts (sales returns, accumulated depreciation, allowance for doubtful debts) keep their parent's type and carry the opposite balance. Do not invent "contra" types; mark them with an `is_contra` flag. Where lines say "up" and "down" (section 2.1), the flag decides the side: a contra account goes up on the side opposite its type, its natural balance is reported with that sign, and a never-negative limit reads it that way. So the flag is a posting rule, frozen once the account is used, not a display setting. It does not link the account to the one it offsets: to net an asset against its accumulated depreciation, sum the debit-positive totals of both (never their natural balances, whose signs differ).
 
 Five types are enough for the books to balance, but not for statements. Add a **subtype** (current vs non-current asset and liability, cash and cash equivalents, cost of sales vs operating expense, other income) and a **cash-flow category** (operating, investing, financing). Without them you cannot produce a classified balance sheet or a cash-flow statement.
 
@@ -131,7 +135,7 @@ Five types are enough for the books to balance, but not for statements. Add a **
 
 - `(ledger_id, code)` MUST be unique. Code, type and ledger MUST be immutable once created (DB trigger). Renaming is fine; re-typing an account with history rewrites every report that ever included it.
 - Reserve code ranges by type (1xxx assets, 2xxx liabilities...). A raw SQL dump is then readable without joins, and the same code means the same thing in every environment and tenant.
-- Accounts the code posts to automatically (cash, receivables, VAT payable, COGS) SHOULD carry a stable **system code** that the posting rules look up, separate from the user-editable display code. The user can rename "Cash" to "Petty cash" without breaking the POS posting.
+- Accounts the code posts to automatically (cash, receivables, VAT payable, COGS) SHOULD carry a stable **system code** that the posting rules look up, separate from what users edit. The user can rename "Cash" to "Petty cash" without breaking the POS posting. In the companion package the code is that stable key (immutable) and the name is the editable label.
 - Never delete an account with lines (FK `RESTRICT`). **Archive** it: new postings are refused, but reversals of old entries are still allowed (otherwise archiving blocks corrections), and so are the entries that restate balances already there (revaluation, the year-end close). Archive an account once its balance is zero, so nothing is left for those to restate. The rule is the application's: the database does not refuse rows on an archived account, because those system entries must still write them.
 
 ### 3.3 Group, posting and control accounts
@@ -145,7 +149,7 @@ Marking control accounts "not postable, balance derived from a separate subledge
 
 ### 3.4 Seeding
 
-Seed the chart from **one declarative list** and make seeding idempotent (`insert ... on conflict do nothing`). A test SHOULD assert that the list in code and the rows in the database never drift. The studied system had such a test, and it is cheap insurance.
+Seed the chart from **one declarative list** and make seeding idempotent (`insert ... on conflict do nothing`). Refuse a list entry with an unknown key or a non-boolean flag (a typo must not create a wallet without its never-negative rule), and refuse one whose posting rules differ from the existing account: silently keeping the old rules hides the drift. A test SHOULD assert that the list in code and the rows in the database never drift. The studied system had such a test, and it is cheap insurance.
 
 ---
 
@@ -156,8 +160,8 @@ Seed the chart from **one declarative list** and make seeding idempotent (`inser
 - Store amounts as **integers in the currency's minor unit** (`BIGINT`): cents for USD, rials for IRR. MUST NOT use floats, at any layer, including JSON payloads.
 - Store the **statutory** unit. Where everyday prices use a different unit from the legal one (a colloquial unit worth 10 legal units, or an old unit kept after a redenomination), statutory books, tax returns and e-invoices use the legal unit. A ledger kept in the display unit cannot feed e-invoicing without conversion and invites ×10 errors.
 - `NUMERIC(p, s)` is acceptable in the database, but then every language boundary must use a decimal type. Integers are harder to get wrong.
-- The currency and its decimals belong to the **ledger** (single-currency books) or the **line** (multi-currency, section 4.5). Never infer it.
-- Put a **sanity cap** on a line amount (config). A mistyped extra six zeros becomes a validation error instead of a row that needs a reversal and an explanation to an auditor.
+- The currency belongs to the **ledger** (single-currency books) or the **line** (multi-currency, section 4.5). Never infer it. Its scale (decimals) belongs to a currency registry, and is permanent once a row uses the currency: changing it would rescale every stored amount. The companion package keeps one registry per database and never formats amounts; read the decimals from it to display them. A wrong scale is fixed with a new currency code and a reclassifying entry.
+- Put a **sanity cap** on a line amount (config), set to the largest line the business can really post. Set that tight, a mistyped extra six zeros becomes a validation error instead of a row that needs a reversal and an explanation to an auditor; a cap far above real amounts only guards against overflow.
 - Guard overflow: Σ of many large `BIGINT`s can exceed 2^63. In PHP the sum silently becomes a float, so check `is_int()`. In SQL, `SUM(bigint)` returns `numeric` in PostgreSQL, so cast deliberately.
 
 ### 4.2 Quantities and rates are money-adjacent
@@ -171,7 +175,7 @@ Use `NUMERIC` for quantities and unit costs, and round **once**, at the point wh
 - Pick **one** rounding mode per jurisdiction or product: half away from zero (common in invoicing law) or half-even (banker's). Implement it **once**. Two code paths that round negatives differently (`Math.round(x)` rounds -2.5 to -2; `sign(x) * round(|x|)` gives -3) give penny drift that no single entry explains.
 - When splitting a total into parts (VAT across lines, a discount across items, a payment across invoices), use **largest-remainder allocation** so the parts sum exactly to the whole. Never round each part independently and hope.
 - Round at the boundary of **one document**, not per batch. Flooring tax once per voucher loses up to one unit on each. Instead, compute tax per document line, store it, and sum stored values.
-- If a residue is unavoidable (FX, legacy imports), post it explicitly and visibly, never as a silent plug: either to a **rounding-difference account** with its own source key, or, for conversion rounding inside a multi-currency entry, on the trading account in the same entry, tagged as rounding and bounded per line (section 4.5; the companion package does the latter).
+- If a residue is unavoidable (FX, legacy imports), post it explicitly and visibly, never as a silent plug: either to a **rounding-difference account** with its own source key, or, for conversion rounding inside a multi-currency entry, on the trading account in the same entry, tagged as rounding and bounded per line (section 4.5; the companion package does the latter, on its exchange account).
 
 ### 4.4 Gross vs net
 
@@ -220,9 +224,9 @@ All of them are integers. The ledger never does decimal arithmetic. A currency r
 - "Smallest booked unit" is your choice, not the blockchain's. Wei (1e-18 ETH) overflows a 64-bit integer at about 9.2 ETH. Cap scale at 8 (92 billion units of headroom) and round dust off where it enters.
 - Avoid `NUMERIC(36,18)` everywhere "to be safe". It does not remove rounding decisions; it hides them, and every language boundary then needs a decimal type.
 
-**Who converts.** The application, with whatever rate source it trusts (the exchange's fill price, a central-bank rate, a price feed). It posts both amounts. The ledger stays a ledger: no rate table, no rate parsing, no rounding mode. If you want the rate on record for audit, it is derivable from the two amounts, or it goes in the entry's meta.
+**Who converts.** The application, with whatever rate source it trusts (the exchange's fill price, a central-bank rate, a price feed). It posts both amounts. The ledger stays a ledger: no rate table, no rate parsing, no rounding mode. The two amounts give the rate only approximately: the base amount is rounded, so a line of a few minor units implies a very wrong rate. For audit, record the rate and its source in the entry's metadata, keyed by currency.
 
-**Balancing (the trading-account method).** Every entry balances in base amounts, **and** in each currency's own amounts. A conversion cannot balance per currency by itself (100 USDT in, 10,000 cents out), so it nets each currency through a **currency trading account**:
+**Balancing (the trading-account method).** Every entry balances in base amounts, **and** in each currency's own amounts. A conversion cannot balance per currency by itself (100 USDT in, 10,000 cents out), so it nets each currency through a **currency trading account** (the companion package calls it the **exchange account**):
 
 | Line | Currency | Units | Value |
 |---|---|---|---|
@@ -234,7 +238,15 @@ All of them are integers. The ledger never does decimal arithmetic. A currency r
 The trading lines can be added automatically: the ledger sees which currencies do not net to zero and adds the netting lines. The trading account then gives you two things for free:
 
 - its **units** per foreign currency, debit-positive as stored, with the sign reversed, are your open position in that currency (the table shows Trading USDT -100 against a +100 holding; a report of the revenue-type trading account's natural, credit-positive balance shows +100, the position itself), as long as revenue, expense and equity lines are booked in the base currency. A foreign-currency P&L line (sales credited in USDT against a USDT receivable) nets within its own entry and never reaches the trading account, yet the receivable is exposure: in general the position is the net units of the asset and liability accounts;
-- its **base** balance is your FX (exchange) result, realized and unrealized together, as long as holdings leave at their carrying value and only real currencies reach it. A ledger that also revalues fair-valued crypto against it (or books crypto disposal gains there) mixes fair-value changes into that figure. Splitting it by currency does not separate them: an exchange puts the gross base value of each leg on its own currency's row, so a per-currency slice mixes trade legs with results, and only one entry's rows summed across currencies are a result. Take out the crypto currencies' revaluation rows and, per entry, the summed exchange rows of entries that move a crypto currency; disclose the rest as exchange differences (IAS 21.52(a)). That takes out a real-currency result declared in an entry that also moves crypto (a EUR receivable paid in a stablecoin), so settle such an item in two entries through a base-currency clearing account: the EUR item out at its carrying value with its exchange result, then the crypto in. For a closed year, leave the year-end close's sweep rows out first, or the year nets to zero. Simpler still, keep crypto results on their own P&L account where you control the posting. Make it a revenue-type "Exchange gains and losses" account and the result appears in P&L (this package refuses an exchange account that is not revenue or expense: the year-end close would never sweep it). The year-end close moves that value into retained earnings currency by currency; a base-currency row's units move with its value, so after a close only the foreign units still describe positions.
+- its **base** balance is your FX (exchange) result, realized and unrealized together, as long as holdings leave at their carrying value and only real currencies reach it (see "Disclosing the exchange difference" below when crypto does). Make it a revenue-type "Exchange gains and losses" account and the result appears in P&L (the companion package refuses an exchange account that is not revenue or expense: the year-end close would never sweep it). The year-end close moves that value into retained earnings currency by currency; a base-currency row's units move with its value, so after a close only the foreign units still describe positions.
+
+**Disclosing the exchange difference (IAS 21.52(a)).** This is the one home of this recipe; the package's README and architecture notes link here. The trading account's base balance is the IAS 21 figure only while every result booked there is an exchange difference of a real currency. Revaluing fair-valued crypto against it (or settling a crypto hold at a carrying value other than the hold's) books fair-value changes there too. A query by cause does not separate them for every kind of row: revaluation rows carry the revalued currency and no units, so their currency is their cause, and year-end sweep rows are tagged as such, but an exchange puts the gross base value of each leg on its own currency's row, so a per-currency slice of exchange rows mixes trade legs with results; only one entry's rows summed across currencies are a result. So, over the period's rows of the trading account:
+
+1. leave out the year-end close's sweep rows, or a closed year nets to zero;
+2. take out the revaluation rows of crypto currencies;
+3. for every other entry that moves a crypto currency, take out the base sum of that entry's rows (its crypto result: zero for an exchange at carrying value).
+
+What remains is the exchange difference. Step 3 also takes out a real-currency result declared in an entry that moves crypto (a EUR receivable paid in a stablecoin), so settle such an item in two entries through a base-currency clearing account (the EUR item out at its carrying value with its exchange result, then the crypto in), and settle a crypto hold in an entry of its own. Simpler still, keep crypto results on their own P&L line where you control the posting, and revalue crypto only where it is measured at fair value through P&L.
 
 **Checks that keep typos out of the FX result.** The trading account absorbs whatever does not net, so the ledger MUST check the caller's own lines first:
 
@@ -316,10 +328,9 @@ Some deletes are legitimate: erasing a whole tenant on request, or dropping a te
 
 - scoped to a transaction and to **one ledger** (`SELECT set_config('accounting.purge_ledger', '<id>', true)` in PostgreSQL);
 - it allows `DELETE` and never `UPDATE`;
-- while it is set, **inserts of that ledger's entries, transfers, accounts, periods and certificate rows are refused**. Otherwise "delete a line, insert a different one" rewrites a closed period under cover of the purge flag. The reviewer of this package's first version demonstrated exactly that;
-- at commit, every row it deleted must have left **with its whole ledger**. Otherwise "delete a line" alone removes one entry from a closed period.
+- at commit, every row it deleted must have left **with its whole ledger**. This check is the guarantee: without it, "delete a line" alone removes one entry from a closed period, and "delete a line, insert a different one" rewrites it. Refusing that ledger's inserts while the flag is set only makes such a misuse fail earlier.
 
-A session setting is not access control: any SQL session can set it. The real control is that only the application's database role can write the accounting tables. Make the purge reachable from one audited code path, and check retention law first (section 19.1).
+A session setting is not access control: any SQL session can set it, and the database cannot tell a legitimate purge from an erasure by a compromised application role. The real controls are outside the flag: only the application's database role can write the accounting tables, the purge is reachable from one audited code path that logs who ran it and why, and retention law is checked first (section 19.1). Rows of your own that reference the ledger's rows (allocations, documents with an entry id) go in the same transaction, before the purge. The purge is one transaction sized by the ledger: for a very large tenant, plan it as a maintenance operation.
 
 ---
 
@@ -343,7 +354,7 @@ If the key already exists:
 - **same content** (accounts, amounts, parties): this is a retry, so return the existing entry;
 - **different content**: this is not a retry but a bug in the caller. Refuse loudly. Answering with the old entry would hide the bug.
 
-Compare a **fingerprint**: a hash of the canonical, order-insensitive lines. Exclude cosmetic fields (description, memo) and the date, so a retry after midnight or with reworded text is still a retry.
+Compare a **fingerprint**: a hash of the lines as written, order-insensitive (direction, account, currency, amounts, party, explicit results, the adjusting flag). Exclude cosmetic fields (description, memo, metadata), the actor and the date, so a retry after midnight, by another worker or with reworded text is still a retry. The price: a recurring event with the same lines and only a new date is a replay, so it needs the occurrence in its key (section 7.1).
 
 ### 7.3 Racing writers
 
@@ -425,7 +436,7 @@ Before close, refuse when:
 - an earlier period is still open (sequential close);
 - domain prerequisites are pending: unposted events in the queue, unclosed POS days, an unfinished bank reconciliation, payouts awaiting approval.
 
-**Reopening.** Never-reopen is the simplest rule. It has a cost: a month closed by mistake cannot be undone. If you allow reopening, make it an explicit **event** (who, when, why), restricted to a senior role. Invalidate and re-issue the certificate, reopen every later period too (or refuse while later ones are closed), and never let it happen after a tax filing references the period.
+**Reopening.** Never-reopen is the simplest rule. It has a cost: a month closed by mistake cannot be undone. If you allow reopening, record it as an explicit **event** (who, when, why), restricted to a senior role. Invalidate and re-issue the certificate, reopen every later period too (or refuse while later ones are closed), and never let it happen after a tax filing references the period. The companion package reopens only soft closes (a hard close is final) and keeps the latest soft close and reopen with their actors on the period row; the full history with the reason is the application's audit log (section 19.2), written in the same transaction as the call.
 
 ### 8.6 Late items for a closed period
 
@@ -540,13 +551,13 @@ Write each invariant as a **separate** check with a stable name. Make one failin
 ## 12. Concurrency
 
 - Use **READ COMMITTED plus explicit locks** (row or advisory) for the few places that need serialization: closing versus posting, numbering, per-ledger valuation updates. SERIALIZABLE is an alternative, but every caller must then retry on serialization failure.
-- **Lock order:** always take locks in the same order to avoid deadlocks (this package: ledger, then accounts, then counter, then period, then balance locks). A transaction that posts and then closes in the same ledger upgrades a shared lock, so avoid doing both in one transaction.
+- **Lock order:** always take locks in the same order to avoid deadlocks (the companion package's full order is in its ARCHITECTURE.md, "Lock order"). A transaction that posts and then closes in the same ledger upgrades a shared lock, so avoid doing both in one transaction.
 - **Advisory lock keys:** `hashtext()` is 32 bits, so collisions are possible. A collision only adds waiting, never incorrectness, but use the two-int form `(class, key)` to namespace lock kinds.
 - **Batch bulk imports.** A posting holds its ledger lock and number counter until it commits. One transaction that imports a year of history makes a waiting close, and every posting queued behind that close, wait for the whole import: commit in batches.
 - **Plan outside, verify inside.** Heavy computation (planning many entries) can run before taking the lock, as long as everything it relied on is re-verified inside the locked transaction: the claim is still free, the cost is still the same. The studied pipeline threw a `StalePrice` error and re-planned on the next pass.
 - **One posting pass per tenant at a time.** If an in-process guard ensures that, every other entry point (a cron catch-up, for example) must go through the same guard. Where one bypasses it, database locks may still prevent double posting, but the guard is no longer a guarantee.
 - **Retries that re-fetch a live rate** produce different values, so the retry becomes an idempotency conflict, not a replay. Fix the rate on the source document when it is created and convert from that.
-- **Isolation level matters for idempotency.** "Catch the unique violation, then re-read the winner" only works under READ COMMITTED. Under REPEATABLE READ (MySQL's default, or a caller's outer transaction), the re-read uses the old snapshot and cannot see the winner, so the caller must retry the whole transaction.
+- **Isolation level matters for idempotency.** "Catch the unique violation, then re-read the winner" only works under READ COMMITTED. Under REPEATABLE READ (a caller's outer transaction, or MySQL's default), the re-read uses the old snapshot and cannot see the winner, so the caller must retry the whole transaction.
 - **Deadlocks between multi-period transactions.** A transaction that posts into several periods takes several counter and period locks. Pre-create period rows outside posting transactions (a monthly job), take locks in one fixed order, and retry the transaction on deadlock (SQLSTATE `40P01`).
 - **Balances that must not go negative** (user wallets, prepaid credit): two withdrawals that each check "balance >= amount" and then write can both pass. Serialize them per balance, not per account: one tiny lock row per (account, currency, party), written in sorted order with an upsert that always updates it (`INSERT ... ON CONFLICT DO UPDATE SET version = version + 1`; `DO NOTHING` silently skips a row another transaction created after your snapshot), then check the derived balance **after** writing, before commit. No stored balance is needed, so nothing can drift. Two users never wait for each other on these locks (a gapless counter still serializes all writers of its scope). Apply the limit to ordinary postings only: a **reversal may go below zero**. A deposit charged back after the user spent it really did leave them owing; the books must say so, and the invariant job lists every such balance for a human to settle.
 - **Holds** (a withdrawal waiting for approval or a chain confirmation) are ordinary entries, not a pending state outside the books: move the amount from "user balance" to "withdrawals pending" when requested, then out of "pending" when sent, or back when cancelled. Keep each hold apart on "pending" (its party the withdrawal, not the user): with foreign currencies, a revaluation then re-measures each hold on its own, and each leaves at exactly its own value instead of a share of a pool that someone has to work out. Do not reverse hold entries: cancel by moving the amount back, and record a payout that failed after it was sent as its own entry, then hold again under a new document. The limit above makes over-holding impossible, and giving "sent" and "cancelled" one shared idempotency key makes the two outcomes mutually exclusive in the database.
@@ -572,8 +583,8 @@ This is exact because closed periods are immutable and nothing can be dated behi
 
 ### 13.4 Statements and pagination
 
-- Account and party statements: opening balance = balance as of the day before `from`; then lines ordered by `(entry_date, entry_id, seq)` with a running balance, one row per entry by default (with the counter-accounts read from the entry) and every line on request.
-- Paginate with a **keyset cursor** on that ordering. A page's running balance starts from the opening balance plus everything before the cursor, computed by query, not by summing earlier pages client-side.
+- Account and party statements: opening balance = balance as of the day before `from`; then lines ordered by `(entry_date, entry_id)` with a running balance, one row per entry by default (with the counter-accounts read from the entry) and every line on request.
+- Paginate with a **keyset cursor** on that ordering, never by offset. A page's running balance starts from the opening balance plus everything before the cursor, computed by query, not by summing earlier pages client-side. The companion package streams oldest first in date windows; a UI that pages newest first builds its own keyset query over the signed view.
 - Stream large exports. If an export has a row ceiling, **fail** when the ceiling is exceeded rather than truncating silently. The studied system failed, which is the right default.
 
 ### 13.5 Standard reports
@@ -599,7 +610,7 @@ Keep the books on an **accrual** basis: revenue is recognized when it is earned,
 
 ### 14.2 Open items: receivables and payables
 
-A party dimension (section 3.3) gives each party's **balance**, not their **open invoices**. Aging, partial payments, overpayments, credit notes and "which invoice did this payment settle?" need an **allocation** table: `(payment line, invoice line, amount, date)`. It is append-only, and corrections are reversing allocations. An invoice's open amount = its amount − Σ allocations. An invariant checks that Σ open items per party = the party's control-account balance.
+A party dimension (section 3.3) gives each party's **balance**, not their **open invoices**. Aging, partial payments, overpayments, credit notes and "which invoice did this payment settle?" need an **allocation** table: `(payment entry, invoice entry, party, amount, date)`. Key it on entries (or documents), never on a transfer id: a line is the sides of an entry summed per account, party and currency (section 2.1). It is append-only, and corrections are reversing allocations. An invoice's open amount = its amount − Σ allocations. An invariant checks that Σ open items per party = the party's control-account balance.
 
 ### 14.3 Manual journals: approval, evidence, duties
 
@@ -654,7 +665,7 @@ Inventory is a subledger with quantities. Its value MUST reconcile with the inve
 
 ## 17. Bank reconciliation
 
-- **Model:** a reconciliation `(account, statement_date, statement_balance)` and the journal lines ticked as cleared in it. Both are append-only.
+- **Model:** a reconciliation `(account, statement_date, statement_balance)` and the journal lines ticked as cleared in it, each identified by its entry, account, party and currency (never by a transfer id). Both are append-only.
 - **Enforce:** a ticked line belongs to the reconciled account; a line is ticked in at most one reconciliation; Σ cleared lines + previous reconciled balance = statement balance.
 - Lines once reconciled are already immutable (section 6). Reversing a reconciled bank line is correct only if the bank also reversed the movement (a bounced cheque, for example). For a booking error where the money really moved (the wrong expense account), **reclassify** instead: post a new entry that moves the amount between the two non-bank accounts and leaves the bank line alone. Warn, or require a reason, when someone reverses a reconciled bank line.
 - Bank feeds: import statement lines into a separate table and **match** them to journal lines. Never post directly from a feed without a rule and a review step.

@@ -126,9 +126,10 @@ final class Poster
     }
 
     /**
-     * Correct an entry by posting its exact mirror: every stored transfer
-     * with its sides swapped (re-read by id: the model passed in only names
-     * the entry). Dated on the original's date while its period still
+     * Correct an entry of $ledger by posting its exact mirror: every stored
+     * transfer with its sides swapped (re-read by id within $ledger: the model
+     * passed in only names the entry, and an entry of another ledger is
+     * refused, as for every other write). Dated on the original's date while its period still
      * takes it (open, or soft-closed for an adjusting original), else today
      * in the ledger's timezone; an explicit $date (Y-m-d, within
      * max_future_days, never before the original's) overrides. Idempotent: reversing twice returns the
@@ -139,14 +140,15 @@ final class Poster
      * must be able to say what really happened, and the invariant check
      * reports it.
      */
-    public function reverse(Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
+    public function reverse(Ledger $ledger, Entry $original, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
     {
-        if (! $original->exists) {
-            throw new \InvalidArgumentException('Reverse a saved entry.');
+        if (! $original->exists || ! $ledger->exists) {
+            throw new \InvalidArgumentException('Reverse a saved entry of a saved ledger.');
         }
         // Mirror the stored entry, never the caller's model: a relation loaded
         // with a constraint (or replaced in memory) would reverse only part of it.
-        $original = Entry::query()->with(['ledger', 'transfers'])->findOrFail($original->getKey());
+        $original = Entry::query()->where('ledger_id', $ledger->getKey())->with('transfers')->find($original->getKey())
+            ?? throw new CannotReverse("Entry {$original->getKey()} is not an entry of ledger {$ledger->getKey()}.");
         if ($original->is_reversal) {
             throw new CannotReverse('A reversal cannot itself be reversed; post the correct entry instead.');
         }
@@ -163,7 +165,6 @@ final class Poster
             throw new CannotReverse('A reversal needs a reason.');
         }
 
-        $ledger = $original->ledger;
         $label = $original->number ?? $original->getKey();
 
         // Never before the original: reports between the two dates would show
@@ -249,32 +250,29 @@ final class Poster
      * counter every setting shares (YEAR_LOCK), so two processes with
      * different settings cannot both start the year. Returns the series
      * (null: the year is not numbered) and whether this posting starts it.
+     * Every read is an indexed lookup, whatever the size of the year.
      *
      * @return array{0: ?string, 1: bool}
      */
     private function seriesOfYear(Ledger $ledger, string $fiscalYear): array
     {
-        $inYear = fn () => AccountingDb::connection()->table('accounting_entries as e')
+        $started = fn () => AccountingDb::connection()->table('accounting_entries as e')
             ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
             ->where('e.ledger_id', $ledger->getKey())
-            ->where('p.fiscal_year', $fiscalYear);
-        $numbered = fn () => $inYear()->whereNotNull('e.number')->value('e.number');
-        $first = false;
-        if (($number = $numbered()) === null && ! $inYear()->exists()) {
-            // Read again once the lock is ours: a first posting that held it committed meanwhile.
-            $this->takeNumber($ledger, self::YEAR_LOCK, $fiscalYear);
-            $number = $numbered();
-            $first = ! $inYear()->exists();
-        }
-        if ($number !== null) {
-            $series = strstr((string) $number, '-', true);
-            if ($series === false || $series === '') {
-                throw new InvalidEntry("Entry number {$number} has no series.");
-            }
-
+            ->where('p.fiscal_year', $fiscalYear)
+            ->exists();
+        if (($series = $this->numberedSeries($ledger, $fiscalYear)) !== null) {
             return [$series, false];
         }
-        if (! $first || ! config('accounting.numbering.enabled', true)) {
+        if ($started()) {
+            return [null, false];
+        }
+        // Read again once the lock is ours: a first posting that held it committed meanwhile.
+        $this->takeNumber($ledger, self::YEAR_LOCK, $fiscalYear);
+        if (($series = $this->numberedSeries($ledger, $fiscalYear)) !== null) {
+            return [$series, false];
+        }
+        if ($started() || ! config('accounting.numbering.enabled', true)) {
             return [null, false];
         }
         $series = (string) config('accounting.numbering.series', 'JE');
@@ -287,6 +285,24 @@ final class Poster
         return [$series, true];
     }
 
+    /** The series whose number 1 of $fiscalYear an entry carries (a numbered year starts at 1), or null. */
+    private function numberedSeries(Ledger $ledger, string $fiscalYear): ?string
+    {
+        $db = AccountingDb::connection();
+        $counters = $db->table('accounting_sequences')
+            ->where('ledger_id', $ledger->getKey())
+            ->where('scope', $fiscalYear)
+            ->pluck('series');
+        foreach ($counters as $series) {
+            if (! str_contains((string) $series, '-')
+                && $db->table('accounting_entries')->where('ledger_id', $ledger->getKey())->where('number', SequenceAllocator::format((string) $series, $fiscalYear, 1))->exists()) {
+                return (string) $series;
+            }
+        }
+
+        return null;
+    }
+
     /** A number of the journal's own counters, which SequenceAllocator::next() refuses to application code. */
     private function takeNumber(Ledger $ledger, string $series, string $scope): int
     {
@@ -294,9 +310,9 @@ final class Poster
     }
 
     /**
-     * Revaluation checks (same-day runs, reversals against a later run, and
-     * Holds' release reversals) read "written after a revaluation" as a
-     * larger entry id. A ULID is made before commit on the writer's clock, so two
+     * Revaluation checks (same-day runs, reversals against a later run) read
+     * "written after a revaluation" as a larger entry id. Ids are lower-case
+     * ULIDs, as HasUlids makes. A ULID is made before commit on the writer's clock, so two
      * hosts (or one millisecond) can invert that; the ledger lock cannot. A
      * revaluation holds the ledger exclusively, so it sorts after every
      * entry of the ledger, and every other entry after every revaluation.
@@ -307,9 +323,9 @@ final class Poster
             ->where('ledger_id', $ledgerId)
             ->when($sourceType !== self::REVALUATION_SOURCE, fn ($q) => $q->where('source_type', self::REVALUATION_SOURCE))
             ->max('id');
-        $id = (string) Str::ulid();
+        $id = strtolower((string) Str::ulid());
         if ($floor !== null && strcmp($id, (string) $floor) <= 0) {
-            $id = Ulid::generate(Ulid::fromString((string) $floor)->getDateTime()->modify('+1 millisecond'));
+            $id = strtolower(Ulid::generate(Ulid::fromString((string) $floor)->getDateTime()->modify('+1 millisecond')));
         }
 
         return $id;
@@ -358,8 +374,8 @@ final class Poster
         Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $fingerprint, ?string $reverses,
         callable $build, CarbonImmutable $date, string $description, bool $adjusting, ?Model $actor, ?array $meta,
     ): Entry {
-        // Lock order: ledger (shared), then the number counter, then the
-        // period, then balance locks.
+        // In the lock order of ARCHITECTURE.md: the ledger (shared), the
+        // accounts, the reversed entry, the counters, the period, the balance locks.
         $ledger = $this->periods->lockForPosting($ledger);
         // The period checks below are plain reads. PostgreSQL turns a stale
         // REPEATABLE READ snapshot into a serialization failure (the entry
@@ -400,7 +416,7 @@ final class Poster
         }
 
         $number = null;
-        $calendar = $this->periods->calendar();
+        $calendar = $ledger->calendar();
         $fiscalYear = $calendar->fiscalYear($calendar->key($date));
         [$series, $first] = $this->seriesOfYear($ledger, $fiscalYear);
         if ($series !== null) {
@@ -477,7 +493,8 @@ final class Poster
             $balance = $this->balances->lowestUnitsFrom($account, $currency, $partyType, $partyId, $date->toDateString());
             if ($balance < 0) {
                 $who = $partyId === null ? '' : " for {$partyType}:{$partyId}";
-                throw new InsufficientBalance("Account {$account->code}{$who} would go to {$balance} {$currency} on or after {$date->toDateString()}; it may not go below zero.");
+                throw new InsufficientBalance("Account {$account->code}{$who} would go to {$balance} {$currency} on or after {$date->toDateString()}; it may not go below zero.",
+                    $account->code, $currency, $partyType, $partyId, $balance, $date->toDateString());
             }
         }
 
@@ -558,7 +575,7 @@ final class Poster
     private function resolve(Ledger $ledger, EntryDraft $draft): array
     {
         $baseCurrency = $ledger->base_currency;
-        $exchangeCode = config('accounting.exchange.account');
+        $exchangeCode = $ledger->exchange_account;
         $codes = array_unique(array_map(fn (DraftLine $l) => $l->accountCode, $draft->lines()));
         // FOR SHARE: a concurrent change of an account's rules (allowed only
         // while it has no transfers) waits for this posting, which then sees
@@ -615,7 +632,7 @@ final class Poster
 
         // A typo guard on each line the caller wrote, before pairing can
         // split it into smaller transfers.
-        $max = config('accounting.posting.max_line_amount');
+        $max = config('accounting.posting.max_line_amount', 100_000_000_000_000);
         foreach ($lines as $line) {
             if ($max !== null && abs($line->baseAmount) > (int) $max) {
                 throw new InvalidEntry('Base amount '.abs($line->baseAmount)." on {$line->accountCode} exceeds the configured maximum ({$max}).");
@@ -788,14 +805,14 @@ final class Poster
     }
 
     /**
-     * The configured exchange account, checked to be usable for every
+     * The ledger's exchange account, checked to be usable for every
      * currency. Share-locked like the accounts of the lines, so it cannot be
      * archived or changed between this check and the write. @internal
      */
     public function exchangeAccount(Ledger $ledger): Account
     {
-        $code = (string) (config('accounting.exchange.account')
-            ?: throw new InvalidEntry('This entry needs accounting.exchange.account configured.'));
+        $code = (string) ($ledger->exchange_account
+            ?? throw new InvalidEntry("This entry needs an exchange account: set the ledger's exchange_account (default: accounting.exchange.account)."));
         $account = Account::query()->where('ledger_id', $ledger->getKey())->where('code', $code)->sharedLock()->first();
         // Revenue or expense: its base balance is the exchange result, which
         // the year-end close sweeps into retained earnings.
@@ -847,7 +864,7 @@ final class Poster
     /** max_future_days, for every date a caller chooses. @internal */
     public function assertNotTooFarAhead(Ledger $ledger, CarbonImmutable $date): void
     {
-        $maxFuture = config('accounting.posting.max_future_days');
+        $maxFuture = config('accounting.posting.max_future_days', 31);
         if ($maxFuture !== null) {
             $limit = CarbonImmutable::parse($ledger->today()->toDateString(), 'UTC')->addDays((int) $maxFuture);
             if ($date->gt($limit)) {

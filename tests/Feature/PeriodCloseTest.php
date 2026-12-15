@@ -113,8 +113,9 @@ class PeriodCloseTest extends TestCase
         $this->assertSame([2_200, 0, 3_200, ['2300', '4000']], [$lines[0]->debit, $lines[0]->credit, $lines[0]->balance, $lines[0]->counterAccounts]);
         $this->assertSame([0, 500, 2_700, ['5000']], [$lines[1]->debit, $lines[1]->credit, $lines[1]->balance, $lines[1]->counterAccounts]);
 
+        // One line per line as written: the 2,200 is one line, however the pairing stored it.
         $detailed = $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31', detailed: true)->all();
-        $this->assertCount(3, $detailed);
+        $this->assertSame([[2_200, 0, 3_200], [0, 500, 2_700]], array_map(fn ($l) => [$l->debit, $l->credit, $l->balance], $detailed));
     }
 
     public function test_a_closed_period_model_is_final(): void
@@ -138,7 +139,7 @@ class PeriodCloseTest extends TestCase
                 $write();
                 $this->fail("a stale model {$what} a hard-closed period");
             } catch (ImmutableRecord $e) {
-                $this->assertStringContainsString('closed', $e->getMessage(), $what);
+                $this->assertStringContainsString('written by the package only', $e->getMessage(), $what);
             }
         }
         $this->assertSame('closed', DB::table('accounting_periods')->where('id', $stale->getKey())->value('status'));
@@ -155,7 +156,7 @@ class PeriodCloseTest extends TestCase
                 $period->fresh()->update([$column => $value]);
                 $this->fail("changed a period's {$column}");
             } catch (ImmutableRecord $e) {
-                $this->assertStringContainsString('never change', $e->getMessage(), $column);
+                $this->assertStringContainsString('written by the package only', $e->getMessage(), $column);
             }
         }
         $this->assertSame('2026-02-01', substr((string) DB::table('accounting_periods')->where('id', $period->getKey())->value('starts_on'), 0, 10));
@@ -163,7 +164,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_no_entry_is_dated_before_the_books_start(): void
     {
-        $ledger = $this->accounting->createLedger('Started', 'USD', '2026-01-01');
+        $ledger = $this->accounting->createLedger('Started', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($ledger, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
@@ -208,11 +209,11 @@ class PeriodCloseTest extends TestCase
 
     public function test_a_day_before_the_books_start_is_not_open(): void
     {
-        $ledger = $this->accounting->createLedger('Later books', 'USD', startsOn: '2026-03-01');
+        $ledger = $this->accounting->createLedger('Later books', 'USD', startsOn: '2026-03-01', timezone: 'UTC');
         $periods = app(\Jd1378\Accounting\Periods\PeriodManager::class);
 
-        $this->assertFalse($periods->isOpenOn($ledger, '2026-02-15'));
-        $this->assertTrue($periods->isOpenOn($ledger, '2026-03-01'));
+        $this->assertFalse($periods->accepts($ledger, '2026-02-15', false));
+        $this->assertTrue($periods->accepts($ledger, '2026-03-01', false));
     }
 
     public function test_only_an_open_period_can_be_deleted(): void
@@ -234,12 +235,13 @@ class PeriodCloseTest extends TestCase
             $period->delete();
             $this->fail('deleted a period with a soft close and reopen on record');
         } catch (ImmutableRecord $e) {
-            $this->assertStringContainsString('keeps that record', $e->getMessage());
+            $this->assertStringContainsString('written by the package only', $e->getMessage());
         }
         $this->assertNotNull($period->fresh()->soft_closed_at);
 
-        // A period with no history can still go.
-        $this->assertTrue(app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-04')->delete());
+        // A period with no history can still go, by a raw delete (the PostgreSQL guard allows that one).
+        $empty = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-04');
+        $this->assertSame(1, DB::table('accounting_periods')->where('id', $empty->getKey())->delete());
     }
 
     public function test_a_long_statement_pages_by_key_and_can_be_read_twice(): void
@@ -284,7 +286,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_periods_before_the_books_start_are_not_closed(): void
     {
-        $ledger = $this->accounting->createLedger('Late start', 'USD', startsOn: '2026-02-01');
+        $ledger = $this->accounting->createLedger('Late start', 'USD', startsOn: '2026-02-01', timezone: 'UTC');
         foreach (['softClosePeriod', 'hardClosePeriod'] as $method) {
             try {
                 $this->accounting->{$method}($ledger, '2026-01');
@@ -373,12 +375,12 @@ class PeriodCloseTest extends TestCase
             }
         }
         $this->expectException(InvalidEntry::class);
-        $this->accounting->statement($ar, '2026-03-01', '2026-03-31', currency: 'USD_TYPO');
+        $this->accounting->statement($ar, '2026-03-01', '2026-03-31', currency: 'XYZ');
     }
 
     public function test_a_reopen_before_the_books_start_is_refused_and_leaves_no_row(): void
     {
-        $ledger = $this->accounting->createLedger('Late start', 'USD', startsOn: '2019-01-01');
+        $ledger = $this->accounting->createLedger('Late start', 'USD', startsOn: '2019-01-01', timezone: 'UTC');
         try {
             $this->accounting->reopenPeriod($ledger, '2018-06');
             $this->fail('reopened a month before the books start');
@@ -391,7 +393,7 @@ class PeriodCloseTest extends TestCase
 
     public function test_rows_left_before_a_moved_start_do_not_block_closes(): void
     {
-        $ledger = $this->accounting->createLedger('Moved start', 'USD', '2026-01-01');
+        $ledger = $this->accounting->createLedger('Moved start', 'USD', '2026-01-01', 'UTC');
         $this->accounting->preparePeriods($ledger, new \DateTimeImmutable('2025-01-01'), new \DateTimeImmutable('2026-02-28'));
         $ledger->update(['starts_on' => '2026-01-01']);     // allowed: nothing is posted yet
 
@@ -510,10 +512,10 @@ class PeriodCloseTest extends TestCase
 
         $lines = $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31', detailed: true)->all();
 
-        $this->assertGreaterThan(1, count($lines));
-        foreach ($lines as $line) {
-            $this->assertSame(['1200', '4000'], $line->counterAccounts);
-        }
+        // Stored over two transfers, shown as the one line written.
+        $this->assertSame(2, DB::table('accounting_transfers')->where('debit_account_id', $this->ledger->account('1100')->getKey())->count());
+        $this->assertCount(1, $lines);
+        $this->assertSame([50, ['1200', '4000']], [$lines[0]->debit, $lines[0]->counterAccounts]);
     }
 
     public function test_recorded_times_are_utc_instants_whatever_the_app_timezone(): void
@@ -542,5 +544,32 @@ class PeriodCloseTest extends TestCase
         } finally {
             date_default_timezone_set($zone);
         }
+    }
+
+    public function test_a_close_refused_for_an_earlier_month_writes_no_rows(): void
+    {
+        $this->startBooksOn('2016-01-01');      // a start years too early: every month since must close first
+        $rows = DB::table('accounting_periods')->count();
+
+        try {
+            $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+            $this->fail('closed past ten years of open months');
+        } catch (PeriodNotClosable $e) {
+            $this->assertStringContainsString('Close 2016-01 before 2026-02', $e->getMessage());
+        }
+        $this->assertSame($rows, DB::table('accounting_periods')->count());
+
+        // The fix while nothing is hard-closed: move the start.
+        $this->startBooksOn('2026-01-01');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->assertSame('closed', $this->accounting->hardClosePeriod($this->ledger, '2026-02')->status->value);
+    }
+
+    public function test_period_helpers_take_y_m_d_strings(): void
+    {
+        $this->accounting->preparePeriods($this->ledger, '2026-03-01', '2026-05-31');
+
+        $this->assertSame(['2026-03', '2026-04', '2026-05'], DB::table('accounting_periods')->orderBy('starts_on')->pluck('key')->all());
+        $this->assertSame('2026-04', $this->accounting->periodKey($this->ledger, '2026-04-30'));
     }
 }

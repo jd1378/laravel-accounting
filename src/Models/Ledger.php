@@ -7,56 +7,113 @@ use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
+use InvalidArgumentException;
+use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
+ * One set of books. The settings that give its rows their meaning are stored
+ * on it (config only supplies the defaults for a new ledger), so two ledgers
+ * can differ and a config change cannot split one ledger's history.
+ *
  * @property string $id
  * @property string $name
  * @property string $base_currency the currency the books balance in (IAS 21 "functional currency")
  * @property string $timezone
  * @property CarbonImmutable $starts_on the books start: no entry is dated before it
+ * @property class-string<PeriodCalendar> $calendar
+ * @property int $fiscal_year_start_month
+ * @property string|null $exchange_account code of the exchange account; null = entries cannot mix currencies
  */
 class Ledger extends Model
 {
     use HasUlids;
     use UsesAccountingConnection;
 
+    private const SETTINGS = ['base_currency', 'timezone', 'starts_on', 'calendar', 'fiscal_year_start_month', 'exchange_account'];
+
     protected $table = 'accounting_ledgers';
 
     protected $guarded = ['id'];
 
+    /** @var array<string, PeriodCalendar> */
+    private static array $calendars = [];
+
     protected function casts(): array
     {
         return [
-            'starts_on' => 'immutable_date',
+            'starts_on' => 'immutable_date:Y-m-d',
+            'fiscal_year_start_month' => 'integer',
         ];
     }
 
     protected static function booted(): void
     {
-        // Currency and timezone give every stored amount and date its meaning;
-        // moving the books start would strand history. Fixed once posted to.
+        static::saving(function (Ledger $ledger) {
+            if ($ledger->isDirty(['calendar', 'fiscal_year_start_month'])) {
+                self::makeCalendar((string) $ledger->calendar, (int) $ledger->fiscal_year_start_month);
+            }
+            if ($ledger->isDirty('timezone') && ! in_array($ledger->timezone, timezone_identifiers_list(), true)) {
+                throw new InvalidArgumentException("Unknown timezone {$ledger->timezone}.");
+            }
+        });
         static::updating(function (Ledger $ledger) {
-            if (! $ledger->isDirty(['base_currency', 'timezone', 'starts_on'])) {
+            if (! $ledger->isDirty(self::SETTINGS)) {
                 return;
             }
-            // entries() must see a first entry committed meanwhile.
-            AccountingDb::assertReadCommitted("Changing a ledger's base currency, timezone or start date");
+            // The checks below must see an entry, period or transfer committed meanwhile.
+            AccountingDb::assertReadCommitted("Changing a ledger's settings");
             // Postings share-lock the ledger: wait for one in flight, so its
-            // entry is seen, and keep new ones out until this change commits.
+            // rows are seen, and keep new ones out until this change commits.
             static::query()->whereKey($ledger->getKey())->lockForUpdate()->first();
-            if ($ledger->entries()->exists()) {
-                throw new ImmutableRecord('A ledger with entries keeps its base currency, timezone and start date.');
-            }
+            $ledger->assertSettingsChangeable();
         });
     }
 
-    /** An identity change runs in a transaction, so the updating hook's lock is held through the write. */
+    /**
+     * Base currency and timezone give every stored amount and date its
+     * meaning: fixed once an entry exists. The books start moves while no
+     * period is hard-closed, never past an entry. Calendar and fiscal year
+     * start are fixed once a period row (which stores their bounds) exists.
+     * The exchange account is fixed once it holds a transfer.
+     */
+    private function assertSettingsChangeable(): void
+    {
+        if ($this->isDirty(['base_currency', 'timezone']) && $this->entries()->exists()) {
+            throw new ImmutableRecord('A ledger with entries keeps its base currency and timezone.');
+        }
+        if ($this->isDirty('starts_on')) {
+            if ($this->periods()->where('status', PeriodStatus::Closed->value)->exists()) {
+                throw new ImmutableRecord('A ledger with a hard-closed period keeps its books start.');
+            }
+            if ($this->entries()->where('entry_date', '<', $this->starts_on->toDateString())->exists()) {
+                throw new ImmutableRecord('The books start cannot move past an entry.');
+            }
+        }
+        if ($this->isDirty(['calendar', 'fiscal_year_start_month']) && $this->periods()->exists()) {
+            throw new ImmutableRecord('A ledger with periods keeps its calendar and fiscal year start.');
+        }
+        $old = $this->getOriginal('exchange_account');
+        if ($this->isDirty('exchange_account') && $old !== null) {
+            $account = $this->accounts()->where('code', $old)->first();
+            if ($account?->isUsed()) {
+                throw new ImmutableRecord("Exchange account {$old} has transfers; it stays the exchange account.");
+            }
+        }
+        $new = $this->exchange_account;
+        if ($this->isDirty('exchange_account') && $new !== null && $this->accounts()->where('code', $new)->first()?->isUsed()) {
+            // Its ordinary rows would read as direct writes to the exchange account.
+            throw new ImmutableRecord("Account {$new} has transfers; only an unused account becomes the exchange account.");
+        }
+    }
+
+    /** A settings change runs in a transaction, so the updating hook's lock is held through the write. */
     public function save(array $options = []): bool
     {
-        if ($this->exists && $this->isDirty(['base_currency', 'timezone', 'starts_on'])) {
+        if ($this->exists && $this->isDirty(self::SETTINGS)) {
             return AccountingDb::connection()->transaction(fn () => parent::save($options));
         }
 
@@ -89,6 +146,12 @@ class Ledger extends Model
         return CarbonImmutable::now($this->timezone)->startOfDay();
     }
 
+    /** The ledger's period calendar. */
+    public function calendar(): PeriodCalendar
+    {
+        return self::makeCalendar((string) $this->calendar, (int) $this->fiscal_year_start_month);
+    }
+
     public function baseCurrency(): Currency
     {
         return Currency::query()->findOrFail($this->base_currency);
@@ -97,5 +160,18 @@ class Ledger extends Model
     public function account(string $code): Account
     {
         return $this->accounts()->where('code', $code)->firstOrFail();
+    }
+
+    /** A calendar class takes the fiscal year start as its constructor's $fiscalYearStartMonth. */
+    private static function makeCalendar(string $class, int $startMonth): PeriodCalendar
+    {
+        if ($startMonth < 1 || $startMonth > 12) {
+            throw new InvalidArgumentException("A fiscal year starts in month 1 to 12 (got {$startMonth}).");
+        }
+        if (! is_subclass_of($class, PeriodCalendar::class)) {
+            throw new InvalidArgumentException("Calendar {$class} does not implement ".PeriodCalendar::class.'.');
+        }
+
+        return self::$calendars["{$class}|{$startMonth}"] ??= app()->make($class, ['fiscalYearStartMonth' => $startMonth]);
     }
 }

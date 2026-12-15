@@ -117,10 +117,23 @@ abstract class TestCase extends Orchestra
 
     protected static function usingPgsql(): bool
     {
-        return getenv('ACCOUNTING_TEST_DB') === 'pgsql';
+        // A typo would otherwise turn a PostgreSQL run into a green SQLite one.
+        $db = getenv('ACCOUNTING_TEST_DB');
+        if (! in_array($db, [false, '', 'sqlite', 'pgsql'], true)) {
+            throw new \RuntimeException("ACCOUNTING_TEST_DB is 'sqlite' or 'pgsql' (got '{$db}').");
+        }
+
+        return $db === 'pgsql';
     }
 
-    /** Move the test ledger's books start; allowed while it has no entries. */
+    /** Point the test ledger at another exchange account; allowed while its exchange account holds no transfer. */
+    protected function useExchangeAccount(?string $code): void
+    {
+        $this->ledger->update(['exchange_account' => $code]);
+        $this->ledger->refresh();
+    }
+
+    /** Move the test ledger's books start; allowed while no period is hard-closed and no entry would fall before it. */
     protected function startBooksOn(string $day): void
     {
         $this->ledger->update(['starts_on' => $day]);

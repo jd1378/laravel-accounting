@@ -82,7 +82,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_rows_stay_in_their_ledger_and_on_their_entry_date(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($other, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
 
         $this->assertRefused(fn () => DB::transaction(function () use ($other) {
@@ -146,7 +146,7 @@ class PostgresGuardsTest extends TestCase
 
     public function test_a_reversal_of_a_reversal_is_impossible(): void
     {
-        $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
+        $reversal = $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
 
         $this->assertRefused(fn () => DB::transaction(function () use ($reversal) {
             $id = $this->rawEntry('2026-03-10', 1, null, [
@@ -231,7 +231,7 @@ class PostgresGuardsTest extends TestCase
         $withdraw = fn (string $ref) => EntryDraft::forRef('wd', $ref, 'withdraw', '2026-03-11', 'Withdraw')
             ->decrease('2150', 100, $this->customer)->decrease('1100', 100);
         $this->accounting->post($this->ledger, $withdraw('warm'));     // creates the lock row
-        $this->accounting->reverse(\Jd1378\Accounting\Models\Entry::query()->where('source_id', 'warm')->firstOrFail(), 'warm-up');
+        $this->accounting->reverse($this->ledger, \Jd1378\Accounting\Models\Entry::query()->where('source_id', 'warm')->firstOrFail(), 'warm-up');
 
         DB::beginTransaction();
         DB::statement('set transaction isolation level repeatable read');
@@ -283,10 +283,10 @@ class PostgresGuardsTest extends TestCase
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
-        $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2')), 'dup');
+        $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S2')), 'dup');
 
         // The purge flag of one ledger does not unlock another, and cannot rewrite history.
-        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
         $entry = $this->accounting->post($this->ledger, $this->sale('S3'));
         $this->assertRefused(fn () => DB::transaction(function () use ($other, $entry) {
             DB::select("select set_config('accounting.purge_ledger', ?, true)", [$other->getKey()]);
@@ -423,7 +423,7 @@ class PostgresGuardsTest extends TestCase
             $this->rawTransferSql($theirs, '4000', '1100', 100),
         ]);
         try {
-            $this->accounting->reverse($original, 'typo');
+            $this->accounting->reverse($this->ledger, $original, 'typo');
             $this->fail('a second reversal went through');
         } catch (\Jd1378\Accounting\Exceptions\CannotReverse $e) {
             $this->assertStringContainsString("already reversed by {$theirs}", $e->getMessage());
@@ -478,12 +478,14 @@ class PostgresGuardsTest extends TestCase
 
     /**
      * Start a separate PHP process that runs $statements in one transaction,
-     * signals, holds the transaction for a moment, then commits.
+     * signals, and commits once another session waits for its locks: the test
+     * then really exercises the wait, however slow the runner. If nobody
+     * waits within $maxWait seconds it commits anyway and finish() fails.
      *
      * @param  list<array{0: string, 1: list<mixed>}>  $statements
      * @return array{0: resource, 1: array<int, resource>}
      */
-    private function holdInAnotherProcess(array $statements, float $hold = 1.0): array
+    private function holdInAnotherProcess(array $statements, float $maxWait = 10.0): array
     {
         $cfg = config('database.connections.pgsql');
         $code = <<<'PHP'
@@ -492,13 +494,18 @@ $pdo = new PDO($in['dsn'], $in['user'], $in['pass'], [PDO::ATTR_ERRMODE => PDO::
 $pdo->beginTransaction();
 foreach ($in['statements'] as [$sql, $bindings]) { $pdo->prepare($sql)->execute($bindings); }
 fwrite(STDOUT, "ready\n"); fflush(STDOUT);
-usleep((int) ($in['hold'] * 1e6));
+$waiting = $pdo->prepare('select count(*) from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))');
+for ($deadline = microtime(true) + $in['maxWait']; ; usleep(10_000)) {
+    $waiting->execute();
+    if ((int) $waiting->fetchColumn() > 0) { break; }
+    if (microtime(true) > $deadline) { fwrite(STDERR, "nobody waited for the worker's locks\n"); break; }
+}
 $pdo->commit();
 PHP;
         $proc = proc_open([PHP_BINARY, '-r', $code], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         fwrite($pipes[0], json_encode([
             'dsn' => "pgsql:host={$cfg['host']};port={$cfg['port']};dbname={$cfg['database']}",
-            'user' => $cfg['username'], 'pass' => $cfg['password'], 'statements' => $statements, 'hold' => $hold,
+            'user' => $cfg['username'], 'pass' => $cfg['password'], 'statements' => $statements, 'maxWait' => $maxWait,
         ]));
         fclose($pipes[0]);
         if (fgets($pipes[1]) !== "ready\n") {
@@ -639,7 +646,7 @@ PHP;
 
     public function test_an_entry_cannot_reverse_another_ledgers_entry(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
         ]);
@@ -648,8 +655,8 @@ PHP;
         $this->assertRefused(fn () => DB::transaction(function () use ($theirs) {
             $id = $this->rawEntry('2026-03-10', 1, null, ['reverses_entry_id' => $theirs->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false]);
             $this->rawTransfer($id, 1, '4000', '1100');
-        }), 'cross-ledger reversal', 'another ledger');
-        $this->accounting->reverse($theirs, 'still reversible by its own ledger');
+        }), 'cross-ledger reversal', 'accounting_entries_reverses_fk');
+        $this->accounting->reverse($other, $theirs, 'still reversible by its own ledger');
     }
 
     public function test_period_rows_tile_time(): void
@@ -815,7 +822,7 @@ PHP;
         // Like a close: a REPEATABLE READ posting whose snapshot predates the
         // run then fails to serialize on its ledger lock, instead of missing
         // the run when it orders its entry id after it.
-        config(['accounting.exchange.account' => '7900']);
+        $this->useExchangeAccount('7900');
         $this->accounting->seedChart($this->ledger, [
             ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
             ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
@@ -850,9 +857,11 @@ PHP;
     {
         $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
         $this->accounting->seedChart($this->ledger, [
-            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required'],
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true],
             ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
         ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('2150', 100, $this->customer));
         $holds = $this->accounting->holds($this->ledger);
         $placed = $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
         $lock = fn (\PDO $pdo) => $pdo->exec("select 1 from accounting_entries where id = '{$placed->getKey()}' for update");
@@ -893,7 +902,7 @@ PHP;
 
     public function test_a_reversal_row_must_name_what_it_reverses_is_not_a_reversal(): void
     {
-        $reversal = $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
+        $reversal = $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S1')), 'typo');
 
         // reversed_is_reversal left NULL would skip both the CHECK and the composite FK.
         $this->assertRefused(fn () => DB::transaction(function () use ($reversal) {
@@ -953,9 +962,11 @@ PHP;
     {
         $withdrawal = \Jd1378\Accounting\Tests\Fixtures\Invoice::query()->create(['number' => 'WD-1']);
         $this->accounting->seedChart($this->ledger, [
-            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required'],
+            ['code' => '2150', 'name' => 'User balances', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true],
             ['code' => '2160', 'name' => 'Pending', 'type' => 'liability', 'parties' => 'required'],
         ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('2150', 100, $this->customer));
         $holds = $this->accounting->holds($this->ledger);
         $holds->place($withdrawal, '2150', '2160', 100, $this->customer);
 
@@ -982,7 +993,7 @@ PHP;
     {
         $original = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
         DB::beginTransaction();
-        $fingerprint = $this->accounting->reverse($original, 'typo', null, '2026-03-12')->fingerprint;
+        $fingerprint = $this->accounting->reverse($this->ledger, $original, 'typo', null, '2026-03-12')->fingerprint;
         DB::rollBack();
         $theirs = (string) Str::ulid();
 
@@ -993,7 +1004,7 @@ PHP;
             $this->rawTransferSql($theirs, '4000', '1100', 100),
         ]);
         try {
-            $this->accounting->reverse($original, 'typo', null, '2026-03-12');
+            $this->accounting->reverse($this->ledger, $original, 'typo', null, '2026-03-12');
             $this->fail('a reversal asked for 2026-03-12 returned one dated 2026-03-10');
         } catch (\Jd1378\Accounting\Exceptions\CannotReverse $e) {
             $this->assertStringContainsString("already reversed by {$theirs} on 2026-03-10", $e->getMessage());
@@ -1020,7 +1031,7 @@ PHP;
             $this->rawTransferSql($later, '1100', '4000', 100),
         ]);
         try {
-            $this->accounting->reverse($first, 'rate error');
+            $this->accounting->reverse($this->ledger, $first, 'rate error');
             $this->fail('reversed a revaluation under a later one that committed meanwhile');
         } catch (\Jd1378\Accounting\Exceptions\CannotReverse $e) {
             $this->assertStringContainsString('A later revaluation stands on top of this one', $e->getMessage());
@@ -1031,7 +1042,7 @@ PHP;
 
     public function test_a_posting_share_locks_the_exchange_account_it_checks(): void
     {
-        config(['accounting.exchange.account' => '7900']);
+        $this->useExchangeAccount('7900');
         $this->accounting->seedChart($this->ledger, [
             ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
             ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
@@ -1403,5 +1414,103 @@ PHP;
         $sorted = $times;
         sort($sorted);
         $this->assertSame($sorted, $times);
+    }
+
+    public function test_every_guard_function_pins_its_search_path(): void
+    {
+        // Found by name, not from the migration's own list: a function added later is covered too.
+        $unpinned = DB::select("select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = current_schema() and p.proname like 'accounting\\_%'
+              and not coalesce(array_to_string(p.proconfig, ',') like '%search_path=pg_catalog, public, pg_temp%', false)");
+
+        $this->assertSame([], array_map(fn ($r) => $r->proname, $unpinned));
+        $this->assertGreaterThanOrEqual(15, DB::selectOne("select count(*) as n from pg_proc where proname like 'accounting\\_%'")->n);
+    }
+
+    public function test_ledger_settings_are_guarded_by_the_database_too(): void
+    {
+        $ledger = fn (array $change) => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update($change);
+        $ledger(['exchange_account' => '7900', 'fiscal_year_start_month' => 4]);      // nothing used yet
+        $ledger(['fiscal_year_start_month' => 1]);
+        $this->useExchangeAccount('7900');
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+            ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('fx', '1', 'buy', '2026-02-10', 'Buy USDT')
+            ->increase('1150', 1_000000, currency: 'USDT', baseAmount: 100)->decrease('1100', 100));
+        $ledger(['starts_on' => '2025-06-01']);                                        // earlier: allowed
+        $ledger(['starts_on' => '2026-01-01']);
+
+        $this->assertRefused(fn () => $ledger(['starts_on' => '2026-02-11']), 'start past an entry', 'never past an entry');
+        $this->assertRefused(fn () => $ledger(['fiscal_year_start_month' => 4]), 'fiscal year start', 'keeps its calendar');
+        $this->assertRefused(fn () => $ledger(['calendar' => 'Other\\Calendar']), 'calendar', 'keeps its calendar');
+        $this->assertRefused(fn () => $ledger(['exchange_account' => '7950']), 'used exchange account', 'stays the exchange account');
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->assertRefused(fn () => $ledger(['starts_on' => '2025-06-01']), 'start after a hard close', 'never past an entry');
+    }
+
+    public function test_never_negative_turns_on_after_use_but_not_off(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+        $cash = fn (bool $on) => DB::table('accounting_accounts')->where('id', $this->ledger->account('1100')->getKey())->update(['never_negative' => $on]);
+
+        $this->assertSame(1, $cash(true));
+        $this->assertRefused(fn () => $cash(false), 'never_negative turned off', 'posting rules are fixed');
+
+        $this->accounting->seedChart($this->ledger, [['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue']]);
+        $this->assertRefused(
+            fn () => DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['exchange_account' => '1100']),
+            'used account as exchange account', 'only an unused account',
+        );
+        $this->useExchangeAccount('7900');
+        $this->assertRefused(
+            fn () => DB::table('accounting_accounts')->where('id', $this->ledger->account('7900')->getKey())->update(['never_negative' => true]),
+            'never_negative on the exchange account', 'never never_negative',
+        );
+    }
+
+    public function test_preparing_periods_waits_for_the_ledger_before_the_period_lock(): void
+    {
+        // A close holds the ledger, then creates a period (the period lock).
+        DB::beginTransaction();
+        try {
+            Ledger::query()->whereKey($this->ledger->getKey())->lockForUpdate()->first();
+            app(PeriodManager::class)->ensure($this->ledger, '2026-02');
+            // Taking the period lock first, then waiting for the ledger, would deadlock with it.
+            $error = $this->onSecondConnection(fn () => $this->accounting->preparePeriods($this->ledger, '2026-05-01', '2026-06-30'));
+        } finally {
+            DB::rollBack();
+        }
+        $this->assertStringContainsString('55P03', (string) $error);
+        $this->assertStringNotContainsString('accounting_periods_guard', (string) $error);
+    }
+
+    public function test_verify_finds_breaches_planted_past_the_triggers(): void
+    {
+        $this->startBooksOn('2026-02-01');
+        $this->accounting->post($this->ledger, $this->sale('S1', 300, '2026-02-10'));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+        $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-03-10'));
+        $original = $this->accounting->post($this->ledger, $this->sale('S3', 50, '2026-03-11'));
+        $reversal = $this->accounting->reverse($this->ledger, $original, 'typo');
+
+        // A superuser session with triggers off, as the docs warn about.
+        DB::transaction(function () use ($reversal) {
+            DB::statement('set local session_replication_role = replica');
+            DB::table('accounting_transfers')->where('entry_date', '2026-02-10')->update(['amount' => 200, 'base_amount' => 200]);
+            DB::table('accounting_entries')->where('number', 'JE-2026-000002')->update(['number' => 'JE-2026-000009']);
+            DB::table('accounting_transfers')->where('entry_id', $reversal->getKey())->update(['amount' => 40, 'base_amount' => 40]);
+            DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['starts_on' => '2026-03-01']);
+        });
+
+        $breaches = $this->accounting->verify([$this->ledger->fresh()])->breaches;
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $breaches);
+        foreach (['closed_periods_unchanged: closed period 2026-02 changed since its close',
+            'numbers_are_gapless: JE-2026-* has 4 entries numbered 1..9 for 4 issued numbers',
+            "reversals_mirror_originals: reversal {$reversal->getKey()} is not the mirror of its original"] as $expected) {
+            $this->assertContains($expected, $messages);
+        }
+        $this->assertContains('entries_within_their_period', array_map(fn ($b) => $b->invariant, $breaches));
     }
 }

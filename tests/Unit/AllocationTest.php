@@ -32,9 +32,35 @@ class AllocationTest extends TestCase
         $this->assertSame([PHP_INT_MIN], Allocation::split(PHP_INT_MIN, [1]));
     }
 
+    public function test_each_part_is_within_one_of_its_exact_share_and_ties_go_to_earlier_keys(): void
+    {
+        $this->assertSame([2, 2, 1, 1, 1], Allocation::split(7, [1, 1, 1, 1, 1]));
+        $this->assertSame(['b' => 4, 'a' => 3], Allocation::split(7, ['b' => 1, 'a' => 1]));
+        $this->assertSame([-2, -2, -1, -1, -1], Allocation::split(-7, [1, 1, 1, 1, 1]));
+
+        mt_srand(11);
+        for ($i = 0; $i < 300; $i++) {
+            $total = mt_rand(-1_000_000, 1_000_000);
+            $weights = array_map(fn () => mt_rand(0, 1_000), range(1, mt_rand(1, 9)));
+            $weights[0] += 1;
+            $parts = Allocation::split($total, $weights);
+            foreach ($weights as $k => $w) {
+                $this->assertLessThan(1, abs($parts[$k] - $total * $w / array_sum($weights)));
+            }
+            // A negative total splits as the mirror of its positive.
+            $this->assertSame(array_map(fn (int $p) => -$p, $parts), Allocation::split(-$total, $weights));
+        }
+    }
+
     public function test_weights_must_be_usable(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        Allocation::split(100, [0, 0]);
+        foreach ([[], [0, 0], [1, -1], [1, 1.5], ['a' => '2']] as $weights) {
+            try {
+                Allocation::split(100, $weights);
+                $this->fail('split by unusable weights '.json_encode($weights));
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
     }
 }

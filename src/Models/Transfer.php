@@ -11,7 +11,10 @@ use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 /**
  * One stored, balanced transfer: `amount` of `currency` (and `base_amount`
  * of the base currency) on the debit side of one account and the credit
- * side of another. Written only by the package; you write lines.
+ * side of another. Written only by the package; you write lines. Which
+ * debit is paired with which credit carries no meaning: read an entry's
+ * lines through accounting_transfer_sides, summed per account, party and
+ * currency, never a transfer's two accounts as "from" and "to".
  *
  * @property int $id
  * @property string $entry_id
@@ -46,7 +49,7 @@ class Transfer extends Model
     protected function casts(): array
     {
         return [
-            'entry_date' => 'immutable_date',
+            'entry_date' => 'immutable_date:Y-m-d',
             'seq' => 'integer',
             'amount' => 'integer',
             'base_amount' => 'integer',

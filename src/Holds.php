@@ -28,11 +28,14 @@ use Jd1378\Accounting\Support\Ints;
  *   $holds->release($withdrawal);                    // cancelled: back to the user
  *
  * `from` and `heldIn` are two liability accounts (e.g. "User balances" and
- * "Withdrawals pending"): a hold is money the business owes someone. Mark
- * `from` never_negative so a hold can never exceed what the user has. On
+ * "Withdrawals pending"): a hold is money the business owes someone. `from`
+ * must be never_negative, so a hold can never exceed what the user has. On
  * `heldIn` the party is the held document itself, so every hold is a balance
  * of its own: a revaluation re-measures each hold apart, and settle or
  * release takes that balance whole, whatever revaluations it went through.
+ * Do not mark `heldIn` never_negative: outcomes are exact anyway, and every
+ * hold would leave a lock row behind. Every hold entry is dated today in the
+ * ledger's timezone.
  * For a foreign-currency hold, `baseAmount` is what the held units carry on
  * `from` (all of its base value when the whole balance is held, else the
  * share under your cost formula), not today's value: place() writes it on
@@ -85,6 +88,9 @@ final class Holds
             || $fromAccount->contra || $heldAccount->contra) {
             throw new InvalidEntry('A hold moves money owed to someone between two liability accounts.');
         }
+        if (! $fromAccount->never_negative) {
+            throw new InvalidEntry("Account {$fromAccount->code} is not never_negative, so a hold could exceed what the user has; mark it never_negative.");
+        }
         if ($heldAccount->parties === PartyRule::None) {
             throw new InvalidEntry("Account {$heldAccount->code} takes no party, but a hold is kept on its held account under the held document as party.");
         }
@@ -107,12 +113,12 @@ final class Holds
     /**
      * The held money left the business: it comes out of the held account and
      * out of $paidFrom (e.g. the hot wallet). The held account leaves at the
-     * hold's carrying value: its whole balance there. For a foreign-currency hold,
-     * give $paidBaseAmount: what the units paid carry on $paidFrom under your
-     * cost formula. The difference to the hold's carrying value is posted as
-     * an exchange gain or loss in the same entry. Left null, the asset leaves
-     * at the hold's carrying value, which is right only when the two carry
-     * the units at the same value.
+     * hold's carrying value: its whole balance there. A foreign-currency hold
+     * needs $paidBaseAmount: what the units paid carry on $paidFrom under your
+     * cost formula (its own carrying value, which a hold entry, never
+     * reversed, could not correct later). The difference to the hold's
+     * carrying value is posted as an exchange gain or loss in the same entry.
+     * Keep it with the document: a retry must pass the same value.
      */
     public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, ?int $paidBaseAmount = null): Entry
     {
@@ -122,7 +128,10 @@ final class Holds
             if ($paidBaseAmount !== null && $line['base'] === null && $paidBaseAmount !== $line['amount']) {
                 throw new InvalidEntry('A hold in the base currency is paid at its amount; it takes no other paidBaseAmount.');
             }
-            $paidBase = $line['base'] === null ? null : ($paidBaseAmount ?? $line['base']);
+            if ($paidBaseAmount === null && $line['base'] !== null) {
+                throw new InvalidEntry("A {$line['currency']} hold is settled with paidBaseAmount: what the units paid carry on account {$paid->code}.");
+            }
+            $paidBase = $line['base'] === null ? null : $paidBaseAmount;
             $draft = $this->draft($source, self::END, $description ?? 'Hold settled', $actor)
                 ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Settled')
                 ->decrease($paid, $line['amount'], null, $line['currency'], $paidBase, 'Settled');
@@ -173,16 +182,18 @@ final class Holds
         return $purpose === self::PLACE || $purpose === self::END;
     }
 
-    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model}, string): EntryDraft  $draft */
+    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model}): EntryDraft  $draft */
     private function end(Model $source, callable $draft): Entry
     {
         // Lock order as in posting: the ledger (shared), then the placement.
         return AccountingDb::connection()->transaction(function () use ($source, $draft) {
             Ledger::query()->whereKey($this->ledger->getKey())->sharedLock()->firstOrFail();
             try {
-                return $this->poster->post($this->ledger, $draft($this->held($source), self::END));
+                return $this->poster->post($this->ledger, $draft($this->held($source)));
             } catch (IdempotencyConflict $e) {
-                throw new InvalidEntry('This hold already ended with another outcome; a hold ends exactly once.', 0, $e);
+                $ended = $this->entry($source, self::END)?->description ?? '';
+                throw new InvalidEntry("This hold already ended ({$ended}) with another outcome or other amounts; a hold ends exactly once, "
+                    .'and a retry passes the values of the first call (keep paidBaseAmount with the document).', 0, $e);
             }
         });
     }

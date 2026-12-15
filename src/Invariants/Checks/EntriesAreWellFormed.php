@@ -16,11 +16,11 @@ use Jd1378\Accounting\Support\AccountingDb;
  * PostgreSQL and MySQL these are CHECK constraints and foreign keys; on
  * SQLite this is the only check.
  */
-final class EntriesBalance implements Invariant
+final class EntriesAreWellFormed implements Invariant
 {
     public function name(): string
     {
-        return 'entries_balance';
+        return 'entries_well_formed';
     }
 
     public function check(Ledger $ledger): iterable

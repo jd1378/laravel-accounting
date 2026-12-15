@@ -53,6 +53,10 @@ final class CurrencyBook
         if (isset($this->decimals[$code])) {
             return $this->decimals[$code];
         }
+        // Before the lookup: a case-insensitive collation (MySQL) would find 'USD' for 'usd'.
+        if (! preg_match('/\A[A-Z0-9]{2,10}\z/', $code)) {
+            throw new InvalidArgumentException("A currency code is 2-10 upper-case letters or digits (got {$code}).");
+        }
         $decimals = Currency::query()->whereKey($code)->value('decimals')
             ?? throw new InvalidEntry("Unknown currency {$code}; define it first.");
         // Cached once committed: a definition that rolls back is forgotten.

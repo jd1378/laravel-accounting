@@ -18,6 +18,8 @@ final class StatementLine
         public readonly int $credit,
         /** Natural-sign running balance after this line. */
         public readonly int $balance,
+        /** The currency whose units these amounts are; null: base amounts across currencies. */
+        public readonly ?string $currency = null,
     ) {
     }
 }

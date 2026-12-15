@@ -12,7 +12,7 @@ class InvariantsTest extends TestCase
     public function test_a_healthy_ledger_passes_every_check(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
-        $this->accounting->reverse($this->accounting->post($this->ledger, $this->sale('S2', 500, '2026-01-11')), 'dup');
+        $this->accounting->reverse($this->ledger, $this->accounting->post($this->ledger, $this->sale('S2', 500, '2026-01-11')), 'dup');
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
         $this->accounting->post($this->ledger, $this->sale('S3', 700));
 
@@ -44,7 +44,7 @@ class InvariantsTest extends TestCase
         $tamper();
         $names = array_map(fn ($b) => $b->invariant, $this->accounting->verify()->breaches);
 
-        $this->assertContains('entries_balance', $names);
+        $this->assertContains('entries_well_formed', $names);
         $this->assertContains('closed_periods_unchanged', $names);
         $this->artisan('accounting:verify')->assertExitCode(1);
     }
@@ -87,8 +87,8 @@ class InvariantsTest extends TestCase
         }
 
         $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
-        $this->assertCount(2, preg_grep('/^entries_balance: transfer \d+ is malformed/', $messages));
-        $this->assertCount(1, preg_grep('/^entries_balance: entry \w+ has 0 of its 0 transfers/', $messages));
+        $this->assertCount(2, preg_grep('/^entries_well_formed: transfer \d+ is malformed/', $messages));
+        $this->assertCount(1, preg_grep('/^entries_well_formed: entry \w+ has 0 of its 0 transfers/', $messages));
         $this->assertCount(2, preg_grep('/^transfers_match_their_accounts: debit side/', $messages));
     }
 
@@ -128,7 +128,7 @@ class InvariantsTest extends TestCase
 
     public function test_a_check_that_cannot_load_does_not_hide_the_others(): void
     {
-        config(['accounting.invariants' => ['App\\NoSuchCheck', \Jd1378\Accounting\Invariants\Checks\EntriesBalance::class]]);
+        config(['accounting.invariants' => ['App\\NoSuchCheck', \Jd1378\Accounting\Invariants\Checks\EntriesAreWellFormed::class]]);
 
         $breaches = $this->accounting->verify()->breaches;
 
@@ -154,22 +154,22 @@ class InvariantsTest extends TestCase
     public function test_a_mirrored_reversal_of_another_ledgers_entry_is_reported(): void
     {
         if (self::usingPgsql()) {
-            $this->markTestSkipped('PostgreSQL refuses a cross-ledger reversal itself.');
+            $this->markTestSkipped('The reversal foreign key carries the ledger; SQLite lets the test switch it off.');
         }
-        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
         ]);
         $theirs = $this->accounting->post($other, $this->sale('S1', 100));
         $period = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($this->ledger, '2026-03');
         $id = (string) \Illuminate\Support\Str::ulid();
-        DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $period->getKey(),
-            'entry_date' => '2026-03-10', 'description' => 'forged', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
-            'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'reverses_entry_id' => $theirs->getKey(),
-            'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
         // A row that mirrors theirs, by account id, in this ledger: the mirror check alone would pass it.
         DB::statement('PRAGMA foreign_keys = OFF');
         try {
+            DB::table('accounting_entries')->insert(['id' => $id, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $period->getKey(),
+                'entry_date' => '2026-03-10', 'description' => 'forged', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
+                'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1, 'reverses_entry_id' => $theirs->getKey(),
+                'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => now()]);
             DB::table('accounting_transfers')->insert([
                 'entry_id' => $id, 'ledger_id' => $this->ledger->getKey(), 'entry_date' => '2026-03-10', 'seq' => 1,
                 'debit_account_id' => $other->account('4000')->getKey(), 'credit_account_id' => $other->account('1100')->getKey(),
@@ -251,7 +251,7 @@ class InvariantsTest extends TestCase
 
     public function test_rows_stay_in_their_ledger_on_every_driver(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($other, [['code' => '1000', 'name' => 'Assets', 'type' => 'asset', 'postable' => false]]);
         $theirPeriod = app(\Jd1378\Accounting\Periods\PeriodManager::class)->ensure($other, '2026-03');
 
@@ -264,7 +264,7 @@ class InvariantsTest extends TestCase
                 'ledger_id' => $this->ledger->getKey(), 'code' => '1999', 'name' => 'x', 'type' => 'asset', 'parent_id' => $other->account('1000')->getKey()]),
             'reversal of a reversal' => function () {
                 $original = $this->accounting->post($this->ledger, $this->sale('S1'));
-                $reversal = $this->accounting->reverse($original, 'typo');
+                $reversal = $this->accounting->reverse($this->ledger, $original, 'typo');
                 DB::table('accounting_entries')->insert(['id' => (string) \Illuminate\Support\Str::ulid(),
                     'ledger_id' => $this->ledger->getKey(), 'period_id' => $reversal->period_id, 'entry_date' => '2026-03-10', 'description' => 'x',
                     'source_type' => 'raw', 'source_id' => '2', 'purpose' => 'raw', 'fingerprint' => str_repeat('0', 64), 'transfer_count' => 1,
@@ -285,12 +285,13 @@ class InvariantsTest extends TestCase
     public function test_a_stored_fiscal_year_the_calendar_disagrees_with_is_a_breach(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1'));      // 2026-03, fiscal year 2026
+        // A raw row with the right bounds and a wrong year (the ledger's calendar starts in January).
+        DB::table('accounting_periods')->insert(['id' => strtolower((string) \Illuminate\Support\Str::ulid()), 'ledger_id' => $this->ledger->getKey(),
+            'key' => '2026-05', 'fiscal_year' => '2025', 'starts_on' => '2026-05-01', 'ends_before' => '2026-06-01', 'status' => 'open']);
 
-        // The same rows read with an April fiscal year start (a changed config).
-        $check = new \Jd1378\Accounting\Invariants\Checks\EntriesWithinTheirPeriod(new \Jd1378\Accounting\Periods\MonthlyCalendar(4));
-        $messages = array_map(fn ($b) => $b->message, iterator_to_array($check->check($this->ledger), false));
+        $messages = array_map(fn ($b) => $b->message, iterator_to_array((new \Jd1378\Accounting\Invariants\Checks\EntriesWithinTheirPeriod)->check($this->ledger), false));
 
-        $this->assertSame(['period 2026-03 is stored in fiscal year 2026; the calendar says 2025'], $messages);
+        $this->assertSame(['period 2026-05 is stored in fiscal year 2025; the calendar says 2026'], $messages);
     }
 
     public function test_numbers_in_a_non_canonical_form_cannot_hide_a_gap(): void
@@ -336,13 +337,19 @@ class InvariantsTest extends TestCase
             ->assertExitCode(1);
     }
 
-    public function test_verify_fails_when_no_invariant_is_configured(): void
+    public function test_the_built_in_checks_run_whatever_the_config_lists(): void
     {
+        // A published config with an empty (or old) list must not switch them off.
         config(['accounting.invariants' => []]);
+        $this->accounting->seedChart($this->ledger, [['code' => '2150', 'name' => 'Wallets', 'type' => 'liability', 'parties' => 'required', 'never_negative' => true]]);
+        $deposit = $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '1', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1100', 100)->increase('2150', 100, $this->customer));
+        $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdrawal')
+            ->decrease('2150', 100, $this->customer)->decrease('1100', 100));
+        $this->accounting->reverse($this->ledger, $deposit, 'charged back');
 
-        $this->artisan('accounting:verify')
-            ->expectsOutputToContain('nothing was checked')
-            ->assertExitCode(1);
+        $this->assertSame(['never_negative_balances'], array_map(fn ($b) => $b->invariant, $this->accounting->verify()->breaches));
+        $this->artisan('accounting:verify')->assertExitCode(1);
     }
 
     public function test_a_hard_closed_period_set_back_to_open_is_reported(): void
@@ -360,5 +367,34 @@ class InvariantsTest extends TestCase
         $this->assertContains('period 2026-01 is open but carries a hard-close record or certificate; a hard close is final', $messages);
         $this->assertContains('closed period 2026-01 changed since its close', $messages);
         $this->artisan('accounting:verify')->assertExitCode(1);
+    }
+
+    public function test_an_entry_before_the_books_start_and_a_reversed_year_end_close_are_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses the raw start change; its breaches are planted in PostgresGuardsTest.');
+        }
+        config(['accounting.numbering.enabled' => false]);
+        $this->startBooksOn('2025-01-01');
+        $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-10'));
+        $close = $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        // Raw writes the package refuses: a mirror of the close, and a start moved past an entry.
+        $reversal = strtolower((string) \Illuminate\Support\Str::ulid());
+        DB::table('accounting_entries')->insert(['id' => $reversal, 'ledger_id' => $this->ledger->getKey(), 'period_id' => $close->period_id,
+            'entry_date' => $close->entry_date->toDateString(), 'description' => 'raw', 'source_type' => 'raw', 'source_id' => '1', 'purpose' => 'raw',
+            'fingerprint' => str_repeat('0', 64), 'transfer_count' => $close->transfer_count, 'is_adjustment' => true,
+            'reverses_entry_id' => $close->getKey(), 'is_reversal' => true, 'reversed_is_reversal' => false, 'created_at' => '2026-03-15 10:00:00']);
+        foreach ($close->transfers as $i => $t) {
+            DB::table('accounting_transfers')->insert(['entry_id' => $reversal, 'ledger_id' => $t->ledger_id, 'entry_date' => $t->entry_date->toDateString(),
+                'seq' => $i + 1, 'debit_account_id' => $t->credit_account_id, 'credit_account_id' => $t->debit_account_id,
+                'currency' => $t->currency, 'base_currency' => $t->base_currency, 'amount' => $t->amount, 'base_amount' => $t->base_amount, 'kind' => $t->kind->value]);
+        }
+        DB::table('accounting_ledgers')->where('id', $this->ledger->getKey())->update(['starts_on' => '2025-07-01']);
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertSame([
+            "entries_within_their_period: entry {$sale->getKey()} is dated before the books start (2025-07-01)",
+            "reversals_mirror_originals: entry {$reversal} reverses a year-end close or a hold entry, which are never reversed",
+        ], $messages);
     }
 }

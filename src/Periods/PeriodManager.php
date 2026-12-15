@@ -4,6 +4,7 @@ namespace Jd1378\Accounting\Periods;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Jd1378\Accounting\Enums\AccountType;
@@ -12,34 +13,23 @@ use Jd1378\Accounting\Exceptions\PeriodClosed;
 use Jd1378\Accounting\Exceptions\PeriodNotClosable;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
-use Jd1378\Accounting\Models\PeriodBalance;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Actor;
-use Jd1378\Accounting\Support\Ints;
 use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * Locking protocol: every posting holds the ledger row FOR SHARE until it
  * commits; closing a period takes it FOR UPDATE. So a close waits for
  * in-flight postings and a posting waits for an in-flight close, and the
- * "is this period open?" read can never be stale at commit time.
+ * "is this period open?" read can never be stale at commit time. The full
+ * lock order is in ARCHITECTURE.md ("Lock order").
+ *
+ * Period rows are written here only, through the query builder: the Period
+ * model refuses Eloquent writes.
  */
 final class PeriodManager
 {
-    public function __construct(private readonly PeriodCalendar $calendar)
-    {
-    }
-
-    public function calendar(): PeriodCalendar
-    {
-        return $this->calendar;
-    }
-
-    /**
-     * Inside the caller's transaction, first thing: share-lock the ledger and
-     * return its current row. Lock order everywhere is ledger, then counter,
-     * then period, so concurrent postings cannot deadlock on each other.
-     */
+    /** Inside the caller's transaction, first thing: share-lock the ledger and return its current row. */
     public function lockForPosting(Ledger $ledger): Ledger
     {
         return Ledger::query()->whereKey($ledger->getKey())->sharedLock()->firstOrFail();
@@ -58,34 +48,23 @@ final class PeriodManager
         if ($day < $locked->starts_on->toDateString()) {
             throw new PeriodClosed("{$day} is before the books start ({$locked->starts_on->toDateString()}).");
         }
-        if ($this->closedThrough($locked) > $day) {
+        [$closedThrough, $lockedThrough] = $this->watermarks($locked);
+        if ($closedThrough > $day) {
             throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
         }
-        $behindSoftClose = $this->lockedThrough($locked) > $day;
-        if (! $adjustment && $behindSoftClose) {
+        if (! $adjustment && $lockedThrough > $day) {
             throw new PeriodClosed("{$day} is inside a soft-closed period; only adjustments may post there.");
         }
 
-        $key = $this->calendar->key($date);
-        $period = $this->ensure($locked, $key);
-        if ($period->isClosed() || ($period->isSoftClosed() && ! $adjustment)) {
-            throw new PeriodClosed("{$day} is inside a closed period; post the correction in an open period.");
-        }
-
-        return $period;
-    }
-
-    /** Whether an ordinary (non-adjustment) entry may be dated $day. */
-    public function isOpenOn(Ledger $ledger, string $day): bool
-    {
-        return $this->accepts($ledger, $day, false);
+        return $this->ensure($locked, $locked->calendar()->key($date));
     }
 
     /** Whether an entry (an adjustment when $adjustment) may be dated $day. */
     public function accepts(Ledger $ledger, string $day, bool $adjustment): bool
     {
-        return $ledger->starts_on->toDateString() <= $day
-            && ($adjustment ? $this->closedThrough($ledger) : $this->lockedThrough($ledger)) <= $day;
+        [$closedThrough, $lockedThrough] = $this->watermarks($ledger);
+
+        return $ledger->starts_on->toDateString() <= $day && ($adjustment ? $closedThrough : $lockedThrough) <= $day;
     }
 
     /**
@@ -101,22 +80,27 @@ final class PeriodManager
         if ($from->toDateString() > $to->toDateString()) {
             throw new InvalidArgumentException("Period range starts after it ends ({$from->toDateString()} > {$to->toDateString()}).");
         }
-        $first = max($from->toDateString(), $ledger->starts_on->toDateString(), $this->lockedThrough($ledger));
-        if ($first > $to->toDateString()) {
-            return;
-        }
-        $key = $this->calendar->key(CarbonImmutable::parse($first, 'UTC'));
-        $last = $this->calendar->key($to);
-        while (true) {
-            $this->ensure($ledger, $key);
-            if ($key === $last) {
+        AccountingDb::connection()->transaction(function () use ($ledger, $from, $to) {
+            // The ledger first, as every other path that creates a period.
+            $ledger = $this->lockForPosting($ledger);
+            $calendar = $ledger->calendar();
+            $first = max($from->toDateString(), $ledger->starts_on->toDateString(), $this->watermarks($ledger)[1]);
+            if ($first > $to->toDateString()) {
                 return;
             }
-            $key = $this->calendar->key($this->calendar->bounds($key)[1]);
-        }
+            $key = $calendar->key(CarbonImmutable::parse($first, 'UTC'));
+            $last = $calendar->key($to);
+            while (true) {
+                $this->ensure($ledger, $key);
+                if ($key === $last) {
+                    return;
+                }
+                $key = $calendar->key($calendar->bounds($key)[1]);
+            }
+        });
     }
 
-    /** Find or create the period row for $key (race-safe). */
+    /** Find or create the period row for $key (race-safe). The caller holds the ledger lock. */
     public function ensure(Ledger $ledger, string $key): Period
     {
         $existing = Period::query()
@@ -130,12 +114,13 @@ final class PeriodManager
         // The overlap guard reads the periods other writers committed; a
         // REPEATABLE READ snapshot could miss one (and a racing insert's row).
         AccountingDb::assertReadCommitted('Creating a period');
-        [$start, $end] = $this->calendar->bounds($key);
-        Period::query()->insertOrIgnore([
-            'id' => (string) Str::ulid(),
+        $calendar = $ledger->calendar();
+        [$start, $end] = $calendar->bounds($key);
+        AccountingDb::connection()->table('accounting_periods')->insertOrIgnore([
+            'id' => strtolower((string) Str::ulid()),
             'ledger_id' => $ledger->getKey(),
             'key' => $key,
-            'fiscal_year' => $this->calendar->fiscalYear($key),
+            'fiscal_year' => $calendar->fiscalYear($key),
             'starts_on' => $start->toDateString(),
             'ends_before' => $end->toDateString(),
             'status' => PeriodStatus::Open->value,
@@ -151,24 +136,24 @@ final class PeriodManager
     /** The exclusive end date of the latest hard-closed period, or '' if none. */
     public function closedThrough(Ledger $ledger): string
     {
-        return $this->endOfLatest($ledger, [PeriodStatus::Closed]);
+        return $this->watermarks($ledger)[0];
     }
 
-    /** The exclusive end date of the latest soft- or hard-closed period, or ''. */
-    public function lockedThrough(Ledger $ledger): string
+    /**
+     * The exclusive end dates of the latest hard-closed period and of the
+     * latest soft- or hard-closed one ('' for none), in one read.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function watermarks(Ledger $ledger): array
     {
-        return $this->endOfLatest($ledger, [PeriodStatus::SoftClosed, PeriodStatus::Closed]);
-    }
-
-    /** @param  list<PeriodStatus>  $statuses */
-    private function endOfLatest(Ledger $ledger, array $statuses): string
-    {
-        $end = Period::query()
+        $row = AccountingDb::connection()->table('accounting_periods')
             ->where('ledger_id', $ledger->getKey())
-            ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $statuses))
-            ->max('ends_before');
+            ->whereIn('status', [PeriodStatus::SoftClosed->value, PeriodStatus::Closed->value])
+            ->selectRaw('max(case when status = ? then ends_before end) as closed, max(ends_before) as locked', [PeriodStatus::Closed->value])
+            ->first();
 
-        return $end === null ? '' : substr((string) $end, 0, 10);
+        return [substr((string) ($row->closed ?? ''), 0, 10), substr((string) ($row->locked ?? ''), 0, 10)];
     }
 
     /**
@@ -195,12 +180,12 @@ final class PeriodManager
             $this->assertEnded($ledger, $period);
             $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open], 'Soft-close');
 
-            $period->forceFill([
-                'status' => PeriodStatus::SoftClosed,
-                'soft_closed_at' => CarbonImmutable::now(),
+            $this->write([$period->getKey()], [
+                'status' => PeriodStatus::SoftClosed->value,
+                'soft_closed_at' => UtcDateTime::now(),
                 'soft_closed_by_type' => $actor?->getMorphClass(),
                 'soft_closed_by_id' => $actor === null ? null : (string) $actor->getKey(),
-            ])->save();
+            ]);
 
             // On PostgreSQL the trigger stamps the time: return what is stored.
             return $period->refresh();
@@ -211,7 +196,9 @@ final class PeriodManager
      * Reopen a soft-closed period and every later soft-closed one, so a soft
      * close never sits after an open period (refused once it, or a later
      * one, is hard-closed). On an open or missing period it reopens the
-     * later soft closes.
+     * later soft closes. Returns the period named; the periods' rows keep
+     * only the latest reopen, so record the reason, and which periods a
+     * cascade reopened, in your application.
      */
     public function reopen(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
@@ -221,28 +208,31 @@ final class PeriodManager
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A reopen');
             $this->assertAfterStart($ledger, $key);
+            $start = $ledger->calendar()->bounds($key)[0]->toDateString();
             $existing = Period::query()->where('ledger_id', $ledger->getKey())->where('key', $key)->first();
             $softClosed = Period::query()
                 ->where('ledger_id', $ledger->getKey())
                 ->where('status', PeriodStatus::SoftClosed->value)
-                ->where('starts_on', '>=', $this->calendar->bounds($key)[0]->toDateString())
-                ->get();
-            if ($existing?->status === PeriodStatus::Open && $softClosed->isEmpty()) {
+                ->where('starts_on', '>=', $start)
+                ->pluck('id')->all();
+            if ($existing?->status === PeriodStatus::Open && $softClosed === []) {
                 return $existing;
             }
             // Checked before a row is created: an open row behind a hard close
             // would block every later close.
-            if ($existing?->isClosed() || $this->closedThrough($ledger) > $this->calendar->bounds($key)[0]->toDateString()) {
+            if ($existing?->isClosed() || $this->closedThrough($ledger) > $start) {
                 throw new PeriodNotClosable("Period {$key} is behind a hard close and cannot reopen.");
             }
             $period = $existing ?? $this->ensure($ledger, $key);
             // The soft close stays on record next to the reopen.
-            $softClosed->each(fn (Period $p) => $p->forceFill([
-                'status' => PeriodStatus::Open,
-                'reopened_at' => CarbonImmutable::now(),
-                'reopened_by_type' => $actor?->getMorphClass(),
-                'reopened_by_id' => $actor === null ? null : (string) $actor->getKey(),
-            ])->save());
+            if ($softClosed !== []) {
+                $this->write($softClosed, [
+                    'status' => PeriodStatus::Open->value,
+                    'reopened_at' => UtcDateTime::now(),
+                    'reopened_by_type' => $actor?->getMorphClass(),
+                    'reopened_by_id' => $actor === null ? null : (string) $actor->getKey(),
+                ]);
+            }
 
             return $period->refresh();
         });
@@ -257,9 +247,10 @@ final class PeriodManager
      */
     private function assertYearClosed(Ledger $ledger, Period $period): void
     {
+        $calendar = $ledger->calendar();
         // The latest year end on or before the period's end: its own year's,
         // or else the end of the year before it.
-        [$yearStart, $yearEnd] = $this->calendar->fiscalYearBounds($this->calendar->fiscalYear($period->key));
+        [$yearStart, $yearEnd] = $calendar->fiscalYearBounds($calendar->fiscalYear($period->key));
         $latest = $period->ends_before->toDateString() === $yearEnd->toDateString() ? $yearEnd->toDateString() : $yearStart->toDateString();
         // Every year end this close would newly cover is checked, not only the
         // latest: a running total that is zero at one year end (a reversal in
@@ -275,7 +266,7 @@ final class PeriodManager
             ->distinct()
             ->pluck('fiscal_year');
         foreach ($years as $year) {
-            $yearEnds[] = $this->calendar->fiscalYearBounds((string) $year)[1]->toDateString();
+            $yearEnds[] = $calendar->fiscalYearBounds((string) $year)[1]->toDateString();
         }
         $yearEnds = array_unique(array_filter($yearEnds, fn (string $end) => $end > $closedThrough && $end <= $latest));
         sort($yearEnds);
@@ -291,7 +282,7 @@ final class PeriodManager
                 ->selectRaw('1')
                 ->exists();
             if ($unclosed) {
-                $year = $this->calendar->fiscalYear($this->calendar->key(CarbonImmutable::parse($end, 'UTC')->subDay()));
+                $year = $calendar->fiscalYear($calendar->key(CarbonImmutable::parse($end, 'UTC')->subDay()));
                 throw new PeriodNotClosable("Post the year-end close of fiscal year {$year} before hard-closing {$period->key}.");
             }
         }
@@ -300,7 +291,7 @@ final class PeriodManager
     /** A period wholly before the books start holds nothing to close, and its row would block later closes. */
     private function assertAfterStart(Ledger $ledger, string $key): void
     {
-        if ($this->calendar->bounds($key)[1]->toDateString() <= $ledger->starts_on->toDateString()) {
+        if ($ledger->calendar()->bounds($key)[1]->toDateString() <= $ledger->starts_on->toDateString()) {
             throw new PeriodNotClosable("Period {$key} is before the books start ({$ledger->starts_on->toDateString()}).");
         }
     }
@@ -313,38 +304,33 @@ final class PeriodManager
         }
     }
 
-    /** @param  list<PeriodStatus>  $blocking */
+    /**
+     * With sequential_close on, every period from the books start up to this
+     * one must have a row that is not $blocking. A month nobody posted in has
+     * no row: it blocks too, so it cannot be skipped by its absence (close
+     * it, which creates its row). Read-only: nothing is created here.
+     *
+     * @param  list<PeriodStatus>  $blocking
+     */
     private function assertNoEarlier(Ledger $ledger, Period $period, array $blocking, string $verb): void
     {
         if (! config('accounting.periods.sequential_close', true)) {
             return;
         }
-        // An earlier row that blocks is refused before any gap gets a row.
-        $this->refuseEarlier($ledger, $period, $blocking, $verb);
-        // A month nobody posted in has no row yet; give every period between
-        // the books' start and this one a row, so an earlier open month
-        // cannot be skipped by its absence.
-        $first = $ledger->starts_on->toDateString();
-        if ($first < $period->starts_on->toDateString()) {
-            $this->ensureRange($ledger, CarbonImmutable::parse($first, 'UTC'), $period->starts_on->subDay());
-        }
-        $this->refuseEarlier($ledger, $period, $blocking, $verb);
-    }
-
-    /** @param  list<PeriodStatus>  $blocking */
-    private function refuseEarlier(Ledger $ledger, Period $period, array $blocking, string $verb): void
-    {
-        // A row wholly before the books start holds nothing and can never
-        // close (rows made before the start was set or moved later): skip it.
-        $earlier = Period::query()
+        $start = $ledger->starts_on->toDateString();
+        $rows = Period::query()
             ->where('ledger_id', $ledger->getKey())
-            ->whereIn('status', array_map(fn (PeriodStatus $s) => $s->value, $blocking))
             ->where('starts_on', '<', $period->starts_on->toDateString())
-            ->where('ends_before', '>', $ledger->starts_on->toDateString())
-            ->orderBy('starts_on')
-            ->value('key');
-        if ($earlier !== null) {
-            throw new PeriodNotClosable("{$verb} {$earlier} before {$period->key}.");
+            ->where('ends_before', '>', $start)
+            ->get()->keyBy('key');
+        $calendar = $ledger->calendar();
+        $key = $calendar->key(CarbonImmutable::parse($start, 'UTC'));
+        while ($calendar->bounds($key)[0]->toDateString() < $period->starts_on->toDateString()) {
+            $row = $rows[$key] ?? null;
+            if ($row === null || in_array($row->status, $blocking, true)) {
+                throw new PeriodNotClosable("{$verb} {$key} before {$period->key}.");
+            }
+            $key = $calendar->key($calendar->bounds($key)[1]);
         }
     }
 
@@ -359,7 +345,7 @@ final class PeriodManager
 
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
-
+            AccountingDb::assertReadCommitted('A hard close');
             $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {
@@ -368,39 +354,29 @@ final class PeriodManager
 
             $this->assertEnded($ledger, $period);
             $this->assertNoEarlier($ledger, $period, [PeriodStatus::Open, PeriodStatus::SoftClosed], 'Close');
-            AccountingDb::assertReadCommitted('A hard close');
             $this->assertYearClosed($ledger, $period);
 
             // Rows a raw writer left in a period that is not closed yet are
-            // no certificate: replace them with the real one.
-            AccountingDb::connection()->table('accounting_period_balances')->where('period_id', $period->getKey())->delete();
+            // no certificate: replace them with the real one. Written by the
+            // database from the same totals certify() hashes, never held in PHP.
+            $db = AccountingDb::connection();
+            $db->table('accounting_period_balances')->where('period_id', $period->getKey())->delete();
+            $db->table('accounting_period_balances')->insertUsing(
+                ['period_id', 'account_id', 'currency', 'party_key', 'net_amount', 'base_debit', 'base_credit'],
+                $db->query()->fromSub($this->liveTotals($period), 't')
+                    ->selectRaw('? as period_id', [$period->getKey()])
+                    ->addSelect(['t.account_id', 't.currency', 't.party_key', 't.net_amount', 't.base_debit', 't.base_credit']),
+            );
             $certificate = $this->certify($period);
 
-            $rows = [];
-            foreach ($certificate->totals as $key2 => [$net, $baseDebit, $baseCredit]) {
-                [$accountId, $currency, $partyKey] = explode('|', $key2, 3);
-                $rows[] = [
-                    'period_id' => $period->getKey(),
-                    'account_id' => $accountId,
-                    'currency' => $currency,
-                    'party_key' => $partyKey,
-                    'net_amount' => $net,
-                    'base_debit' => $baseDebit,
-                    'base_credit' => $baseCredit,
-                ];
-            }
-            foreach (array_chunk($rows, 500) as $chunk) {
-                PeriodBalance::query()->insert($chunk);
-            }
-
-            $period->forceFill([
-                'status' => PeriodStatus::Closed,
-                'closed_at' => CarbonImmutable::now(),
+            $this->write([$period->getKey()], [
+                'status' => PeriodStatus::Closed->value,
+                'closed_at' => UtcDateTime::now(),
                 'closed_by_type' => $actor?->getMorphClass(),
                 'closed_by_id' => $actor === null ? null : (string) $actor->getKey(),
                 'entry_count' => $certificate->entryCount,
                 'checksum' => $certificate->checksum,
-            ])->save();
+            ]);
 
             return $period->refresh();
         });
@@ -412,26 +388,52 @@ final class PeriodManager
      */
     public function certify(Period $period): PeriodCertificate
     {
-        $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
-            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
-            ->where('e.period_id', $period->getKey())
-            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
-            ->selectRaw('s.account_id as account_id, s.currency as currency, s.party_type as party_type, s.party_id as party_id')
-            ->selectRaw('coalesce(sum(s.amount), 0) as net_amount')
-            ->selectRaw('coalesce(sum(case when s.base_amount > 0 then s.base_amount else 0 end), 0) as base_debit')
-            ->selectRaw('coalesce(sum(case when s.base_amount < 0 then -s.base_amount else 0 end), 0) as base_credit')
-            ->get();
-
-        $totals = [];
-        foreach ($rows as $r) {
-            $party = $r->party_id === null ? '' : "{$r->party_type}:{$r->party_id}";
-            $totals["{$r->account_id}|{$r->currency}|{$party}"] = [Ints::fromDb($r->net_amount), Ints::fromDb($r->base_debit), Ints::fromDb($r->base_credit)];
-        }
-
         $entryCount = AccountingDb::connection()->table('accounting_entries')
             ->where('period_id', $period->getKey())
             ->count();
 
-        return PeriodCertificate::of($totals, $entryCount);
+        $totals = AccountingDb::connection()->query()->fromSub($this->liveTotals($period), 't')->select('t.*');
+
+        return PeriodCertificate::of(self::certificateOrder($totals)->cursor(), $entryCount);
+    }
+
+    /** The certificate rows stored for $period, in certificate order. @internal */
+    public static function storedTotals(Period $period): Builder
+    {
+        return self::certificateOrder(AccountingDb::connection()->table('accounting_period_balances')
+            ->where('period_id', $period->getKey())
+            ->select(['account_id', 'currency', 'party_key', 'net_amount', 'base_debit', 'base_credit']));
+    }
+
+    /** Per account, currency and party: what the period's transfers sum to. */
+    private function liveTotals(Period $period): Builder
+    {
+        $db = AccountingDb::connection();
+        $partyKey = in_array($db->getDriverName(), ['mysql', 'mariadb'], true)
+            ? "case when s.party_id is null then '' else concat(s.party_type, ':', s.party_id) end"
+            : "case when s.party_id is null then '' else s.party_type || ':' || s.party_id end";
+
+        return $db->table('accounting_transfer_sides as s')
+            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
+            ->where('e.period_id', $period->getKey())
+            ->groupBy('s.account_id', 's.currency', 's.party_type', 's.party_id')
+            ->selectRaw("s.account_id as account_id, s.currency as currency, {$partyKey} as party_key")
+            ->selectRaw('coalesce(sum(s.amount), 0) as net_amount')
+            ->selectRaw('coalesce(sum(case when s.base_amount > 0 then s.base_amount else 0 end), 0) as base_debit')
+            ->selectRaw('coalesce(sum(case when s.base_amount < 0 then -s.base_amount else 0 end), 0) as base_credit');
+    }
+
+    /** One deterministic order for live and stored totals: byte order (PostgreSQL's default collation is not). */
+    private static function certificateOrder(Builder $query): Builder
+    {
+        $c = $query->getConnection()->getDriverName() === 'pgsql' ? ' collate "C"' : '';
+
+        return $query->orderByRaw("account_id{$c}, currency{$c}, party_key{$c}");
+    }
+
+    /** @param  list<string>  $ids  @param  array<string, mixed>  $values */
+    private function write(array $ids, array $values): void
+    {
+        AccountingDb::connection()->table('accounting_periods')->whereIn('id', $ids)->update($values);
     }
 }

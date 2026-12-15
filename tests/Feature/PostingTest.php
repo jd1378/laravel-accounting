@@ -209,7 +209,7 @@ class PostingTest extends TestCase
 
     public function test_ledgers_are_isolated(): void
     {
-        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01');
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($other, [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
@@ -297,9 +297,9 @@ class PostingTest extends TestCase
     public function test_a_ledger_needs_a_saved_owner_and_a_real_start_date(): void
     {
         foreach ([
-            fn () => $this->accounting->createLedger('x', 'USD', '2026-01-01', owner: new \Jd1378\Accounting\Tests\Fixtures\Customer(['name' => 'x'])),
-            fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-02-30'),
-            fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-12-14T23:00:00-05:00'),
+            fn () => $this->accounting->createLedger('x', 'USD', '2026-01-01', 'UTC', owner: new \Jd1378\Accounting\Tests\Fixtures\Customer(['name' => 'x'])),
+            fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-02-30', timezone: 'UTC'),
+            fn () => $this->accounting->createLedger('x', 'USD', startsOn: '2026-12-14T23:00:00-05:00', timezone: 'UTC'),
         ] as $create) {
             try {
                 $create();
@@ -312,8 +312,14 @@ class PostingTest extends TestCase
 
     public function test_an_unknown_currency_is_refused_on_read(): void
     {
+        // Checked before the lookup: a case-insensitive collation would find USD.
+        try {
+            $this->accounting->balance($this->ledger->account('1100'), currency: 'usd');
+            $this->fail('read a lower-case currency code');
+        } catch (\InvalidArgumentException) {
+        }
         $this->expectException(InvalidEntry::class);
-        $this->accounting->balance($this->ledger->account('1100'), currency: 'usd');
+        $this->accounting->balance($this->ledger->account('1100'), currency: 'XYZ');
     }
 
     public function test_year_zero_is_not_a_date(): void
@@ -377,7 +383,6 @@ class PostingTest extends TestCase
 
     public function test_a_purge_erases_every_kind_of_row_and_a_recreated_ledger_starts_clean(): void
     {
-        config(['accounting.exchange.account' => '7900']);
         $chart = [
             ['code' => '1100', 'name' => 'Cash', 'type' => 'asset'],
             ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
@@ -386,7 +391,7 @@ class PostingTest extends TestCase
             ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue'],
             ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
         ];
-        $ledger = $this->accounting->createLedger('Tenant', 'USD', '2026-01-01');
+        $ledger = $this->accounting->createLedger('Tenant', 'USD', '2026-01-01', 'UTC', exchangeAccount: '7900');
         $this->accounting->seedChart($ledger, $chart);
         $this->accounting->post($ledger, $this->sale('S1', 100, '2026-01-10'));
         $this->accounting->hardClosePeriod($ledger, '2026-01');
@@ -396,7 +401,7 @@ class PostingTest extends TestCase
         $this->accounting->holds($ledger)->place($withdrawal, '2150', '2160', 40, $this->customer, 'USDT', 40);
         $this->accounting->revalue($ledger, '2026-03-14', fn ($a, $c, int $units) => $units * 2);
         DB::transaction(fn () => $this->accounting->nextNumber($ledger, 'INV', '2026'));
-        $this->accounting->reverse($this->accounting->post($ledger, $this->sale('S2', 5)), 'duplicate');
+        $this->accounting->reverse($ledger, $this->accounting->post($ledger, $this->sale('S2', 5)), 'duplicate');
         $accounts = DB::table('accounting_accounts')->where('ledger_id', $ledger->getKey())->pluck('id');
         $periods = DB::table('accounting_periods')->where('ledger_id', $ledger->getKey())->pluck('id');
         $this->assertSame(1, DB::table('accounting_balance_locks')->whereIn('account_id', $accounts)->count());
@@ -409,7 +414,7 @@ class PostingTest extends TestCase
         $this->assertSame(0, DB::table('accounting_balance_locks')->whereIn('account_id', $accounts)->count());
         $this->assertSame(0, DB::table('accounting_period_balances')->whereIn('period_id', $periods)->count());
 
-        $again = $this->accounting->createLedger('Tenant', 'USD', '2026-01-01');
+        $again = $this->accounting->createLedger('Tenant', 'USD', '2026-01-01', 'UTC');
         $this->accounting->seedChart($again, $chart);
         $this->assertSame(0, $this->accounting->baseBalance($again->account('1100')));
         $this->assertSame(1, DB::transaction(fn () => $this->accounting->nextNumber($again, 'INV', '2026')));
@@ -484,5 +489,155 @@ class PostingTest extends TestCase
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('do not support a table prefix');
         $migration->up();
+    }
+
+    public function test_each_ledger_keeps_the_settings_it_was_created_with(): void
+    {
+        $july = $this->accounting->createLedger('July books', 'USD', '2026-01-01', 'UTC', fiscalYearStartMonth: 7, exchangeAccount: '7900');
+        $this->assertSame(['2026-03', '2025'], [$this->accounting->periodKey($july, '2026-03-10'), $july->calendar()->fiscalYear('2026-03')]);
+        $this->assertSame('7900', $july->exchange_account);
+
+        // A later config change touches no existing ledger.
+        config(['accounting.fiscal_year_start_month' => 4, 'accounting.exchange.account' => '7950']);
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+        $this->assertSame('2026', DB::table('accounting_periods')->where('ledger_id', $this->ledger->getKey())->value('fiscal_year'));
+        $this->assertNull($this->ledger->fresh()->exchange_account);
+        $this->assertSame([4, '7950'], [
+            ($new = $this->accounting->createLedger('New books', 'USD', '2026-01-01', 'UTC'))->fiscal_year_start_month, $new->exchange_account,
+        ]);
+    }
+
+    public function test_a_ledgers_settings_change_only_until_they_are_used(): void
+    {
+        $this->useExchangeAccount('7900');
+        $this->useExchangeAccount('7950');      // nothing used it yet
+        $this->ledger->update(['fiscal_year_start_month' => 4]);   // no period yet
+        $this->ledger->update(['fiscal_year_start_month' => 1]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+
+        // The books start moves earlier, and later up to the first entry.
+        $this->startBooksOn('2025-01-01');
+        $this->startBooksOn('2026-02-01');
+        foreach ([
+            'start past an entry' => ['starts_on' => '2026-03-11'],
+            'fiscal year start' => ['fiscal_year_start_month' => 4],
+            'calendar' => ['calendar' => \Jd1378\Accounting\Periods\JalaliMonthlyCalendar::class],
+            'timezone' => ['timezone' => 'Asia/Tehran'],
+        ] as $what => $change) {
+            try {
+                $this->ledger->fresh()->update($change);
+                $this->fail("changed the {$what} of a used ledger");
+            } catch (ImmutableRecord) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+            ['code' => '7950', 'name' => 'Exchange', 'type' => 'revenue'],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('fx', '1', 'buy', '2026-03-10', 'Buy USDT')
+            ->increase('1150', 1_000000, currency: 'USDT', baseAmount: 100)->decrease('1100', 100));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-02');
+        foreach (['exchange account' => ['exchange_account' => '7900'], 'start after a hard close' => ['starts_on' => '2025-01-01']] as $what => $change) {
+            try {
+                $this->ledger->fresh()->update($change);
+                $this->fail("changed the {$what} once used");
+            } catch (ImmutableRecord) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->expectException(InvalidArgumentException::class);
+        $this->accounting->createLedger('Bad', 'USD', '2026-01-01', 'Mars/Base');
+    }
+
+    public function test_the_exchange_account_cannot_be_frozen_one_way(): void
+    {
+        $this->accounting->seedChart($this->ledger, [
+            ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT'],
+            ['code' => '7900', 'name' => 'Exchange', 'type' => 'revenue'],
+            ['code' => '7950', 'name' => 'Old income', 'type' => 'revenue'],
+        ]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('inc', '1', 'income', '2026-03-10', 'Income')
+            ->increase('1100', 100)->increase('7950', 100));
+
+        // An account with ordinary rows would read as written directly.
+        try {
+            $this->ledger->fresh()->update(['exchange_account' => '7950']);
+            $this->fail('made a used account the exchange account');
+        } catch (ImmutableRecord $e) {
+            $this->assertStringContainsString('only an unused account', $e->getMessage());
+        }
+
+        $this->useExchangeAccount('7900');
+        $this->accounting->post($this->ledger, EntryDraft::forRef('fx', '1', 'buy', '2026-03-10', 'Buy USDT')
+            ->increase('1150', 1_000000, currency: 'USDT', baseAmount: 100)->decrease('1100', 100));
+
+        // never_negative could never be turned off again, and the exchange account never changed: no exchange would post.
+        $this->expectException(ImmutableRecord::class);
+        $this->expectExceptionMessage('exchange account');
+        $this->ledger->account('7900')->update(['never_negative' => true]);
+    }
+
+    public function test_seed_chart_refuses_a_typo_and_an_account_whose_rules_differ(): void
+    {
+        foreach ([
+            'unknown key' => [['code' => '2150', 'name' => 'Wallets', 'type' => 'liability', 'never_negtive' => true]],
+            'string flag' => [['code' => '2150', 'name' => 'Wallets', 'type' => 'liability', 'never_negative' => 'false']],
+            'rules of an existing account' => [['code' => '1100', 'name' => 'Cash', 'type' => 'asset', 'never_negative' => true]],
+            'type of an existing account' => [['code' => '4000', 'name' => 'Sales', 'type' => 'expense']],
+        ] as $what => $chart) {
+            try {
+                $this->accounting->seedChart($this->ledger, $chart);
+                $this->fail("seeded a chart with a {$what}");
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertSame(0, $this->ledger->accounts()->where('code', '2150')->count());
+        // Name, parent and revaluable are not compared: the seed stays re-runnable.
+        $this->accounting->seedChart($this->ledger, [['code' => '1100', 'name' => 'Petty cash', 'type' => 'asset']]);
+        $this->assertSame('Cash', $this->ledger->account('1100')->name);
+    }
+
+    public function test_ids_are_lower_case_and_dates_serialize_as_accounting_dates(): void
+    {
+        $default = date_default_timezone_get();
+        date_default_timezone_set('Asia/Tehran');
+        try {
+            $entry = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-03-10'));
+            $period = $entry->period;
+
+            foreach ([$entry->getKey(), $period->getKey(), $this->ledger->getKey()] as $id) {
+                $this->assertSame(strtolower($id), $id);
+            }
+            $this->assertSame('2026-03-10', $entry->toArray()['entry_date']);
+            $this->assertSame('2026-03-10', json_decode($entry->transfers->first()->toJson(), true)['entry_date']);
+            $this->assertSame(['2026-03-01', '2026-04-01'], [$period->toArray()['starts_on'], $period->toArray()['ends_before']]);
+            $this->assertSame('2026-01-01', $this->ledger->fresh()->toArray()['starts_on']);
+        } finally {
+            date_default_timezone_set($default);
+        }
+        if (! self::usingPgsql()) {
+            // Microseconds, as the PostgreSQL triggers stamp them.
+            $this->assertMatchesRegularExpression('/\.\d{6}$/', (string) DB::table('accounting_entries')->value('created_at'));
+        }
+    }
+
+    public function test_a_partly_published_config_keeps_the_defaults_it_leaves_out(): void
+    {
+        // A published 'posting' section without max_future_days must not switch the guard off.
+        config(['accounting.posting' => ['max_line_amount' => 1_000_000]]);
+
+        $this->expectException(InvalidEntry::class);
+        $this->expectExceptionMessage('days ahead');
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-05-10'));
+    }
+
+    public function test_the_facade_can_be_faked_in_application_tests(): void
+    {
+        \Jd1378\Accounting\Facades\Accounting::shouldReceive('verify')->once()->andReturn(new \Jd1378\Accounting\Invariants\InvariantReport([]));
+
+        $this->assertTrue(\Jd1378\Accounting\Facades\Accounting::verify()->ok());
     }
 }

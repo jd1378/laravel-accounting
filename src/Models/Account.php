@@ -6,13 +6,13 @@ use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use InvalidArgumentException;
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PartyRule;
-use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 use Jd1378\Accounting\Support\AccountingDb;
-use Jd1378\Accounting\Support\Ints;
+use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * @property string $id
@@ -57,7 +57,7 @@ class Account extends Model
             'parties' => PartyRule::class,
             'revaluable' => 'boolean',
             'never_negative' => 'boolean',
-            'archived_at' => 'immutable_datetime',
+            'archived_at' => UtcDateTime::class,
             'meta' => 'array',
         ];
     }
@@ -86,8 +86,14 @@ class Account extends Model
                 // its transfers are seen, and keep new ones out until this commits.
                 static::query()->whereKey($account->getKey())->lockForUpdate()->first();
             }
-            if ($rules && $account->isUsed()) {
-                throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed.");
+            // Turning never_negative on only guards postings from now on.
+            $enabling = $account->isDirty('never_negative') && $account->never_negative;
+            if ($enabling && $account->ledger()->where('exchange_account', $account->code)->exists()) {
+                // The exchange account goes both ways; a frozen flag there would stop every exchange for good.
+                throw new ImmutableRecord("Account {$account->code} is its ledger's exchange account, which is never never_negative.");
+            }
+            if ($rules && ($account->isDirty(array_diff(self::RULES, ['never_negative'])) || ! $enabling) && $account->isUsed()) {
+                throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed (only never_negative can still be turned on).");
             }
             if ($account->isDirty('is_postable') && $account->is_postable && $account->children()->exists()) {
                 throw new ImmutableRecord("Account {$account->code} has child accounts; a parent stays a group account.");
@@ -142,7 +148,7 @@ class Account extends Model
     /** A debit-positive signed sum as this account's natural balance. */
     public function natural(int $signedSum): int
     {
-        return $this->increasesOnDebit() ? $signedSum : Ints::neg($signedSum);
+        return $this->type->naturalBalance($signedSum, $this->contra);
     }
 
     /**

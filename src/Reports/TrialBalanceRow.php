@@ -15,6 +15,8 @@ final class TrialBalanceRow
         /** Signed base-currency sum, debit positive. */
         public readonly int $net,
         public readonly bool $contra = false,
+        /** The group account it rolls up into, if any. */
+        public readonly ?string $parentId = null,
     ) {
     }
 
@@ -28,9 +30,14 @@ final class TrialBalanceRow
         return max(Ints::neg($this->net), 0);
     }
 
-    /** Positive when the account holds what it normally holds (for a contra account, the opposite of its type). */
+    /**
+     * Positive when the account holds what it normally holds (for a contra
+     * account, the opposite of its type). To total a group, sum `net` over
+     * its descendants and give the total the group's sign: a contra child's
+     * balance() has the opposite sign of its siblings'.
+     */
     public function balance(): int
     {
-        return $this->type->increasesOnDebit($this->contra) ? $this->net : Ints::neg($this->net);
+        return $this->type->naturalBalance($this->net, $this->contra);
     }
 }

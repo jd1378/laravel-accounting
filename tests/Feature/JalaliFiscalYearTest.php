@@ -3,7 +3,6 @@
 namespace Jd1378\Accounting\Tests\Feature;
 
 use Jd1378\Accounting\Periods\JalaliMonthlyCalendar;
-use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Tests\TestCase;
 
 /** A Persian fiscal year from 1 Mehr: the config start month reaches the Jalali calendar. */
@@ -21,7 +20,7 @@ class JalaliFiscalYearTest extends TestCase
 
     public function test_a_mehr_year_closes_on_the_last_day_of_shahrivar(): void
     {
-        $this->assertSame('1404', app(PeriodCalendar::class)->fiscalYear('1405-06'));
+        $this->assertSame('1404', $this->ledger->calendar()->fiscalYear('1405-06'));
 
         $this->freezeAt('2026-10-10 10:00:00');
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-03-10'));   // 1404-12-19

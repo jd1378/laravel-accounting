@@ -2,29 +2,36 @@
 
 namespace Jd1378\Accounting\Periods;
 
+use Jd1378\Accounting\Support\Ints;
+
 /** What a closed period held at the instant it closed. */
 final class PeriodCertificate
 {
-    /**
-     * @param  array<string, array{0: int, 1: int, 2: int}>  $totals  "account id|currency|party key" => [net amount, base debit, base credit]
-     */
     private function __construct(
-        public readonly array $totals,
         public readonly int $entryCount,
         public readonly string $checksum,
     ) {
     }
 
-    /** @param  array<string, array{0: int, 1: int, 2: int}>  $totals */
-    public static function of(array $totals, int $entryCount): self
+    /**
+     * Hashed as they stream, so a period with a million parties is never
+     * held in memory.
+     *
+     * @param  iterable<object{account_id: string, currency: string, party_key: string, net_amount: mixed, base_debit: mixed, base_credit: mixed}>  $rows
+     *                                                                                                                                                  in PeriodManager::certificateOrder()
+     */
+    public static function of(iterable $rows, int $entryCount): self
     {
-        ksort($totals, SORT_STRING);
-        $canonical = [$entryCount];
-        foreach ($totals as $key => [$net, $baseDebit, $baseCredit]) {
-            $canonical[] = [(string) $key, $net, $baseDebit, $baseCredit];
+        $hash = hash_init('sha256');
+        hash_update($hash, json_encode([$entryCount], JSON_THROW_ON_ERROR));
+        foreach ($rows as $r) {
+            // One JSON array per row: no party id can imitate a separator.
+            hash_update($hash, "\n".json_encode([
+                (string) $r->account_id, (string) $r->currency, (string) $r->party_key,
+                Ints::fromDb($r->net_amount), Ints::fromDb($r->base_debit), Ints::fromDb($r->base_credit),
+            ], JSON_THROW_ON_ERROR));
         }
 
-        // JSON: no party id can imitate a separator, so different totals never share a checksum.
-        return new self($totals, $entryCount, hash('sha256', json_encode($canonical, JSON_THROW_ON_ERROR)));
+        return new self($entryCount, hash_final($hash));
     }
 }

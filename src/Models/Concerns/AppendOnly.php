@@ -16,13 +16,13 @@ trait AppendOnly
     public static function bootAppendOnly(): void
     {
         static::creating(function ($model): never {
-            throw new ImmutableRecord(class_basename($model).' rows are written by the package only: post through Accounting::post().');
+            throw new ImmutableRecord(class_basename($model).' rows are written by the package only (Accounting::post(), reverse(), hardClosePeriod()...).');
         });
         static::updating(function ($model): never {
-            throw new ImmutableRecord(class_basename($model).' is append-only; post a reversing entry instead.');
+            throw new ImmutableRecord(class_basename($model).' rows are append-only; correct the books with a reversing entry.');
         });
         static::deleting(function ($model): never {
-            throw new ImmutableRecord(class_basename($model).' is append-only; post a reversing entry instead.');
+            throw new ImmutableRecord(class_basename($model).' rows are append-only; correct the books with a reversing entry.');
         });
     }
 }

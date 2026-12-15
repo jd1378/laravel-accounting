@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   sqlite:
-    name: SQLite, PHP ${{ matrix.php }}, ${{ matrix.deps }} dependencies
+    name: SQLite, PHP ${{ matrix.php }}, ${{ matrix.deps }} dependencies${{ matrix.laravel && format(', Laravel {0}', matrix.laravel) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -23,8 +23,15 @@ jobs:
         include:
           - php: '8.2'
             deps: lowest
+          # Laravel 11 and 12 pinned: the highest dependencies resolve Laravel 13.
+          - php: '8.2'
+            deps: highest
+            laravel: '11'
+            testbench: '9'
           - php: '8.3'
             deps: highest
+            laravel: '12'
+            testbench: '10'
           - php: '8.4'
             deps: highest
     steps:
@@ -37,8 +44,16 @@ jobs:
           extensions: intl, pdo_sqlite
           coverage: none
           tools: composer:v2
+      - name: Validate composer.json
+        run: composer validate --strict
+      - name: Pin Laravel
+        if: matrix.laravel
+        run: composer require --no-update --no-interaction "illuminate/console:^${{ matrix.laravel }}.0" "illuminate/database:^${{ matrix.laravel }}.0" "illuminate/support:^${{ matrix.laravel }}.0" && composer require --dev --no-update --no-interaction "orchestra/testbench:^${{ matrix.testbench }}.0"
       - name: Install dependencies
         run: composer update --no-interaction --no-progress --prefer-dist --prefer-stable ${{ matrix.deps == 'lowest' && '--prefer-lowest' || '' }}
+      - name: Audit dependencies
+        if: matrix.deps == 'highest'
+        run: composer audit
       - name: Test
         run: vendor/bin/phpunit
 
@@ -49,7 +64,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ['17']
+        # The oldest PostgreSQL the package supports, and the newest.
+        postgres: ['14', '17']
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}

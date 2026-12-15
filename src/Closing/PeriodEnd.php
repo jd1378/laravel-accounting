@@ -11,7 +11,6 @@ use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
-use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Posting\ResolvedLine;
 use Jd1378\Accounting\Posting\SystemEntry;
@@ -30,17 +29,15 @@ use OverflowException;
  */
 final class PeriodEnd
 {
-    public function __construct(
-        private readonly Poster $poster,
-        private readonly PeriodCalendar $calendar,
-    ) {
+    public function __construct(private readonly Poster $poster)
+    {
     }
 
     /**
      * Bring every revaluable account's base amount, per currency and party,
      * to what $toBaseAmount says its balance in that currency is worth on
-     * $date. The difference goes to the currency trading account, whose base
-     * balance is the exchange result. The rate stays in your code:
+     * $date. The difference goes to the exchange account. The rate stays in
+     * your code:
      *
      *   fn (Account $account, string $currency, int $amount): int
      *
@@ -63,7 +60,7 @@ final class PeriodEnd
             throw new InvalidEntry("A revaluation is dated on or before today, at a closing rate already known ({$day} is later).");
         }
 
-        return $this->locked($ledger, fn () => $this->revalueLocked($ledger, $day, $toBaseAmount, $actor));
+        return $this->locked($ledger, fn (Ledger $locked) => $this->revalueLocked($locked, $day, $toBaseAmount, $actor));
     }
 
     private function revalueLocked(Ledger $ledger, string $day, callable $toBaseAmount, ?Model $actor): ?Entry
@@ -140,7 +137,7 @@ final class PeriodEnd
      */
     public function postYearEndClose(Ledger $ledger, string $fiscalYear, string $retainedEarnings, ?Model $actor = null): ?Entry
     {
-        return $this->locked($ledger, fn () => $this->closeYearLocked($ledger, $fiscalYear, $retainedEarnings, $actor));
+        return $this->locked($ledger, fn (Ledger $locked) => $this->closeYearLocked($locked, $fiscalYear, $retainedEarnings, $actor));
     }
 
     private function closeYearLocked(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor): ?Entry
@@ -148,10 +145,24 @@ final class PeriodEnd
         $retained = $ledger->account($retainedEarningsCode);
         if ($retained->type !== AccountType::Equity || $retained->contra || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required
             || ! $retained->is_postable || $retained->isArchived()) {
-            throw new InvalidEntry('Retained earnings must be a postable, unarchived, non-contra equity account open to every currency, without parties.');
+            throw new InvalidEntry('Retained earnings must be a postable, unarchived, non-contra equity account open to every currency, without a required party.');
+        }
+        // Every run of a year closes into one account: a supplement into
+        // another would split the year's earnings without a word.
+        $earlier = AccountingDb::connection()->table('accounting_transfer_sides as s')
+            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
+            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
+            ->where('e.ledger_id', $ledger->getKey())
+            ->where('e.source_type', Poster::FISCAL_YEAR_SOURCE)
+            ->where('e.source_id', "{$ledger->getKey()}:{$fiscalYear}")
+            ->where('a.type', AccountType::Equity->value)
+            ->value('a.code');
+        if ($earlier !== null && $earlier !== $retained->code) {
+            throw new InvalidEntry("Fiscal year {$fiscalYear} was closed into {$earlier}; close it into the same account again.");
         }
 
-        [$start, $end] = $this->calendar->fiscalYearBounds($fiscalYear);
+        $calendar = $ledger->calendar();
+        [$start, $end] = $calendar->fiscalYearBounds($fiscalYear);
         $endDay = $end->toDateString();
         if (! config('accounting.periods.allow_early_close', false) && $ledger->today()->toDateString() < $endDay) {
             throw new InvalidEntry("Fiscal year {$fiscalYear} has not ended yet.");
@@ -166,7 +177,7 @@ final class PeriodEnd
             ->distinct()
             ->pluck('fiscal_year');
         foreach ($earlierYears->sort()->values() as $year) {
-            $yearEnd = min($this->calendar->fiscalYearBounds((string) $year)[1]->toDateString(), $start->toDateString());
+            $yearEnd = min($calendar->fiscalYearBounds((string) $year)[1]->toDateString(), $start->toDateString());
             $unclosed = AccountingDb::connection()->table('accounting_transfer_sides as s')
                 ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
                 ->where('s.ledger_id', $ledger->getKey())
@@ -217,20 +228,20 @@ final class PeriodEnd
      *
      * @template T
      *
-     * @param  callable(): T  $work
+     * @param  callable(Ledger): T  $work  given the ledger as stored, locked
      * @return T
      */
     private function locked(Ledger $ledger, callable $work): mixed
     {
         return AccountingDb::connection()->transaction(function () use ($ledger, $work) {
-            Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('Revaluation and the year-end close');
             // A new version of the ledger row, as a close writes: a REPEATABLE
             // READ posting whose snapshot predates this entry then fails to
             // serialize instead of missing it (entry ids are ordered against it).
             AccountingDb::connection()->table('accounting_ledgers')->where('id', $ledger->getKey())->update(['name' => AccountingDb::connection()->raw('name')]);
 
-            return $work();
+            return $work($ledger);
         });
     }
 

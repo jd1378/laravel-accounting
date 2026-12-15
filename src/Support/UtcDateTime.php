@@ -39,12 +39,12 @@ final class UtcDateTime implements CastsAttributes
         // the application's timezone.
         $time = $value instanceof DateTimeInterface ? CarbonImmutable::instance($value) : CarbonImmutable::parse((string) $value);
 
-        return $time->utc()->format('Y-m-d H:i:s');
+        return $time->utc()->format('Y-m-d H:i:s.u');
     }
 
-    /** Now, as these columns store it. */
+    /** Now, as these columns store it (microseconds, like the PostgreSQL triggers' clock). */
     public static function now(): string
     {
-        return CarbonImmutable::now('UTC')->format('Y-m-d H:i:s');
+        return CarbonImmutable::now('UTC')->format('Y-m-d H:i:s.u');
     }
 }

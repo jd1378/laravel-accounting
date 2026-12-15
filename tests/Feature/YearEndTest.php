@@ -60,10 +60,10 @@ class YearEndTest extends TestCase
         $this->startBooksOn('2026-02-01');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-02-10'));
         $this->accounting->softClosePeriod($this->ledger, '2026-02');
-        $this->assertSame('2026-03-15', $this->accounting->reverse($sale, 'refund')->entry_date->toDateString());
+        $this->assertSame('2026-03-15', $this->accounting->reverse($this->ledger, $sale, 'refund')->entry_date->toDateString());
 
         $accrual = $this->accounting->post($this->ledger, $this->accrual('x', 900, '2026-02-28')->asAdjustingEntry());
-        $reversal = $this->accounting->reverse($accrual, 'wrong amount', null, '2026-02-28');
+        $reversal = $this->accounting->reverse($this->ledger, $accrual, 'wrong amount', null, '2026-02-28');
         $this->assertTrue($reversal->is_adjustment);
         $this->assertSame('2026-02', $reversal->period->key);
     }
@@ -115,7 +115,7 @@ class YearEndTest extends TestCase
         $this->assertSame([3_000, 0], [$this->bal('3900'), $this->bal('4000')]);
 
         $this->expectException(CannotReverse::class);
-        $this->accounting->reverse($close, 'oops');
+        $this->accounting->reverse($this->ledger, $close, 'oops');
     }
 
     public function test_a_year_with_nothing_to_close_does_not_block_the_next(): void
@@ -123,7 +123,7 @@ class YearEndTest extends TestCase
         $this->startBooksOn('2025-06-01');
         $this->freezeAt('2027-01-15 10:00:00');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-02'));
-        $this->accounting->reverse($sale, 'cancelled');
+        $this->accounting->reverse($this->ledger, $sale, 'cancelled');
         $this->accounting->post($this->ledger, $this->sale('S2', 2_000, '2026-06-10'));
 
         $this->assertNull($this->accounting->postYearEndClose($this->ledger, '2025', '3900'));
@@ -188,7 +188,7 @@ class YearEndTest extends TestCase
         $this->startBooksOn('2024-05-01');
         $this->freezeAt('2027-01-15 10:00:00');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2024-05-01'));
-        $this->accounting->reverse($sale, 'returned', null, '2025-03-01');
+        $this->accounting->reverse($this->ledger, $sale, 'returned', null, '2025-03-01');
 
         try {
             $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
@@ -208,7 +208,7 @@ class YearEndTest extends TestCase
         config(['accounting.periods.sequential_close' => false]);
         $this->freezeAt('2026-01-15 10:00:00');
         $sale = $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2024-05-01'));
-        $this->accounting->reverse($sale, 'returned', null, '2025-03-01');
+        $this->accounting->reverse($this->ledger, $sale, 'returned', null, '2025-03-01');
 
         foreach (['2025-12', '2025-06', '2024-12'] as $key) {
             try {
@@ -276,5 +276,23 @@ class YearEndTest extends TestCase
         $this->assertSame('2026-12-31', $close->entry_date->toDateString());
         $this->assertSame(0, $this->bal('4000', '2026-12-31'));
         $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_every_run_of_a_year_closes_into_the_same_account(): void
+    {
+        $this->startBooksOn('2025-01-01');
+        $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2025-06-10'));
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-12-20'));
+
+        // A supplement into another equity account would split the year's earnings.
+        try {
+            $this->accounting->postYearEndClose($this->ledger, '2025', '3000');
+            $this->fail('closed one year into two accounts');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('closed into 3900', $e->getMessage());
+        }
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->assertSame([1_100, 0], [$this->bal('3900'), $this->bal('3000')]);
     }
 }

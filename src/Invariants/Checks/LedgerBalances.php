@@ -11,7 +11,7 @@ use Jd1378\Accounting\Support\Ints;
 /**
  * The sides view every report reads sums to zero in base amounts and in
  * every currency, so every report sees balanced books. Stored rows balance
- * by construction (EntriesBalance checks them): this catches a view that no
+ * by construction (EntriesAreWellFormed checks them): this catches a view that no
  * longer shows each transfer from both sides. (It reads only the view: a
  * report query that drops a side on its own is not caught here.)
  */

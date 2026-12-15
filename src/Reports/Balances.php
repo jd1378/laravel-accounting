@@ -28,9 +28,10 @@ final class Balances
 
     /**
      * An account's balance in one currency, at the end of $asOf (default: all
-     * time), optionally for one party. $currency defaults to the account's
-     * fixed currency, else the ledger's base currency. A DateTimeInterface
-     * counts by its own wall date: give it in the ledger's timezone.
+     * time, future-dated rows included), for one party or (null) for all
+     * parties and the rows without one together. $currency defaults to the
+     * account's fixed currency, else the ledger's base currency. A
+     * DateTimeInterface counts by its own wall date: give it in the ledger's timezone.
      */
     public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
@@ -43,6 +44,28 @@ final class Balances
         [$units, $base] = $this->sums($account->ledger_id, $day, [$account->getKey()], $only, $currency)[$account->getKey()] ?? [0, 0];
 
         return new Balance($currency, $account->natural($units), $account->natural($base));
+    }
+
+    /**
+     * One Balance per currency the account holds units or value in, by code.
+     *
+     * @return list<Balance>
+     */
+    public function all(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): array
+    {
+        self::assertPostable($account);
+        $currencies = AccountingDb::connection()->table('accounting_transfer_sides')
+            ->where('account_id', $account->getKey())
+            ->distinct()->orderBy('currency')->pluck('currency');
+        $out = [];
+        foreach ($currencies as $currency) {
+            $balance = $this->of($account, $asOf, $party, (string) $currency);
+            if ($balance->amount !== 0 || $balance->baseAmount !== 0) {
+                $out[] = $balance;
+            }
+        }
+
+        return $out;
     }
 
     /** The account's value in the base currency, across every currency it holds. */
@@ -90,7 +113,7 @@ final class Balances
         foreach (Account::query()->where('ledger_id', $ledger->getKey())->orderBy('code')->get() as $a) {
             $n = $net[$a->getKey()] ?? 0;
             if ($n !== 0) {
-                $rows[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra);
+                $rows[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra, $a->parent_id);
             }
         }
 
@@ -121,7 +144,7 @@ final class Balances
         foreach (Account::query()->whereKey($rows->keys()->all())->orderBy('code')->get() as $a) {
             $n = Ints::fromDb($rows[$a->getKey()]);
             if ($n !== 0) {
-                $out[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra);
+                $out[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra, $a->parent_id);
             }
         }
 
@@ -130,21 +153,30 @@ final class Balances
 
     /**
      * An account's movements between two dates (inclusive) with a running
-     * balance, oldest first. One line per entry by default, so an invoice
-     * with 20 revenue lines shows once, with the accounts on the other side
-     * of the entry as counter-accounts (an entry that nets to zero on the
-     * account is left out); $detailed shows every row with its memo, and the
-     * same counter-accounts of the whole entry (never the row's pairing
-     * partner, which carries no meaning).
-     * $currency null: base amounts across currencies; a code: that
-     * currency's amounts. Streams in keyset pages: safe on any history size,
-     * and an entry committed mid-stream is never shown twice. Each page is
-     * its own read, so an entry committed mid-stream that sorts at or before
-     * the last row streamed is left out (and the last running balance then
-     * differs from balance()): a backdated one, and also one dated on the
-     * cursor's date whose id (a ULID made before it committed) sorts below
-     * the cursor's. For one consistent statement, enumerate it inside a
-     * REPEATABLE READ transaction.
+     * balance, oldest first.
+     *
+     * Lines: one per entry by default, so an invoice with 20 revenue lines
+     * shows once, with the accounts on the other side of the entry as
+     * counter-accounts. An entry that nets to zero on the account (in the
+     * statement's amounts) is left out: in base amounts, that includes a
+     * conversion between two currencies within the account. $detailed gives
+     * one line per line as written (per side, currency, party and memo),
+     * whatever pairing stored it, with the same counter-accounts.
+     *
+     * Amounts: $currency defaults like balance(): the account's fixed
+     * currency, so the last running balance is balance()->amount. On an
+     * account without one, null reads base amounts across currencies (as
+     * baseBalance()); pass a code for that currency's units.
+     *
+     * Paging: streams in keyset pages of 500, oldest first. Memory stays
+     * flat, and an entry committed mid-stream is never shown twice, but each
+     * page reads the whole remaining range again: keep the range short on
+     * busy accounts (a month). Each page is its own read, so an entry
+     * committed mid-stream that sorts at or before the last row streamed is
+     * left out (and the last running balance then differs from balance()): a
+     * backdated one, and also one dated on the cursor's date whose id (a
+     * ULID made before it committed) sorts below the cursor's. For one
+     * consistent statement, enumerate it inside a REPEATABLE READ transaction.
      *
      * @return LazyCollection<int, StatementLine>
      */
@@ -159,6 +191,7 @@ final class Balances
         [$fromDay, $toDay] = self::range($from, $to);
         self::assertPostable($account);
         self::party($party); // refuse an unsaved party now, not on enumeration
+        $currency ??= $account->fixed_currency;
         // Read when the rows are, so a backdated entry committed in between
         // is in both or in neither. Nothing is dated before 0001-01-01.
         $opening = function () use ($fromDay, $account, $party, $currency): int {
@@ -173,34 +206,41 @@ final class Balances
         $partyType = $party?->getMorphClass();
         $partyId = $party === null ? null : (string) $party->getKey();
 
-        $query = AccountingDb::connection()->table('accounting_transfer_sides as s')
+        $db = AccountingDb::connection();
+        $rows = $db->table('accounting_transfer_sides as s')
             ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
             ->where('s.account_id', $account->getKey())
             ->where('s.entry_date', '>=', $fromDay)
             ->where('s.entry_date', '<=', $toDay);
         if ($currency !== null) {
-            $query->where('s.currency', $currency);
+            $rows->where('s.currency', $currency);
         }
         if ($partyId !== null) {
-            $query->where('s.party_type', $partyType)->where('s.party_id', $partyId);
+            $rows->where('s.party_type', $partyType)->where('s.party_id', $partyId);
         }
 
         if ($detailed) {
+            // A written line may be stored over several transfers: its sides
+            // summed back per side, currency, party and memo are the line.
             $keys = ['entry_date', 'entry_id', 'seq', 'side'];
-            $query->select(['s.entry_date', 's.entry_id', 's.seq', 's.side', 'e.number', 'e.description', 's.memo', "{$column} as net"]);
+            $rows->groupBy('s.entry_date', 's.entry_id', 's.side', 's.currency', 's.party_type', 's.party_id', 's.memo', 'e.number', 'e.description')
+                ->select(['s.entry_date', 's.entry_id', 's.side', 'e.number', 'e.description', 's.memo'])
+                ->selectRaw("min(s.seq) as seq, sum({$column}) as net");
         } else {
             $keys = ['entry_date', 'entry_id'];
-            $query->groupBy('s.entry_id', 's.entry_date', 'e.number', 'e.description')
+            $rows->groupBy('s.entry_id', 's.entry_date', 'e.number', 'e.description')
                 ->select(['s.entry_date', 's.entry_id', 'e.number', 'e.description'])
                 ->selectRaw("sum({$column}) as net");
         }
+        // Grouped first, so the keyset below compares whole lines.
+        $query = $db->query()->fromSub($rows, 's')->select('s.*');
         foreach ($keys as $k) {
             $query->orderBy("s.{$k}");
         }
 
         $accountId = $account->getKey();
 
-        return LazyCollection::make(function () use ($query, $keys, $opening, $account, $detailed, $accountId) {
+        return LazyCollection::make(function () use ($query, $keys, $opening, $account, $detailed, $accountId, $currency) {
             $running = $opening();
             $after = null;
             do {
@@ -236,6 +276,7 @@ final class Balances
                         max($net, 0),
                         $net < 0 ? Ints::neg($net) : 0,
                         $running,
+                        $currency,
                     );
                 }
             } while ($chunk->count() === 500);

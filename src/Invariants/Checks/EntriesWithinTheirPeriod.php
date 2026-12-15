@@ -6,22 +6,17 @@ use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
-use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * Period rows agree with the calendar and every entry's date is inside its
- * period. (A write into a closed period is caught exactly by
+ * Period rows agree with the ledger's calendar, and every entry's date is
+ * inside its period and not before the books start. (A write into a closed period is caught exactly by
  * ClosedPeriodsUnchanged. A write into an open period before a later closed
  * one, possible with sequential_close off, is not caught: comparing
  * created_at with closed_at would trust two app servers' clocks.)
  */
 final class EntriesWithinTheirPeriod implements Invariant
 {
-    public function __construct(private readonly PeriodCalendar $calendar)
-    {
-    }
-
     public function name(): string
     {
         return 'entries_within_their_period';
@@ -30,10 +25,11 @@ final class EntriesWithinTheirPeriod implements Invariant
     public function check(Ledger $ledger): iterable
     {
         $db = AccountingDb::connection();
+        $calendar = $ledger->calendar();
 
         foreach (Period::query()->where('ledger_id', $ledger->getKey())->get() as $p) {
             try {
-                [$start, $end] = $this->calendar->bounds($p->key);
+                [$start, $end] = $calendar->bounds($p->key);
             } catch (\InvalidArgumentException) {
                 yield new Breach($this->name(), $ledger->getKey(), "period {$p->key} is not a key of the calendar", ['period' => $p->key]);
 
@@ -46,7 +42,7 @@ final class EntriesWithinTheirPeriod implements Invariant
                 ]);
             }
             // Year-end closing and the hard close of a year's last period group by it.
-            $year = $this->calendar->fiscalYear($p->key);
+            $year = $calendar->fiscalYear($p->key);
             if ($year !== (string) $p->fiscal_year) {
                 yield new Breach($this->name(), $ledger->getKey(), "period {$p->key} is stored in fiscal year {$p->fiscal_year}; the calendar says {$year}", [
                     'period' => $p->key, 'stored' => (string) $p->fiscal_year, 'calendar' => $year,
@@ -68,6 +64,20 @@ final class EntriesWithinTheirPeriod implements Invariant
         }
         if ($outside->count() > Breach::LIST_LIMIT) {
             yield Breach::truncated($this->name(), $ledger->getKey(), 'entries dated outside their period');
+        }
+
+        // The PostgreSQL entry guard refuses these; elsewhere a raw write or
+        // a raw change of starts_on can leave one.
+        $early = $db->table('accounting_entries')
+            ->where('ledger_id', $ledger->getKey())
+            ->where('entry_date', '<', $ledger->starts_on->toDateString())
+            ->limit(Breach::LIST_LIMIT + 1)
+            ->pluck('id');
+        foreach ($early->take(Breach::LIST_LIMIT) as $id) {
+            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} is dated before the books start ({$ledger->starts_on->toDateString()})", ['entry_id' => $id]);
+        }
+        if ($early->count() > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'entries dated before the books start');
         }
     }
 }

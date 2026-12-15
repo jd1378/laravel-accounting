@@ -42,7 +42,7 @@ final class TransfersMatchTheirAccounts implements Invariant
             yield Breach::truncated($this->name(), $ledger->getKey(), 'accounts breaking their row rules');
         }
 
-        $exchange = config('accounting.exchange.account');
+        $exchange = $ledger->exchange_account;
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->leftJoin('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->leftJoin('accounting_entries as e', 'e.id', '=', 's.entry_id')

@@ -2,7 +2,6 @@
 
 namespace Jd1378\Accounting;
 
-use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\LazyCollection;
@@ -18,6 +17,7 @@ use Jd1378\Accounting\Models\Currency;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
+use Jd1378\Accounting\Periods\MonthlyCalendar;
 use Jd1378\Accounting\Periods\PeriodManager;
 use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\EntryPreview;
@@ -32,7 +32,7 @@ use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Dates;
 
 /** The package's public API. Also available as the Accounting facade. */
-final class Accounting
+class Accounting
 {
     public function __construct(
         private readonly Poster $poster,
@@ -58,26 +58,41 @@ final class Accounting
     }
 
     /**
+     * Base currency and timezone are fixed once the ledger has an entry,
+     * calendar and fiscal year start once it has a period, the exchange
+     * account once it holds a transfer. The books start can move while no
+     * period is hard-closed, never past an entry; a start years too early
+     * means closing every empty month in between first.
+     *
      * @param  string  $baseCurrency  the currency the books balance and report in
      *                                (IAS 21 "functional currency"); define it first
      * @param  DateTimeInterface|string  $startsOn  the books start (Y-m-d): no entry is dated
      *                                              before it, and closes never reach behind it
+     * @param  string  $timezone  the ledger's business day: what today() is, the
+     *                            future-date cap, close gates and revaluation dates
+     * @param  class-string<\Jd1378\Accounting\Periods\PeriodCalendar>|null  $calendar  null = accounting.calendar
+     * @param  int|null  $fiscalYearStartMonth  null = accounting.fiscal_year_start_month
+     * @param  string|null  $exchangeAccount  code; null = accounting.exchange.account
      */
     public function createLedger(
         string $name,
         string $baseCurrency,
         DateTimeInterface|string $startsOn,
-        string $timezone = 'UTC',
+        string $timezone,
         ?Model $owner = null,
+        ?string $calendar = null,
+        ?int $fiscalYearStartMonth = null,
+        ?string $exchangeAccount = null,
     ): Ledger {
         $this->currencies->decimals($baseCurrency);
-        if (! in_array($timezone, timezone_identifiers_list(), true)) {
-            throw new InvalidArgumentException("Unknown timezone {$timezone}.");
-        }
         if ($owner !== null && ! $owner->exists) {
             throw new InvalidArgumentException('A ledger owner must be a saved model.');
         }
         self::fits($name, 255, 'A ledger name');
+        $exchangeAccount ??= config('accounting.exchange.account');
+        if ($exchangeAccount !== null) {
+            self::fits((string) $exchangeAccount, 32, 'An exchange account code');
+        }
         if ($owner !== null) {
             self::fits($owner->getMorphClass(), 100, "A ledger owner's morph type");
             self::fits((string) $owner->getKey(), 64, "A ledger owner's key");
@@ -90,13 +105,20 @@ final class Accounting
             'owner_type' => $owner?->getMorphClass(),
             'owner_id' => $owner === null ? null : (string) $owner->getKey(),
             'starts_on' => Dates::ymd($startsOn),
+            'calendar' => $calendar ?? config('accounting.calendar', MonthlyCalendar::class),
+            'fiscal_year_start_month' => $fiscalYearStartMonth ?? (int) config('accounting.fiscal_year_start_month', 1),
+            'exchange_account' => $exchangeAccount === null ? null : (string) $exchangeAccount,
         ]);
     }
 
     /**
      * Create the accounts of a chart that do not exist yet (idempotent: safe
-     * to run on every deploy). Existing accounts are left untouched. Parents
-     * must come before their children.
+     * to run on every deploy). Parents must come before their children. An
+     * unknown key, or a flag that is not a bool, is refused (a typo must not
+     * create a wallet without its rule). An existing account keeps its name,
+     * parent and revaluable flag, but one whose type or posting rules differ
+     * from its row is refused: change those on the model, which knows when
+     * they are frozen.
      *
      * @param  list<array{
      *     code: string, name: string, type: AccountType|string,
@@ -111,6 +133,17 @@ final class Accounting
      */
     public function seedChart(Ledger $ledger, array $chart): void
     {
+        $keys = ['code', 'name', 'type', 'parent', 'postable', 'parties', 'fixed_currency', 'revaluable', 'never_negative', 'contra'];
+        foreach ($chart as $row) {
+            if (($unknown = array_diff(array_keys($row), $keys)) !== []) {
+                throw new InvalidArgumentException('A chart row has unknown key(s) '.implode(', ', $unknown).'; known: '.implode(', ', $keys).'.');
+            }
+            foreach (['postable', 'revaluable', 'never_negative', 'contra'] as $flag) {
+                if (array_key_exists($flag, $row) && ! is_bool($row[$flag])) {
+                    throw new InvalidArgumentException("Chart row {$row['code']}: {$flag} must be true or false.");
+                }
+            }
+        }
         $codes = array_map(fn (array $row) => (string) $row['code'], $chart);
         if (count($codes) !== count(array_unique($codes))) {
             $dupes = array_keys(array_filter(array_count_values($codes), fn (int $n) => $n > 1));
@@ -132,20 +165,22 @@ final class Accounting
                     $this->currencies->decimals((string) $row['fixed_currency']); // an unknown one is InvalidEntry, not a foreign-key error
                 }
 
-                Account::query()->firstOrCreate(
+                $rules = [
+                    'type' => $type,
+                    'is_postable' => $row['postable'] ?? true,
+                    'parties' => $parties,
+                    'fixed_currency' => $row['fixed_currency'] ?? null,
+                    'never_negative' => $row['never_negative'] ?? false,
+                    'contra' => $row['contra'] ?? false,
+                ];
+                $account = Account::query()->firstOrCreate(
                     ['ledger_id' => $ledger->getKey(), 'code' => $row['code']],
-                    [
-                        'name' => $row['name'],
-                        'type' => $type,
-                        'parent_id' => $parentId,
-                        'is_postable' => $row['postable'] ?? true,
-                        'parties' => $parties,
-                        'fixed_currency' => $row['fixed_currency'] ?? null,
-                        'revaluable' => $row['revaluable'] ?? false,
-                        'never_negative' => $row['never_negative'] ?? false,
-                        'contra' => $row['contra'] ?? false,
-                    ],
+                    $rules + ['name' => $row['name'], 'parent_id' => $parentId, 'revaluable' => $row['revaluable'] ?? false],
                 );
+                $differ = array_keys(array_filter($rules, fn ($value, string $key) => $account->{$key} !== $value, ARRAY_FILTER_USE_BOTH));
+                if ($differ !== []) {
+                    throw new InvalidArgumentException("Account {$row['code']} exists with other ".implode(', ', $differ).' than its chart row; change it on the Account model.');
+                }
             }
         });
     }
@@ -172,10 +207,10 @@ final class Accounting
         return $this->poster->preview($ledger, $draft);
     }
 
-    /** Post the exact mirror of an entry (at most once). See Poster::reverse(). */
-    public function reverse(Entry $entry, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
+    /** Post the exact mirror of an entry of $ledger (at most once). See Poster::reverse(). */
+    public function reverse(Ledger $ledger, Entry $entry, string $reason, ?Model $actor = null, DateTimeInterface|string|null $date = null): Entry
     {
-        return $this->poster->reverse($entry, $reason, $actor, $date);
+        return $this->poster->reverse($ledger, $entry, $reason, $actor, $date);
     }
 
     /** Withdrawal-style holds: place, then settle or release. */
@@ -189,7 +224,7 @@ final class Accounting
      * that saves the document. The entry-number series (numbering.series, and
      * any series the ledger's entries were numbered in) is the ledger's own and
      * refused here, and a series has no '-', so SequenceAllocator::format()
-     * never gives two counters the same text.
+     * ("INV-2026-000042") never gives two counters the same text.
      */
     public function nextNumber(Ledger $ledger, string $series, string $scope): int
     {
@@ -202,13 +237,9 @@ final class Accounting
      * Create period rows ahead of time, from a scheduled job (avoids lock
      * contention). Skips periods before the books start or behind a close.
      */
-    public function preparePeriods(Ledger $ledger, DateTimeInterface $from, DateTimeInterface $to): void
+    public function preparePeriods(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): void
     {
-        $this->periods->ensureRange(
-            $ledger,
-            CarbonImmutable::parse($from->format('Y-m-d'), 'UTC'),
-            CarbonImmutable::parse($to->format('Y-m-d'), 'UTC'),
-        );
+        $this->periods->ensureRange($ledger, Dates::day($from), Dates::day($to));
     }
 
     /** Soft close: only adjusting entries post; reversible with reopenPeriod(). */
@@ -217,7 +248,11 @@ final class Accounting
         return $this->periods->softClose($ledger, $key, $actor);
     }
 
-    /** Undo a soft close (never a hard one), and every later one. Records the actor, when given. */
+    /**
+     * Undo a soft close (never a hard one), and every later one. Records the
+     * actor, when given; record the reason, and the periods it reopened, in
+     * your application.
+     */
     public function reopenPeriod(Ledger $ledger, string $key, ?Model $actor = null): Period
     {
         return $this->periods->reopen($ledger, $key, $actor);
@@ -250,9 +285,10 @@ final class Accounting
         return $this->periodEnd->postYearEndClose($ledger, $fiscalYear, $retainedEarnings, $actor);
     }
 
-    public function periodKey(DateTimeInterface $date): string
+    /** The key of the ledger's period that contains $date, e.g. "2026-11". */
+    public function periodKey(Ledger $ledger, DateTimeInterface|string $date): string
     {
-        return $this->periods->calendar()->key(CarbonImmutable::parse($date->format('Y-m-d'), 'UTC'));
+        return $ledger->calendar()->key(Dates::day($date));
     }
 
     // ---- Reading ---------------------------------------------------------
@@ -260,7 +296,9 @@ final class Accounting
     /**
      * An account's balance in one currency (default: its fixed currency, else
      * the base currency): how much it holds, and those rows' value in the
-     * base currency. Natural sign.
+     * base currency. Natural sign. Without $asOf, future-dated entries count
+     * too: pass $ledger->today() for what is there today. Without $party, all
+     * parties and the rows without one count together.
      */
     public function balance(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
@@ -269,6 +307,17 @@ final class Accounting
         }
 
         return $this->balances->of($account, $asOf, $party, $currency);
+    }
+
+    /**
+     * Every currency an account holds a balance in (units or value), one
+     * Balance each, by currency code. Same $asOf and $party as balance().
+     *
+     * @return list<Balance>
+     */
+    public function balances(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): array
+    {
+        return $this->balances->all($account, $asOf, $party);
     }
 
     /** An account's value in the base currency, across every currency it holds. Natural sign. */
@@ -290,9 +339,11 @@ final class Accounting
 
     /**
      * An account's movements with a running balance: one line per entry
-     * (with the accounts on the other side), or every row when $detailed.
+     * (with the accounts on the other side), or one per line as written when
+     * $detailed.
      *
-     * @param  string|null  $currency  null = base amounts; a code = amounts in that currency
+     * @param  string|null  $currency  null = the account's fixed currency's amounts when it has one,
+     *                                 else base amounts across currencies; a code = amounts in that currency
      * @return LazyCollection<int, StatementLine>
      */
     public function statement(Account $account, DateTimeInterface|string $from, DateTimeInterface|string $to, ?Model $party = null, ?string $currency = null, bool $detailed = false): LazyCollection
@@ -315,7 +366,10 @@ final class Accounting
      * anonymizing parties, not deleting the ledger. The package keeps no
      * trace of a purge: log who ran it, and why, in your application.
      * It waits for postings in flight (and new ones wait for it), and a
-     * ledger that no longer exists is refused.
+     * ledger that no longer exists is refused. One transaction, sized by the
+     * ledger's rows. Rows of yours that reference the ledger's rows (foreign
+     * keys to entries) must go first: delete them and call this inside one
+     * outer transaction, since a partial purge is refused at commit.
      */
     public function purgeLedger(Ledger $ledger): void
     {

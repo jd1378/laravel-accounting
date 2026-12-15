@@ -16,7 +16,7 @@ class MultiCurrencyTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['accounting.exchange.account' => '7900']);
+        $this->useExchangeAccount('7900');
         $this->accounting->seedChart($this->ledger, [
             ['code' => '1150', 'name' => 'USDT hot wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
             ['code' => '1250', 'name' => 'USDT receivables', 'type' => 'asset', 'fixed_currency' => 'USDT', 'parties' => 'required'],
@@ -166,7 +166,7 @@ class MultiCurrencyTest extends TestCase
             } catch (InvalidEntry) {
             }
         }
-        config(['accounting.exchange.account' => '1150']);
+        $this->useExchangeAccount('1150');
         $this->expectException(InvalidEntry::class);
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
     }
@@ -175,7 +175,7 @@ class MultiCurrencyTest extends TestCase
     {
         // An asset-type exchange account (revenue cannot be revaluable at all).
         $this->accounting->seedChart($this->ledger, [['code' => '7950', 'name' => 'Currency position', 'type' => 'asset', 'revaluable' => true]]);
-        config(['accounting.exchange.account' => '7950']);
+        $this->useExchangeAccount('7950');
 
         $this->expectException(InvalidEntry::class);
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
@@ -187,7 +187,7 @@ class MultiCurrencyTest extends TestCase
         $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
 
         $first = $this->accounting->revalue($this->ledger, '2026-03-14', $at(110));
-        $this->accounting->reverse($first, 'wrong rate');
+        $this->accounting->reverse($this->ledger, $first, 'wrong rate');
         $this->assertSame([10_000, 0], [$this->bal('1150'), $this->bal('7900')]);
 
         $second = $this->accounting->revalue($this->ledger, '2026-03-14', $at(105));
@@ -228,7 +228,7 @@ class MultiCurrencyTest extends TestCase
         // exchange account while the direct-write guard compares '7900 '.
         $this->accounting->seedChart($this->ledger, [['code' => 'FXR', 'name' => 'Exchange result', 'type' => 'revenue']]);
         foreach (['7900 ', 'fxr'] as $code) {
-            config(['accounting.exchange.account' => $code]);
+            $this->useExchangeAccount($code);
             try {
                 $this->accounting->post($this->ledger, $this->buyUsdt($code, 100_000000, 10_000));
                 $this->fail("exchanged through {$code}");
@@ -241,7 +241,7 @@ class MultiCurrencyTest extends TestCase
 
     public function test_mixed_currencies_need_an_exchange_account(): void
     {
-        config(['accounting.exchange.account' => null]);
+        $this->useExchangeAccount(null);
 
         $this->expectException(InvalidEntry::class);
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
@@ -251,7 +251,7 @@ class MultiCurrencyTest extends TestCase
     {
         $entry = $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
 
-        $this->accounting->reverse($entry, 'wrong wallet');
+        $this->accounting->reverse($this->ledger, $entry, 'wrong wallet');
 
         $this->assertSame(0, $this->accounting->balance($this->ledger->account('1150'))->amount);
         $this->assertSame(0, $this->accounting->balance($this->ledger->account('7900'), currency: 'USDT')->amount);
@@ -333,7 +333,7 @@ class MultiCurrencyTest extends TestCase
     {
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000));
         $later = $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
-        $this->accounting->reverse($later, 'wrong rate');
+        $this->accounting->reverse($this->ledger, $later, 'wrong rate');
 
         // Back at cost: an unchanged run posts nothing and returns no reversed entry.
         $this->assertNull($this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 100, 1_000000)));
@@ -418,7 +418,7 @@ class MultiCurrencyTest extends TestCase
 
         $first = $this->accounting->revalue($this->ledger, '2026-03-14', $at110);
         // An adjusting original: its mirror still fits its soft-closed date.
-        $reversal = $this->accounting->reverse($first, 'wrong run');
+        $reversal = $this->accounting->reverse($this->ledger, $first, 'wrong run');
         $this->assertSame('2026-03-14', $reversal->entry_date->toDateString());
         $this->assertSame(10_000, $this->bal('1150'));
 
@@ -436,15 +436,15 @@ class MultiCurrencyTest extends TestCase
         $later = $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
 
         try {
-            $this->accounting->reverse($first, 'rate error');
+            $this->accounting->reverse($this->ledger, $first, 'rate error');
             $this->fail('reversed a revaluation a later one builds on');
         } catch (CannotReverse) {
         }
         $this->assertSame(10_500, $this->bal('1150'));
 
         // Latest first, then the earlier one.
-        $this->accounting->reverse($later, 'rate error');
-        $this->accounting->reverse($first, 'rate error');
+        $this->accounting->reverse($this->ledger, $later, 'rate error');
+        $this->accounting->reverse($this->ledger, $first, 'rate error');
         $this->assertSame(10_000, $this->bal('1150'));
     }
 
@@ -470,12 +470,12 @@ class MultiCurrencyTest extends TestCase
     {
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-03-01'));
         $first = $this->accounting->revalue($this->ledger, '2026-03-10', fn ($a, $c, int $u) => intdiv($u * 110, 1_000000));
-        $reversal = $this->accounting->reverse($first, 'rate error');
+        $reversal = $this->accounting->reverse($this->ledger, $first, 'rate error');
         // The reversed run no longer stands, so a later run is allowed...
         $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $u) => intdiv($u * 105, 1_000000));
 
         // ...and a retry of the committed reversal is a replay, not a refusal.
-        $this->assertSame($reversal->getKey(), $this->accounting->reverse($first, 'rate error')->getKey());
+        $this->assertSame($reversal->getKey(), $this->accounting->reverse($this->ledger, $first, 'rate error')->getKey());
         $this->assertSame(10_500, $this->bal('1150'));
     }
 
@@ -501,7 +501,7 @@ class MultiCurrencyTest extends TestCase
     {
         // Its base balance is the exchange result: an asset would never be swept at year end.
         $this->accounting->seedChart($this->ledger, [['code' => '1960', 'name' => 'Currency position', 'type' => 'asset']]);
-        config(['accounting.exchange.account' => '1960']);
+        $this->useExchangeAccount('1960');
 
         $this->expectException(InvalidEntry::class);
         $this->expectExceptionMessage('be a revenue or expense account');
@@ -540,7 +540,7 @@ class MultiCurrencyTest extends TestCase
         $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
         $r1 = $this->accounting->revalue($this->ledger, '2026-01-31', $at(105));
         $this->accounting->hardClosePeriod($this->ledger, '2026-01');
-        $this->assertSame('2026-03-15', $this->accounting->reverse($r1, 'wrong rate')->entry_date->toDateString());
+        $this->assertSame('2026-03-15', $this->accounting->reverse($this->ledger, $r1, 'wrong rate')->entry_date->toDateString());
 
         try {
             // Measured against 10_500 on 02-28, then the reversal takes 500 off again on 03-15.
@@ -606,7 +606,7 @@ class MultiCurrencyTest extends TestCase
         $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
         $later = $this->accounting->revalue($this->ledger, '2026-03-12', $at(120));
         // Auto-reversed the next day: it stands on 03-12.
-        $this->accounting->reverse($later, 'auto-reverse', date: '2026-03-13');
+        $this->accounting->reverse($this->ledger, $later, 'auto-reverse', date: '2026-03-13');
 
         try {
             $this->accounting->revalue($this->ledger, '2026-03-10', $at(110));
@@ -623,17 +623,17 @@ class MultiCurrencyTest extends TestCase
         $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
         $first = $this->accounting->revalue($this->ledger, '2026-03-05', $at(110));
         $later = $this->accounting->revalue($this->ledger, '2026-03-12', $at(120));
-        $this->accounting->reverse($later, 'auto-reverse', date: '2026-03-13');
+        $this->accounting->reverse($this->ledger, $later, 'auto-reverse', date: '2026-03-13');
 
         try {
             // Dated 03-05, it would leave 11_000 on 03-12 instead of the closing-rate 12_000.
-            $this->accounting->reverse($first, 'rate error');
+            $this->accounting->reverse($this->ledger, $first, 'rate error');
             $this->fail('reversed under a revaluation that stood on 03-12');
         } catch (CannotReverse) {
         }
 
         // From the later one's reversal on, nothing stands on top of it.
-        $this->accounting->reverse($first, 'rate error', date: '2026-03-13');
+        $this->accounting->reverse($this->ledger, $first, 'rate error', date: '2026-03-13');
         $this->assertSame([12_000, 10_000], [$this->bal('1150', '2026-03-12'), $this->bal('1150', '2026-03-13')]);
     }
 
@@ -672,5 +672,75 @@ class MultiCurrencyTest extends TestCase
         } catch (InvalidEntry $e) {
             $this->assertStringContainsString('0 for no units', $e->getMessage());
         }
+    }
+
+    public function test_the_rounding_tolerance_stops_at_one_per_converting_line(): void
+    {
+        $this->accounting->seedChart($this->ledger, [['code' => '1110', 'name' => 'EUR bank', 'type' => 'asset', 'fixed_currency' => 'EUR']]);
+        $netZero = fn (string $ref, int $gap) => EntryDraft::forRef('r', $ref, 'r', '2026-03-10', 'x')
+            ->increase('1150', 1_000000, currency: 'USDT', baseAmount: 100 + $gap)
+            ->increase('2150', 1_000000, $this->customer, 'USDT', 100);
+        $exchange = fn (string $ref, int $gap) => EntryDraft::forRef('x', $ref, 'r', '2026-03-10', 'x')
+            ->increase('1150', 1_000000, currency: 'USDT', baseAmount: 100 + $gap)
+            ->decrease('1100', 100);
+        $cases = [
+            // [draft, posts?, what]
+            [$netZero('a', 2), true, 'a net-zero currency: its two lines absorb 2'],
+            [$netZero('b', 3), false, 'a net-zero currency: 3 on two lines'],
+            [$exchange('c', 1), true, 'an exchange: its one converting line absorbs 1'],
+            [$exchange('d', 2), false, 'an exchange: 2 on one converting line'],
+            // Pooled over the entry this would pass (3 on three converting
+            // lines), but each net-zero currency is capped by its own lines.
+            [$netZero('e', 3)->increase('1110', 1_00, currency: 'EUR', baseAmount: 110)->decrease('1100', 110), false, 'a net-zero currency inside a larger pool'],
+            // A result folded into an exchange row earns no tolerance.
+            [EntryDraft::forRef('x', 'f', 'r', '2026-03-10', 'x')->increase('1150', 1_000000, currency: 'USDT', baseAmount: 100)
+                ->decrease('1100', 98)->exchangeGain('USDT', 1), false, 'a folded result one off'],
+        ];
+        foreach ($cases as [$draft, $posts, $what]) {
+            try {
+                $this->accounting->post($this->ledger, $draft);
+                $this->assertTrue($posts, "posted {$what}");
+            } catch (InvalidEntry $e) {
+                $this->assertFalse($posts, "refused {$what}: {$e->getMessage()}");
+            }
+        }
+        $this->assertSame(3, $this->bal('7900'));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
+    public function test_an_exchange_result_takes_a_positive_amount_and_says_which_call_to_use(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('record a loss with exchangeLoss()');
+        EntryDraft::forRef('x', '1', 'r', '2026-03-10', 'x')->exchangeGain('USDT', -5);
+    }
+
+    public function test_balances_lists_every_currency_an_account_holds(): void
+    {
+        $this->accounting->seedChart($this->ledger, [['code' => '1300', 'name' => 'Mixed wallet', 'type' => 'asset']]);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('x', '1', 'buy', '2026-03-10', 'Buy USDT')
+            ->increase('1300', 2_000000, currency: 'USDT', baseAmount: 200)->decrease('1100', 200));
+        $wallet = $this->ledger->account('1300');
+
+        // balance() reads one currency, the base currency by default here.
+        $this->assertSame(['USD', 0], [$this->accounting->balance($wallet)->currency, $this->accounting->balance($wallet)->amount]);
+        $this->assertSame([['USDT', 2_000000, 200]], array_map(fn ($b) => [$b->currency, $b->amount, $b->baseAmount], $this->accounting->balances($wallet)));
+        $this->assertSame([], $this->accounting->balances($this->ledger->account('2150')));
+    }
+
+    public function test_a_statement_reads_a_fixed_currency_account_in_its_own_units(): void
+    {
+        $this->accounting->post($this->ledger, $this->deposit('1', 5_000000, 500));
+        $this->accounting->post($this->ledger, $this->deposit('2', 2_000000, 210));
+        $wallet = $this->ledger->account('2150');
+
+        $lines = $this->accounting->statement($wallet, '2026-03-01', '2026-03-31', $this->customer)->all();
+        $this->assertSame([['USDT', 5_000000], ['USDT', 7_000000]], array_map(fn ($l) => [$l->currency, $l->balance], $lines));
+        $this->assertSame($this->accounting->balance($wallet, party: $this->customer)->amount, end($lines)->balance);
+
+        // Without a fixed currency, base amounts across currencies.
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 1_000000, 100));
+        $cash = $this->accounting->statement($this->ledger->account('1100'), '2026-03-01', '2026-03-31')->all();
+        $this->assertSame([[null, -100]], array_map(fn ($l) => [$l->currency, $l->balance], $cash));
     }
 }

@@ -26,8 +26,14 @@ use Jd1378\Accounting\Support\UtcDateTime;
  * @property string $purpose with the source, the idempotency key ('issue', 'payment'...)
  * @property string $fingerprint
  * @property int $transfer_count
+ * @property bool $is_adjustment allowed into a soft-closed period
  * @property bool $is_reversal
  * @property string|null $reverses_entry_id
+ * @property bool|null $reversed_is_reversal always false on a reversal (the reversed entry's is_reversal)
+ * @property string|null $actor_type
+ * @property string|null $actor_id
+ * @property array<string, mixed>|null $meta
+ * @property \Carbon\CarbonImmutable $created_at recorded time (UTC, read in the app timezone)
  */
 class Entry extends Model
 {
@@ -44,7 +50,7 @@ class Entry extends Model
     protected function casts(): array
     {
         return [
-            'entry_date' => 'immutable_date',
+            'entry_date' => 'immutable_date:Y-m-d',
             'created_at' => UtcDateTime::class,
             'transfer_count' => 'integer',
             'is_reversal' => 'boolean',
@@ -84,10 +90,5 @@ class Entry extends Model
     public function actor(): MorphTo
     {
         return $this->morphTo();
-    }
-
-    public function isReversal(): bool
-    {
-        return $this->reverses_entry_id !== null;
     }
 }
