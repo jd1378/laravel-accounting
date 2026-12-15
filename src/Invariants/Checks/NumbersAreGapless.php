@@ -5,6 +5,7 @@ namespace Jd1378\Accounting\Invariants\Checks;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
 
@@ -38,6 +39,7 @@ final class NumbersAreGapless implements Invariant
         // number the application's documents.
         $all = $db->table('accounting_sequences')
             ->where('ledger_id', $ledger->getKey())
+            ->where('series', '<>', Poster::YEAR_LOCK)
             ->get(['series', 'scope', 'next_value']);
         $first = fn ($c) => SequenceAllocator::format((string) $c->series, (string) $c->scope, 1);
         $used = [];

@@ -651,4 +651,69 @@ class WalletTest extends TestCase
         }
         $this->assertGreaterThan($settled->getKey(), $later->getKey());
     }
+
+    public function test_a_hold_outside_a_revaluation_does_not_take_a_share_of_it(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $released = $holds->release($a);
+        // The run re-measures B alone (to 11_000); A's release is reversed after it.
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->accounting->reverse($released, 'chain tx failed');
+        $pending = fn () => $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([200_000000, 21_000], [$pending()->amount, $pending()->baseAmount]);
+
+        // A came back at 10_000 and leaves at it; B keeps its closing-rate value.
+        $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 10_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $this->assertSame([100_000000, 11_000], [$pending()->amount, $pending()->baseAmount]);
+    }
+
+    public function test_a_revaluation_that_posted_nothing_on_the_held_balance_still_measured_it(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $this->revaluableDeposit('2', 12_000);
+        $this->revaluableDeposit('3', 9_000);
+        $holds = $this->accounting->holds($this->ledger);
+        [$a, $b] = [Invoice::query()->create(['number' => 'WD-1']), Invoice::query()->create(['number' => 'WD-2'])];
+        $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $holds->place($b, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 12_000);
+        // 22_000 is already the closing value of 200 USDT at 1.10: no row on 2161.
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 11, 100_000));
+        $this->assertSame(22_000, $this->bal('2161'));
+
+        $settled = $holds->settle($a, paidFrom: '1151', paidBaseAmount: 11_000);
+        $this->assertNotContains('exchange_result', $settled->transfers()->get()->map(fn ($t) => $t->kind->value)->all());
+        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([100_000000, 11_000], [$pending->amount, $pending->baseAmount]);
+    }
+
+    public function test_a_revalued_hold_is_released_not_reversed(): void
+    {
+        $this->revaluableHolds();
+        $this->revaluableDeposit('1', 10_000);
+        $holds = $this->accounting->holds($this->ledger);
+        $a = Invoice::query()->create(['number' => 'WD-1']);
+        $placed = $holds->place($a, from: '2151', heldIn: '2161', amount: 100_000000, party: $this->customer, currency: 'USDT', baseAmount: 10_000);
+        $this->accounting->revalue($this->ledger, '2026-03-15', fn ($acc, $c, int $units) => intdiv($units * 12, 100_000));
+
+        // Reversing would leave the 2_000 re-measurement on 2161 with no units.
+        try {
+            $this->accounting->reverse($placed, 'requested by mistake');
+            $this->fail('a revalued hold was reversed');
+        } catch (CannotReverse $e) {
+            $this->assertStringContainsString('release the hold', $e->getMessage());
+        }
+        $holds->release($a);
+        $pending = $this->accounting->balance($this->ledger->account('2161'), party: $this->customer);
+        $this->assertSame([0, 0], [$pending->amount, $pending->baseAmount]);
+        $user = $this->accounting->balance($this->ledger->account('2151'), party: $this->customer);
+        $this->assertSame([100_000000, 12_000], [$user->amount, $user->baseAmount]);
+    }
 }

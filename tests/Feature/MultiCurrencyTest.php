@@ -363,10 +363,15 @@ class MultiCurrencyTest extends TestCase
     public function test_revaluation_totals_past_64_bits_are_refused(): void
     {
         $this->accounting->post($this->ledger, $this->deposit('1', 100_000000, 10_000));
+        $other = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Other']);
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '2', 'deposit', '2026-03-10', 'Deposit')
+            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->increase('2150', 100_000000, $other, 'USDT', 10_000));
 
+        // Two user balances each re-measured to -6e18: their exchange total passes 64 bits.
         $this->expectException(InvalidEntry::class);
         $this->expectExceptionMessage('overflow');
-        $this->accounting->revalue($this->ledger, '2026-03-14', fn () => 6_000_000_000_000_000_000);
+        $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $units) => $units < 0 ? -6_000_000_000_000_000_000 : 20_000);
     }
 
     public function test_an_exchange_result_the_lines_do_not_carry_is_refused(): void
@@ -628,5 +633,42 @@ class MultiCurrencyTest extends TestCase
         // From the later one's reversal on, nothing stands on top of it.
         $this->accounting->reverse($first, 'rate error', date: '2026-03-13');
         $this->assertSame([12_000, 10_000], [$this->bal('1150', '2026-03-12'), $this->bal('1150', '2026-03-13')]);
+    }
+
+    public function test_a_revaluation_is_not_dated_after_today(): void
+    {
+        $this->accounting->post($this->ledger, $this->deposit('1', 100_000000, 10_000));
+        // A rate of a later date is not known, and a posting before that date would leave the run's value behind.
+        try {
+            $this->accounting->revalue($this->ledger, '2026-03-31', fn ($a, $c, int $units) => intdiv($units * 105, 1_000_000));
+            $this->fail('a future-dated revaluation was posted');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('on or before today', $e->getMessage());
+        }
+        $this->assertNotNull($this->accounting->revalue($this->ledger, '2026-03-15', fn ($a, $c, int $units) => intdiv($units * 105, 1_000_000)));
+    }
+
+    public function test_a_revaluation_target_keeps_the_sign_of_its_units(): void
+    {
+        $this->accounting->post($this->ledger, $this->deposit('1', 100_000000, 10_000));
+        // A magnitude for the user balance (debit-positive -100 USDT) would book about twice the liability as a gain.
+        try {
+            $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $units) => intdiv(abs($units) * 105, 1_000_000));
+            $this->fail('a liability was revalued to a debit balance');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('debit-positive', $e->getMessage());
+        }
+        $this->assertSame(1, $this->entryCount());
+
+        // A balance with no units is worth nothing.
+        $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdrawal')
+            ->decrease('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
+            ->decrease('2150', 100_000000, $this->customer, 'USDT', 10_000));
+        try {
+            $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $units) => 1);
+            $this->fail('a value was given to no units');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('0 for no units', $e->getMessage());
+        }
     }
 }

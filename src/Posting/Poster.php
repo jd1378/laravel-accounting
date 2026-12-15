@@ -45,6 +45,9 @@ final class Poster
 
     public const REVALUATION_SOURCE = 'accounting_revaluation';
 
+    /** The counter series a fiscal year's first postings serialize on. Its '-' keeps it apart from every real series. @internal */
+    public const YEAR_LOCK = '-year';
+
     public function __construct(
         private readonly PeriodManager $periods,
         private readonly SequenceAllocator $sequences,
@@ -236,20 +239,37 @@ final class Poster
      * Whether and in which series a fiscal year is numbered is fixed by its
      * first posting, so the year's late entries (the year-end close,
      * adjustments, reversals) follow it after the numbering settings change
-     * for the next year. null: the year is not numbered.
+     * for the next year. First postings of a year wait for each other on a
+     * counter every setting shares (YEAR_LOCK), so two processes with
+     * different settings cannot both start the year. Returns the series
+     * (null: the year is not numbered) and whether this posting starts it.
+     *
+     * @return array{0: ?string, 1: bool}
      */
-    private static function seriesOfYear(string $ledgerId, string $fiscalYear): ?string
+    private function seriesOfYear(Ledger $ledger, string $fiscalYear): array
     {
         $inYear = fn () => AccountingDb::connection()->table('accounting_entries as e')
             ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
-            ->where('e.ledger_id', $ledgerId)
+            ->where('e.ledger_id', $ledger->getKey())
             ->where('p.fiscal_year', $fiscalYear);
-        $numbered = $inYear()->whereNotNull('e.number')->value('e.number');
-        if ($numbered !== null) {
-            return strstr((string) $numbered, '-', true) ?: throw new InvalidEntry("Entry number {$numbered} has no series.");
+        $numbered = fn () => $inYear()->whereNotNull('e.number')->value('e.number');
+        $first = false;
+        if (($number = $numbered()) === null && ! $inYear()->exists()) {
+            // Read again once the lock is ours: a first posting that held it committed meanwhile.
+            $this->sequences->next($ledger, self::YEAR_LOCK, $fiscalYear);
+            $number = $numbered();
+            $first = ! $inYear()->exists();
         }
-        if (! config('accounting.numbering.enabled', true) || $inYear()->exists()) {
-            return null;
+        if ($number !== null) {
+            $series = strstr((string) $number, '-', true);
+            if ($series === false || $series === '') {
+                throw new InvalidEntry("Entry number {$number} has no series.");
+            }
+
+            return [$series, false];
+        }
+        if (! $first || ! config('accounting.numbering.enabled', true)) {
+            return [null, false];
         }
         $series = (string) config('accounting.numbering.series', 'JE');
         SequenceAllocator::assertSeries($series);
@@ -258,27 +278,7 @@ final class Poster
             throw new InvalidArgumentException("numbering.series '{$series}' is too long: {$series}-{$fiscalYear}-<number> must fit 32 characters with room for ten digits.");
         }
 
-        return $series;
-    }
-
-    /**
-     * A fiscal year is numbered in one continuous series: a series that
-     * starts in a year whose entries are numbered in another one means
-     * numbering.series changed mid-year.
-     */
-    private static function assertOneSeries(string $ledgerId, string $series, string $fiscalYear): void
-    {
-        $prefix = "{$series}-";
-        $other = AccountingDb::connection()->table('accounting_entries as e')
-            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
-            ->where('e.ledger_id', $ledgerId)
-            ->where('p.fiscal_year', $fiscalYear)
-            ->whereNotNull('e.number')
-            ->whereRaw('substr(e.number, 1, ?) <> ?', [mb_strlen($prefix), $prefix])
-            ->value('e.number');
-        if ($other !== null) {
-            throw new InvalidEntry("Fiscal year {$fiscalYear} is numbered in another series ({$other}); numbering.series changes only between fiscal years.");
-        }
+        return [$series, true];
     }
 
     /**
@@ -383,6 +383,9 @@ final class Poster
                 if (Holds::standingOutcome($reversed) !== null) {
                     throw new CannotReverse('This hold was settled or released; reverse that outcome before the hold.');
                 }
+                if (Holds::revalued($reversed, $ledger)) {
+                    throw new CannotReverse('A revaluation re-measured this hold after it was placed; release the hold instead of reversing it.');
+                }
             } elseif (Holds::isOutcome($reversed->purpose)) {
                 // Reopens the hold: serialize with settle()/release(), which
                 // lock the placement, and hold the money again under the
@@ -404,10 +407,11 @@ final class Poster
         $number = null;
         $calendar = $this->periods->calendar();
         $fiscalYear = $calendar->fiscalYear($calendar->key($date));
-        if (($series = self::seriesOfYear($ledger->getKey(), $fiscalYear)) !== null) {
+        [$series, $first] = $this->seriesOfYear($ledger, $fiscalYear);
+        if ($series !== null) {
             $value = $this->sequences->next($ledger, $series, $fiscalYear);
-            if ($value === 1) {
-                self::assertOneSeries($ledger->getKey(), $series, $fiscalYear);
+            if ($first && $value !== 1) {
+                throw new InvalidEntry("Counter {$series}/{$fiscalYear} already issued ".($value - 1)." numbers to other documents; a fiscal year's entries are numbered from 1 in a series of their own (numbering.series).");
             }
             $number = SequenceAllocator::format($series, $fiscalYear, $value);
         }

@@ -253,4 +253,19 @@ class YearEndTest extends TestCase
         $this->expectExceptionMessage('days ahead');
         $this->accounting->postYearEndClose($this->ledger, '2030', '3900');
     }
+
+    public function test_without_sequential_closing_the_year_end_close_reaches_an_idle_last_month(): void
+    {
+        config(['accounting.periods.sequential_close' => false]);
+        $this->freezeAt('2026-11-10 10:00:00');
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-11-10'));
+        $this->freezeAt('2027-02-05 10:00:00');
+        $this->accounting->softClosePeriod($this->ledger, '2027-01');
+
+        // 2026-12 has no row and lies behind the soft close; the close is dated in it.
+        $close = $this->accounting->postYearEndClose($this->ledger, '2026', '3900');
+        $this->assertSame('2026-12-31', $close->entry_date->toDateString());
+        $this->assertSame(0, $this->bal('4000', '2026-12-31'));
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
 }

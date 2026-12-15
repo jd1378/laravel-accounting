@@ -429,6 +429,26 @@ class PostgresGuardsTest extends TestCase
         }
     }
 
+    public function test_first_postings_of_a_year_with_different_settings_wait_for_each_other(): void
+    {
+        $this->accounting->preparePeriods($this->ledger, new \DateTimeImmutable('2025-06-01'), new \DateTimeImmutable('2025-07-31'));
+        DB::beginTransaction();
+        $this->assertSame('JE-2025-000001', $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-06-10'))->number);
+
+        // A process still on other settings must not start 2025 in a second series, or unnumbered.
+        foreach ([['accounting.numbering.series' => 'GL'], ['accounting.numbering.enabled' => false]] as $settings) {
+            $previous = array_map(fn ($key) => config($key), array_combine(array_keys($settings), array_keys($settings)));
+            config($settings);
+            $error = $this->onSecondConnection(fn () => $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-07-10')));
+            config($previous);
+            $this->assertStringContainsString('55P03', (string) $error, 'the second first posting must wait');
+        }
+
+        DB::commit();
+        config(['accounting.numbering.series' => 'GL']);
+        $this->assertSame('JE-2025-000002', $this->accounting->post($this->ledger, $this->sale('S2', 100, '2025-07-10'))->number);
+    }
+
     /** Run $work with the package on a second database session (lock_timeout 300ms); returns the error message, or null. */
     private function onSecondConnection(callable $work): ?string
     {

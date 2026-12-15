@@ -29,13 +29,18 @@ use Jd1378\Accounting\Support\Ints;
  *
  * `from` and `heldIn` are two liability accounts (e.g. "User balances" and
  * "Withdrawals pending"): a hold is money the business owes someone. Mark
- * `from` never_negative so a hold can never exceed what the user has. Settle and release share one
+ * `from` never_negative so a hold can never exceed what the user has. For a
+ * foreign-currency hold, `baseAmount` is what the held units carry on `from`
+ * (all of its base value when the whole balance is held, else the share
+ * under your cost formula), not today's value: place() writes it on both
+ * sides. Settle and release share one
  * idempotency key, so a hold ends exactly once: the database refuses the
  * second outcome, even when two requests race. If that outcome is later
  * reversed, the hold is open again and can end once more (reversing a
  * release takes the money back from `from`, so a never_negative `from` must
  * still hold it). A reversed hold cannot end at all, and a hold's placement
- * cannot be reversed while its outcome stands. These rules are checked under
+ * cannot be reversed while its outcome stands, or once a standing
+ * revaluation re-measured it (release it instead). These rules are checked under
  * a lock on the placement, which settle, release and every reversal of a
  * placement or outcome take, so they cannot interleave. place() on a
  * document whose hold was reversed or has ended is refused, not replayed.
@@ -190,6 +195,22 @@ final class Holds
     }
 
     /**
+     * Whether a revaluation that stands re-measured this placement's hold. A
+     * reversal of the placement would then take the units out at their
+     * historical value and leave the re-measurement on the held account with
+     * no units behind it: release the hold instead. @internal
+     */
+    public static function revalued(Entry $placement, Ledger $ledger): bool
+    {
+        $t = $placement->transfers()->first();
+        if ($t === null || $t->currency === $ledger->base_currency || ! Account::query()->whereKey($t->credit_account_id)->value('revaluable')) {
+            return false;
+        }
+
+        return self::lastRevaluationOf($placement, $ledger->today()->toDateString()) !== null;
+    }
+
+    /**
      * 'hold_end' for the first outcome; after an outcome was reversed,
      * 'hold_end:2', ':3'... Two racing outcomes compute the same purpose, so
      * the idempotency key still lets only one of them through.
@@ -283,8 +304,8 @@ final class Holds
      * result):
      *   - a retry of the standing outcome: the value that outcome used;
      *   - the hold is the whole (account, currency, party) balance: all of it;
-     *   - a revaluation run re-measured that balance with the hold in it and
-     *     still stands: the hold's share of the balance as the latest such
+     *   - a revaluation run that stands today re-measured that balance with
+     *     the hold in it: the hold's share of the balance as the latest such
      *     run left it (every unit then carried the closing rate);
      *   - otherwise: the base amount the placement recorded.
      *
@@ -300,7 +321,7 @@ final class Holds
         if ($nowUnits === $units) {
             return $nowBase;
         }
-        $revaluation = $this->lastRevaluationOf($hold, $heldIn, $currency, $party, $today);
+        $revaluation = $heldIn->revaluable ? self::lastRevaluationOf($hold, $today) : null;
         if ($revaluation === null) {
             return $placedBase;
         }
@@ -323,25 +344,36 @@ final class Holds
     }
 
     /**
-     * The latest revaluation run that re-measured the held balance with the
-     * hold in it (dated on or after the placement and written after it) and
-     * still stands today. A reversal mirrors its rows, kind included, but
-     * leaves the balance at mixed historical values, so it never counts.
-     *
-     * @param  array{0: ?string, 1: ?string}  $party
+     * The latest revaluation run that re-measured the hold and still stands
+     * on $today: one that saw the placement (dated on or after it and
+     * written after it) and no outcome of it (an outcome it saw was not yet
+     * reversed as of the run). A run measures every revaluable balance,
+     * whether or not it posted a row on this one. A reversal mirrors its
+     * rows, kind included, but leaves the balance at mixed historical values,
+     * so it never counts. A revaluable held account is the caller's to check.
+     * @internal
      */
-    private function lastRevaluationOf(Entry $hold, Account $heldIn, string $currency, array $party, string $today): ?Entry
+    public static function lastRevaluationOf(Entry $hold, string $today): ?Entry
     {
+        $outcomes = self::outcomes($hold->ledger_id, $hold->source_type, $hold->source_id)->load('reversal');
+
         return Entry::query()
-            ->where('ledger_id', $this->ledger->getKey())
+            ->where('ledger_id', $hold->ledger_id)
             ->where('source_type', Poster::REVALUATION_SOURCE)
             ->where('id', '>', $hold->getKey())
             ->whereBetween('entry_date', [$hold->entry_date->toDateString(), $today])
-            ->whereIn('id', $this->onBalance($heldIn, $currency, $party)->select('s.entry_id'))
             ->with('reversal')
             ->orderByDesc('entry_date')->orderByDesc('id')
             ->get()
-            ->first(fn (Entry $e) => $e->reversal === null || $e->reversal->entry_date->toDateString() > $today);
+            ->first(function (Entry $run) use ($outcomes, $today) {
+                if ($run->reversal !== null && $run->reversal->entry_date->toDateString() <= $today) {
+                    return false;
+                }
+                $seen = fn (?Entry $e) => $e !== null && strcmp($e->getKey(), $run->getKey()) < 0
+                    && $e->entry_date->toDateString() <= $run->entry_date->toDateString();
+
+                return ! $outcomes->contains(fn (Entry $o) => $seen($o) && ! $seen($o->reversal));
+            });
     }
 
     /** @param  array{0: ?string, 1: ?string}  $party */

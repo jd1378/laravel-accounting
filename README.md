@@ -160,6 +160,7 @@ The USDT stays USDT. `balance($wallet)->amount` is exactly the USDT held, whatev
 // config/accounting.php:
 //   'exchange' => ['account' => '7900'],   // a revenue-type "Exchange gains and losses" account
 Accounting::defineCurrency('USDT', 6);
+Accounting::defineCurrency('EUR', 2);
 Accounting::seedChart($ledger, [
     // Revalued through P&L: right for a broker-trader or a fair-value policy, not for crypto held at cost (see below).
     ['code' => '1150', 'name' => 'USDT wallet', 'type' => 'asset', 'fixed_currency' => 'USDT', 'revaluable' => true],
@@ -167,7 +168,8 @@ Accounting::seedChart($ledger, [
      'parties' => 'required', 'revaluable' => true, 'never_negative' => true],
     ['code' => '2160', 'name' => 'USDT withdrawals pending', 'type' => 'liability', 'fixed_currency' => 'USDT',
      'parties' => 'required', 'revaluable' => true, 'never_negative' => true],
-    ['code' => '1250', 'name' => 'USDT receivables', 'type' => 'asset', 'fixed_currency' => 'USDT',
+    ['code' => '1110', 'name' => 'EUR bank', 'type' => 'asset', 'fixed_currency' => 'EUR', 'revaluable' => true],
+    ['code' => '1260', 'name' => 'EUR receivables', 'type' => 'asset', 'fixed_currency' => 'EUR',
      'parties' => 'required', 'revaluable' => true],
     ['code' => '7900', 'name' => 'Exchange gains and losses', 'type' => 'revenue'],
 ]);
@@ -182,20 +184,22 @@ Accounting::post($ledger, EntryDraft::for($swap, 'convert', $swap->date, 'Buy US
     ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
     ->decrease('1100', 10_000));
 
-// A realized difference at settlement is explicit. Invoiced 100 USDT at $100 (not revalued since),
-// paid when worth $110: the receivable leaves at its carrying value, the difference is the result.
-Accounting::post($ledger, EntryDraft::for($payment, 'payment', $payment->date, 'USDT payment')
-    ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 11_000)
-    ->decrease('1250', 100_000000, $customer, currency: 'USDT', baseAmount: 10_000)
-    ->exchangeGain('USDT', 1_000));
+// A realized exchange difference at settlement is explicit. Invoiced 100 EUR at $110 (not revalued since),
+// paid when worth $112: the receivable leaves at its carrying value, the difference is the result.
+Accounting::post($ledger, EntryDraft::for($payment, 'payment', $payment->date, 'EUR payment')
+    ->increase('1110', 100_00, currency: 'EUR', baseAmount: 11_200)
+    ->decrease('1260', 100_00, $customer, currency: 'EUR', baseAmount: 11_000)
+    ->exchangeGain('EUR', 200));
 
-// The same for a sale: 100 USDT carried at $100, sold for $110.
-Accounting::post($ledger, EntryDraft::for($sale, 'convert', $sale->date, 'Sell USDT')
-    ->decrease('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)   // its carrying value
-    ->increase('1100', 11_000)
-    ->exchangeGain('USDT', 1_000));
+// The same for a sale of currency: 100 EUR carried at $110, sold for $112.
+Accounting::post($ledger, EntryDraft::for($sale, 'convert', $sale->date, 'Sell EUR')
+    ->decrease('1110', 100_00, currency: 'EUR', baseAmount: 11_000)   // its carrying value
+    ->increase('1100', 11_200)
+    ->exchangeGain('EUR', 200));
 
-// Period end: re-measure revaluable balances (your rate, your rounding).
+// Period end, on or after the date (a later date's rate is not known yet): re-measure revaluable
+// balances (your rate, your rounding). $amount is signed debit-positive (negative for a liability
+// such as 2150) and the result keeps its sign: a linear conversion does, a magnitude is refused.
 Accounting::revalue($ledger, '2026-11-30', fn (Account $account, string $currency, int $amount): int
     => $rates->toUsdCents($currency, $amount, '2026-11-30'));
 
@@ -207,7 +211,9 @@ Every entry balances in the base currency and in each currency on its own. Your 
 
 A line that takes a holding out (a sale, a payment, a settled receivable) carries the **carrying value** it removes, not today's value: `balance($account)->baseAmount` for all of it, or its share under your cost formula for part of it. Today's value goes on the other side, and the difference on `exchangeGain()` / `exchangeLoss()`. Otherwise the gain stays on the balance sheet: on a revaluable account until the next revaluation, on any other for good (`accounting:verify` reports a non-revaluable foreign balance left with no units but a base value).
 
-That difference is an exchange difference (IAS 21) only for a monetary item in a real currency. A gain or loss on disposing of a non-currency holding (crypto at cost under IAS 38, crypto at fair value, inventory) is not one (IAS 38.113, ASC 350-60): book it on its own base-currency revenue or expense line instead of `exchangeGain()` / `exchangeLoss()`. Selling 1 BTC carried at $60,000 (on `1160`) for $70,000, with a revenue account `7910` for disposal gains: `->decrease('1160', 100_000000, currency: 'BTC', baseAmount: 6_000_000)->increase('1100', 7_000_000)->increase('7910', 1_000_000)`. The entry is then an exchange at the carrying value, and its exchange rows net to zero in base. The exchange account still takes what the package books there by design: a revaluation of a fair-valued crypto holding and the carrying-value difference `Holds::settle()` declares on a crypto hold. Its base balance per currency is not a result and does not separate them: an exchange puts each leg's gross base value on that currency's row (buying 1 BTC for $60,000 books a BTC row and a USD row of $60,000 each, with opposite signs), and only the sum of one entry's rows across currencies is a result. For an IAS 21.52(a) disclosure, take out the `revaluation` rows of crypto currencies (a revaluation row carries the revalued currency and no units, so its currency is its cause) and, for every other entry that moves a crypto currency, the base sum of that entry's rows on the exchange account (that entry's crypto result, zero for an exchange at carrying value). What remains is the exchange difference. Settle a crypto hold in its own entry, apart from real-currency exchanges, so that sum is not mixed.
+That difference is an exchange difference (IAS 21) only for a monetary item in a real currency. A gain or loss on disposing of a non-currency holding (crypto at cost under IAS 38, crypto at fair value, inventory) is not one (IAS 38.113, ASC 350-60): book it on its own base-currency revenue or expense line instead of `exchangeGain()` / `exchangeLoss()`. Selling 1 BTC carried at $60,000 (on `1160`) for $70,000, with a revenue account `7910` for disposal gains: `->decrease('1160', 100_000000, currency: 'BTC', baseAmount: 6_000_000)->increase('1100', 7_000_000)->increase('7910', 1_000_000)`. The entry is then an exchange at the carrying value, and its exchange rows net to zero in base. That works while the holding's units are exchanged for base currency. Where the entry would move the same crypto in and out (paying a BTC-denominated payable carried at $65,000 with 1 BTC carried at $60,000), its units net to zero, and a base gap with no units can only be declared with `exchangeGain()`; book it in two entries through a base-currency clearing account `1190` instead: `->decrease('2170', 100_000000, currency: 'BTC', baseAmount: 6_500_000)->decrease('1190', 6_500_000)`, then `->decrease('1160', 100_000000, currency: 'BTC', baseAmount: 6_000_000)->increase('1190', 6_500_000)->increase('7910', 500_000)`. An impairment of a holding at cost (IAS 36) moves no units either: post it in the base currency to an accumulated impairment account, a contra asset next to the holding (`->increase('6900', 1_000_000)->increase('1169', 1_000_000)` with `1169` contra), which keeps the cost and the impairment apart as IAS 38.118(c) discloses them. The holding's carrying value is then its own base balance less its share of that contra balance: relieve both on disposal.
+
+The exchange account still takes what the package books there by design: a revaluation of a fair-valued crypto holding and the carrying-value difference `Holds::settle()` declares on a crypto hold. Its base balance per currency is not a result and does not separate them: an exchange puts each leg's gross base value on that currency's row (buying 1 BTC for $60,000 books a BTC row and a USD row of $60,000 each, with opposite signs), and only the sum of one entry's rows across currencies is a result. For an IAS 21.52(a) disclosure, start from the exchange account's rows of the period, leaving out the year-end close's `closing` rows (as `incomeStatement()` does). Take out the `revaluation` rows of crypto currencies (a revaluation row carries the revalued currency and no units, so its currency is its cause) and, for every other entry that moves a crypto currency, the base sum of that entry's rows on the exchange account (that entry's crypto result, zero for an exchange at carrying value). What remains is the exchange difference. This holds only while no entry that moves crypto also carries a real-currency result, since the recipe takes that result out with the crypto: settle a crypto hold in its own entry, apart from real-currency exchanges, and settle a foreign-currency item paid in crypto in two entries through a base-currency clearing account (the EUR receivable out at its carrying value against the clearing account at today's value, with its `exchangeGain()` / `exchangeLoss()` in EUR; then the crypto in against the clearing account).
 
 ### Wallets: never negative, and withdrawal holds
 
@@ -218,7 +224,8 @@ A **reversal may go below zero**: a deposit charged back after the user spent it
 ```php
 $holds = Accounting::holds($ledger);
 
-// Requested: move the amount aside (refused beyond what the user has, as `from` is never_negative).
+// Requested: move the amount aside (refused beyond what the user has, as `from` is never_negative),
+// at what those 70 USDT carry on the user's balance.
 $holds->place($withdrawal, from: '2150', heldIn: '2160', amount: 70_000000,
     party: $user, currency: 'USDT', baseAmount: 7_000);
 
@@ -230,9 +237,9 @@ $holds->release($withdrawal, actor: $approver);                    // cancelled:
 $holds->status($withdrawal);                     // 'held', 'ended', 'reversed' or null
 ```
 
-Settle and release share one idempotency key, so a hold ends exactly once, even when two requests race. Retrying the same outcome returns the same entry. A hold's placement cannot be reversed while its outcome stands: reverse the outcome first. Retrying `place()` while the hold stands returns the placement; once the hold was reversed or has ended, `place()` on that document is refused (a document holds money once). The purposes `hold` and `hold_end[:n]` belong to holds: a draft that uses them is refused. `place()`, `settle()` and `release()` take an optional `actor` (who requested or approved it), stored on the entry like `->by()`.
+Settle and release share one idempotency key, so a hold ends exactly once, even when two requests race. Retrying the same outcome returns the same entry. A hold's placement cannot be reversed while its outcome stands: reverse the outcome first. Nor once a revaluation that stands re-measured the hold: the reversal would take the units out at their historical value and leave the re-measurement on the held account with no units, so release the hold instead. Retrying `place()` while the hold stands returns the placement; once the hold was reversed or has ended, `place()` on that document is refused (a document holds money once). The purposes `hold` and `hold_end[:n]` belong to holds: a draft that uses them is refused. `place()`, `settle()` and `release()` take an optional `actor` (who requested or approved it), stored on the entry like `->by()`.
 
-Settle and release take the held account out at the hold's carrying value: the base amount the placement recorded or, if a revaluation that still stands re-measured the user's held balance after the hold was placed, the hold's share of that balance as the latest such revaluation left it (all of it when the hold is the whole balance). A release gives that value back to `from`. For a foreign-currency hold, `settle()` takes `paidBaseAmount`: what the paid units carry on the paying account under your cost formula. The asset leaves at that value and the difference to the hold's carrying value is posted as an exchange gain or loss in the same entry. Without it the asset leaves at the hold's carrying value, which misstates an asset carried at another value (for good on one that is not revaluable).
+`place()` writes `baseAmount` on both sides, so give the carrying value the held units have on `from`, like any line that takes a holding out (above): `balance()->baseAmount` of the user's balance when the whole of it is held, else its share under your cost formula, not today's value. Settle and release take the held account out at the hold's carrying value: all of the user's held balance when the hold is the whole of it; otherwise, if a revaluation that still stands re-measured that balance with the hold in it (the hold placed before it, and not settled or released as of it), the hold's share of the balance as the latest such revaluation left it; otherwise the base amount the placement recorded. A revaluation counts whether or not it posted a row on that balance (one already at its target needs none), but one that found nothing to adjust anywhere writes no entry, and then the holds keep their placed values until the next one. A release gives that value back to `from`. For a foreign-currency hold, `settle()` takes `paidBaseAmount`: what the paid units carry on the paying account under your cost formula. The asset leaves at that value and the difference to the hold's carrying value is posted as an exchange gain or loss in the same entry. Without it the asset leaves at the hold's carrying value, which misstates an asset carried at another value (for good on one that is not revaluable).
 
 ### Errors
 
@@ -240,12 +247,12 @@ Every refusal of an entry or operation extends `Jd1378\Accounting\Exceptions\Acc
 
 | Exception | When |
 |---|---|
-| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, an account up and down in one entry, a line on the exchange account, wrong currency for the account, undefined currency, foreign line without its base amount, missing or stray party, a line's base amount over `max_line_amount`, an Account model of another ledger, an exchange result the entry's base amounts do not carry exactly, an exchange account that is not a usable revenue or expense account, date too far ahead, a sum past 64 bits, a fiscal year closed before it ends, a revaluation dated before a later one that stands (a revaluation stands from its date until its reversal's date, so one reversed on a later date stood in between) or before a later reversal of an earlier one, settling a base-currency hold with another `paidBaseAmount`, `place()` on a document whose hold was reversed or has ended |
+| `InvalidEntry` | Unbalanced (in base amounts or in a currency), fewer than 2 lines, unknown/group/archived account, an account up and down in one entry, a line on the exchange account, wrong currency for the account, undefined currency, foreign line without its base amount, missing or stray party, a line's base amount over `max_line_amount`, an Account model of another ledger, an exchange result the entry's base amounts do not carry exactly, an exchange account that is not a usable revenue or expense account, date too far ahead, a sum past 64 bits, a fiscal year closed before it ends, a revaluation dated after today, a revaluation callback result whose sign differs from the units' (or a value for no units), a fiscal year's first entry whose series counter already numbered documents, a revaluation dated before a later one that stands (a revaluation stands from its date until its reversal's date, so one reversed on a later date stood in between) or before a later reversal of an earlier one, settling a base-currency hold with another `paidBaseAmount`, `place()` on a document whose hold was reversed or has ended |
 | `InsufficientBalance` | An ordinary posting, or the reversal of a hold's release, would take a `never_negative` balance below zero on its date or a later one |
-| `PeriodClosed` | Date inside or behind a hard-closed period (or a soft-closed one, unless an adjusting entry), an adjusting entry behind a soft close in a period that has no row, or before the books start |
+| `PeriodClosed` | Date inside or behind a hard-closed period (or a soft-closed one, unless an adjusting entry), an adjusting entry behind a soft close in a period that has no row (with `sequential_close` on), or before the books start |
 | `PeriodNotClosable` | Period not ended yet, an earlier period still open, before the books start, soft-closing a hard-closed period, hard-closing a period that ends on or after a fiscal year's end before that year's year-end close, or reopening behind a hard close |
 | `IdempotencyConflict` | Same source and purpose already posted with different lines |
-| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, a reason too long, an explicit date before the original's, a hold placement whose outcome stands, or a revaluation under a later one that stands on or after the reversal's date. Reversing twice returns the first reversal; an explicit date other than its date is refused |
+| `CannotReverse` | Reversing a reversal or a year-end close, no reason given, a reason too long, an explicit date before the original's, a hold placement whose outcome stands or that a standing revaluation re-measured (release it instead), or a revaluation under a later one that stands on or after the reversal's date. Reversing twice returns the first reversal; an explicit date other than its date is refused |
 | `ImmutableRecord` | Updating or deleting an entry or transfer; deleting an account (archive it); updating a hard-closed period or deleting one that is not open or has a soft close or reopen on record; changing an account's identity or posting rules once used, or making a parent with children postable; a currency's decimals, or a used ledger's base currency, timezone or start date |
 
 A write that bypasses the package and breaks a row rule fails with a `QueryException` on any database with CHECK constraints. On PostgreSQL the deferred completeness check fails at COMMIT, which Laravel raises as a bare `PDOException`.

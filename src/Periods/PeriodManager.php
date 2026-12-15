@@ -68,8 +68,10 @@ final class PeriodManager
 
         $key = $this->calendar->key($date);
         // A period created behind a soft close would be open there: it would
-        // take no ordinary posting, and block every later close until closed.
-        if ($behindSoftClose && ! Period::query()->where('ledger_id', $locked->getKey())->where('key', $key)->exists()) {
+        // take no ordinary posting and, with sequential closing, block every
+        // later close until closed. Without it, a fixed-date adjustment (the
+        // year-end close, a revaluation) may need that row.
+        if ($behindSoftClose && config('accounting.periods.sequential_close', true) && ! Period::query()->where('ledger_id', $locked->getKey())->where('key', $key)->exists()) {
             throw new PeriodClosed("{$day} is behind a soft close, in a period ({$key}) the books never had; date the adjustment in an existing period.");
         }
         $period = $this->ensure($locked, $key);

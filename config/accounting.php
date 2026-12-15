@@ -65,12 +65,15 @@ return [
         // Costs: postings within one ledger-year serialize on one row lock.
         // Both settings apply to fiscal years with no posting yet: a year
         // keeps the numbering its first posting had, so its late entries
-        // (year-end close, adjustments) follow it after a change.
+        // (year-end close, adjustments) follow it after a change. A year's
+        // first postings wait for each other, so processes on old and new
+        // settings (a rolling deploy) cannot start it twice.
         'enabled' => true,
         // The entry-number prefix (SERIES-FY-000001): no '-', and short enough
         // that the number fits 32 characters with ten digits (16 characters
         // with a four-digit fiscal year). nextNumber() refuses every series
-        // entries used.
+        // entries used, and a fiscal year's first entry refuses a counter
+        // that already numbered documents.
         'series' => 'JE',
     ],
 

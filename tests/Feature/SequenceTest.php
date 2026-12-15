@@ -149,4 +149,48 @@ class SequenceTest extends TestCase
         DB::table('accounting_sequences')->where('series', 'JE')->update(['next_value' => 3]);
         $this->assertContains('JE-2026-* has 1 entries numbered 1..1 for 2 issued numbers', array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches));
     }
+
+    public function test_a_year_does_not_continue_a_document_counter(): void
+    {
+        DB::transaction(function () {
+            foreach ([1, 2, 3] as $n) {
+                $this->assertSame($n, $this->accounting->nextNumber($this->ledger, 'INV', '2026'));
+            }
+        });
+        config(['accounting.numbering.series' => 'INV']);
+        try {
+            $this->accounting->post($this->ledger, $this->sale('S1'));
+            $this->fail('the journal started at INV-2026-000004');
+        } catch (\Jd1378\Accounting\Exceptions\InvalidEntry $e) {
+            $this->assertStringContainsString('already issued 3 numbers', $e->getMessage());
+        }
+        $this->assertSame(0, $this->entryCount());
+        $this->assertSame(4, (int) DB::table('accounting_sequences')->where('series', 'INV')->value('next_value'));
+
+        config(['accounting.numbering.series' => 'JE']);
+        $this->assertSame('JE-2026-000001', $this->accounting->post($this->ledger, $this->sale('S1'))->number);
+    }
+
+    public function test_a_series_that_reads_as_false_numbers_the_whole_year(): void
+    {
+        config(['accounting.numbering.series' => '0']);
+        $this->assertSame('0-2026-000001', $this->accounting->post($this->ledger, $this->sale('S1'))->number);
+        $this->assertSame('0-2026-000002', $this->accounting->post($this->ledger, $this->sale('S2'))->number);
+    }
+
+    public function test_a_years_first_posting_takes_the_lock_every_setting_shares(): void
+    {
+        $lock = fn (string $year) => DB::table('accounting_sequences')->where('series', \Jd1378\Accounting\Posting\Poster::YEAR_LOCK)->where('scope', $year)->value('next_value');
+        config(['accounting.numbering.enabled' => false]);
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));
+        config(['accounting.numbering.enabled' => true]);
+        $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-02'));
+        $this->accounting->post($this->ledger, $this->sale('S3', 100, '2026-01-03'));
+
+        // Taken once per year, numbered or not; later postings follow the year without it.
+        $this->assertSame([2, 2], [(int) $lock('2025'), (int) $lock('2026')]);
+        $this->assertSame([], $this->accounting->verify()->breaches);
+        $this->expectException(\InvalidArgumentException::class);
+        DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, \Jd1378\Accounting\Posting\Poster::YEAR_LOCK, '2027'));
+    }
 }

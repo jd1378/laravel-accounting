@@ -240,9 +240,11 @@ final class Accounting
     }
 
     /**
-     * Re-measure revaluable accounts on $date. $toBaseAmount says what an
-     * amount in another currency is worth in the base currency:
+     * Re-measure revaluable accounts on $date, today or earlier. $toBaseAmount
+     * says what an amount in another currency is worth in the base currency:
      * fn (Account $account, string $currency, int $amount): int
+     * $amount is signed debit-positive (negative for a liability) and the
+     * result keeps that sign; another sign, or a value for no units, is refused.
      */
     public function revalue(Ledger $ledger, DateTimeInterface|string $date, callable $toBaseAmount, ?Model $actor = null): ?Entry
     {

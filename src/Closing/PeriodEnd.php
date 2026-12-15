@@ -42,7 +42,15 @@ final class PeriodEnd
      * $date. The difference goes to the currency trading account, whose base
      * balance is the exchange result. The rate stays in your code:
      *
-     *   fn (Account $account, string $currency, int $amount): int  // signed in, signed out
+     *   fn (Account $account, string $currency, int $amount): int
+     *
+     * $amount is the balance's units signed debit-positive (negative for a
+     * liability), and the result carries the same sign: a magnitude would
+     * rewrite a liability as an asset, so a result of the other sign, or a
+     * value for no units, is refused. A run dated after today is refused: the
+     * closing rate of a later date is not known yet, and postings dated
+     * before the run but written after it would leave its re-measurement
+     * behind on units that are gone by its date.
      *
      * The callback runs under the ledger's exclusive lock, so postings to the
      * ledger wait for it: have the rates ready, do not fetch them in it.
@@ -50,7 +58,9 @@ final class PeriodEnd
     public function revalue(Ledger $ledger, DateTimeInterface|string $date, callable $toBaseAmount, ?Model $actor = null): ?Entry
     {
         $day = Dates::ymd($date);
-        $this->poster->assertNotTooFarAhead($ledger, Dates::day($day));
+        if ($day > $ledger->today()->toDateString()) {
+            throw new InvalidEntry("A revaluation is dated on or before today, at a closing rate already known ({$day} is later).");
+        }
 
         return $this->locked($ledger, fn () => $this->revalueLocked($ledger, $day, $toBaseAmount, $actor));
     }
@@ -90,9 +100,13 @@ final class PeriodEnd
         $lines = [];
         $toExchange = [];
         foreach ($rows as $r) {
-            $target = $toBaseAmount($accounts[$r->account_id], (string) $r->currency, Ints::fromDb($r->amount));
+            $units = Ints::fromDb($r->amount);
+            $target = $toBaseAmount($accounts[$r->account_id], (string) $r->currency, $units);
             if (! is_int($target)) {
                 throw new InvalidEntry('The revaluation callback must return an integer base amount.');
+            }
+            if ($target !== 0 && ($units === 0 || ($target < 0) !== ($units < 0))) {
+                throw new InvalidEntry("The revaluation callback returned {$target} for {$units} {$r->currency} on {$r->code}: it takes and returns a debit-positive signed amount, and 0 for no units.");
             }
             $diff = $target - Ints::fromDb($r->base_amount);
             if (! is_int($diff)) {
