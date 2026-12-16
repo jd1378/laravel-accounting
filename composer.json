@@ -2,7 +2,7 @@
     "name": "jd1378/laravel-accounting",
     "description": "Double-entry accounting core for Laravel: append-only journal, idempotent posting, period close, derived balances and invariant checks.",
     "type": "library",
-    "license": "proprietary",
+    "license": "MIT",
     "keywords": [
         "laravel",
         "accounting",

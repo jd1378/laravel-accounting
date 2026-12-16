@@ -374,3 +374,7 @@ ACCOUNTING_TEST_DB=pgsql PGHOST=127.0.0.1 PGPORT=5432 \
 Every PostgreSQL test runs `migrate:fresh`, which drops every table: the suite refuses a database whose name does not contain `test`. `ACCOUNTING_TEST_DB` takes `sqlite` or `pgsql` only, so a typo cannot turn a PostgreSQL run into a green SQLite one. Some PostgreSQL tests plant breaches with `session_replication_role`, which needs a superuser test role.
 
 CI (`.github/workflows/ci.yml`) runs the suite on SQLite with PHP 8.2 and the lowest allowed dependencies, with Laravel 11 and 12 pinned, and on PHP 8.4 with the highest (Laravel 13), and on PostgreSQL 14 and 17, where the database guard tests run. PHPUnit fails on warnings, notices, deprecations and risky tests. The actions are pinned to commit hashes; Dependabot proposes their bumps.
+
+## License
+
+[MIT](LICENSE)
