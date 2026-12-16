@@ -16,7 +16,7 @@ Read [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) for the reasoning behind e
 
 ## Requirements
 
-- PHP 8.2+, Laravel 11, 12 or 13
+- PHP 8.2+, Laravel 11, 12 or 13. Laravel 11 no longer gets security fixes: current Composer versions refuse a new install of it, so prefer 12 or 13
 - **PostgreSQL 14+** for the full guarantees. On SQLite the composite foreign keys apply (keep the connection's `foreign_key_constraints` on: a posting refuses one without it), and the application guards and invariant checker cover the rest. MySQL 8.0.17+ (older versions lack the collation the keys use) and MariaDB are **experimental**: the row CHECKs and composite foreign keys apply but the triggers are not installed, and nothing in CI runs on them, not even the migrations (see ARCHITECTURE.md, "Driver support").
 - `ext-intl` for `JalaliMonthlyCalendar`
 

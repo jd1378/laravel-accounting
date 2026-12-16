@@ -50,9 +50,13 @@ jobs:
         if: matrix.laravel
         run: composer require --no-update --no-interaction "illuminate/console:^${{ matrix.laravel }}.0" "illuminate/database:^${{ matrix.laravel }}.0" "illuminate/support:^${{ matrix.laravel }}.0" && composer require --dev --no-update --no-interaction "orchestra/testbench:^${{ matrix.testbench }}.0"
       - name: Install dependencies
+        env:
+          # Laravel 11 gets no more security fixes, so each version has open
+          # advisories and Composer refuses to install it. This job only tests on it.
+          COMPOSER_NO_BLOCKING: ${{ matrix.laravel == '11' && '1' || '0' }}
         run: composer update --no-interaction --no-progress --prefer-dist --prefer-stable ${{ matrix.deps == 'lowest' && '--prefer-lowest' || '' }}
       - name: Audit dependencies
-        if: matrix.deps == 'highest'
+        if: matrix.deps == 'highest' && matrix.laravel != '11'
         run: composer audit
       - name: Test
         run: vendor/bin/phpunit
