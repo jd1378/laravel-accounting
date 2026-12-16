@@ -4,6 +4,7 @@ namespace Jd1378\Accounting\Sequences;
 
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Text;
 use InvalidArgumentException;
 use LogicException;
 
@@ -24,6 +25,8 @@ final class SequenceAllocator
     public function next(Ledger $ledger, string $series, string $scope): int
     {
         self::assertSeries($series);
+        Text::assertStorable($series, 'A series', 32);
+        Text::assertStorable($scope, 'A scope', 32);
         // Entries are numbered per fiscal year, from 1: a series that numbered
         // entries has a first number in one of the ledger's fiscal years.
         $firsts = $ledger->periods()->distinct()->pluck('fiscal_year')
@@ -31,14 +34,6 @@ final class SequenceAllocator
         if ($series === (string) config('accounting.numbering.series', 'JE')
             || $ledger->entries()->whereIn('number', $firsts->all())->exists()) {
             throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
-        }
-        foreach (['A series' => $series, 'A scope' => $scope] as $what => $value) {
-            if (! mb_check_encoding($value, 'UTF-8')) {
-                throw new InvalidArgumentException("{$what} is not valid UTF-8.");
-            }
-            if (mb_strlen($value) > 32) {
-                throw new InvalidArgumentException("{$what} has at most 32 characters.");
-            }
         }
 
         return $this->take($ledger, $series, $scope);

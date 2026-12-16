@@ -10,6 +10,8 @@ use InvalidArgumentException;
 use Jd1378\Accounting\Holds;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Support\Dates;
+use Jd1378\Accounting\Support\Ints;
+use Jd1378\Accounting\Support\Text;
 
 /**
  * An entry before it is posted: one business event, written as lines. Each
@@ -105,7 +107,7 @@ final class EntryDraft
      * The account's balance goes up by $amount.
      *
      * @param  string|Account  $account  code or model
-     * @param  int  $amount  positive, minor units of $currency
+     * @param  int  $amount  positive, minor units of $currency; a float is refused, never cut to an int
      * @param  Model|null  $party  the customer, user or supplier this line belongs to; required on
      *                             accounts with parties "required", refused on "none"
      * @param  string|null  $currency  null = the ledger's base currency
@@ -113,13 +115,13 @@ final class EntryDraft
      *                                currency, >= 0, minor units
      * @param  string|null  $memo  per-line text (no personal data)
      */
-    public function increase(string|Account $account, int $amount, ?Model $party = null, ?string $currency = null, ?int $baseAmount = null, ?string $memo = null): self
+    public function increase(string|Account $account, int|float $amount, ?Model $party = null, ?string $currency = null, int|float|null $baseAmount = null, ?string $memo = null): self
     {
         return $this->add(true, $account, $amount, $party, $currency, $baseAmount, $memo);
     }
 
     /** The account's balance goes down by $amount. Same parameters as increase(). */
-    public function decrease(string|Account $account, int $amount, ?Model $party = null, ?string $currency = null, ?int $baseAmount = null, ?string $memo = null): self
+    public function decrease(string|Account $account, int|float $amount, ?Model $party = null, ?string $currency = null, int|float|null $baseAmount = null, ?string $memo = null): self
     {
         return $this->add(false, $account, $amount, $party, $currency, $baseAmount, $memo);
     }
@@ -129,8 +131,9 @@ final class EntryDraft
      * $currency moves. E.g. a 100 USDT receivable booked at $100 and paid
      * when worth $110: ->exchangeGain('USDT', 1_000).
      */
-    public function exchangeGain(string $currency, int $baseAmount): self
+    public function exchangeGain(string $currency, int|float $baseAmount): self
     {
+        $baseAmount = Ints::exact($baseAmount, 'baseAmount');
         self::currency($currency);
         if ($baseAmount <= 0) {
             throw new InvalidArgumentException("exchangeGain() takes a positive base amount (got {$baseAmount}); record a loss with exchangeLoss().");
@@ -141,8 +144,9 @@ final class EntryDraft
     }
 
     /** A realized exchange loss in $currency (see exchangeGain()). */
-    public function exchangeLoss(string $currency, int $baseAmount): self
+    public function exchangeLoss(string $currency, int|float $baseAmount): self
     {
+        $baseAmount = Ints::exact($baseAmount, 'baseAmount');
         self::currency($currency);
         if ($baseAmount <= 0) {
             throw new InvalidArgumentException("exchangeLoss() takes a positive base amount (got {$baseAmount}); record a gain with exchangeGain().");
@@ -245,8 +249,10 @@ final class EntryDraft
         return hash('sha256', json_encode(['v3', $this->adjusting, $parts], JSON_THROW_ON_ERROR));
     }
 
-    private function add(bool $increase, string|Account $account, int $amount, ?Model $party, ?string $currency, ?int $baseAmount, ?string $memo): self
+    private function add(bool $increase, string|Account $account, int|float $amount, ?Model $party, ?string $currency, int|float|null $baseAmount, ?string $memo): self
     {
+        $amount = Ints::exact($amount, 'amount');
+        $baseAmount = $baseAmount === null ? null : Ints::exact($baseAmount, 'baseAmount');
         $this->positive($amount, 'amount');
         if ($baseAmount !== null && $baseAmount < 0) {
             throw new InvalidArgumentException("baseAmount is given unsigned; increase()/decrease() give it its direction (got {$baseAmount}).");
@@ -304,12 +310,10 @@ final class EntryDraft
         return Dates::day($date);
     }
 
-    /** Text that is not UTF-8 can be neither fingerprinted nor stored. */
+    /** Text that is not UTF-8, or has a NUL byte, can be neither fingerprinted nor stored as written. */
     private static function utf8(string $value, string $what): void
     {
-        if (! mb_check_encoding($value, 'UTF-8')) {
-            throw new InvalidArgumentException("An entry's {$what} is not valid UTF-8.");
-        }
+        Text::assertStorable($value, "An entry's {$what}");
     }
 
     /**
@@ -328,9 +332,6 @@ final class EntryDraft
     /** Refused here, not as a database error: the column holds at most $max characters. */
     private static function fits(string $value, int $max, string $what): void
     {
-        self::utf8($value, $what);
-        if (mb_strlen($value) > $max) {
-            throw new InvalidArgumentException("An entry's {$what} has at most {$max} characters.");
-        }
+        Text::assertStorable($value, "An entry's {$what}", $max);
     }
 }

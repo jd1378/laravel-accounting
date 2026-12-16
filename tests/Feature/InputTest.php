@@ -1,0 +1,104 @@
+<?php
+
+namespace Jd1378\Accounting\Tests\Feature;
+
+use Closure;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use InvalidArgumentException;
+use Jd1378\Accounting\Allocation;
+use Jd1378\Accounting\Models\Account;
+use Jd1378\Accounting\Posting\EntryDraft;
+use Jd1378\Accounting\Tests\Fixtures\Customer;
+use Jd1378\Accounting\Tests\TestCase;
+
+/** Values PHP or a driver would change on the way to the database without an error. */
+class InputTest extends TestCase
+{
+    public function test_a_nul_byte_is_refused_wherever_text_is_stored_or_looked_up(): void
+    {
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+        $party = fn () => (new class extends Customer
+        {
+            protected $keyType = 'string';
+
+            public $incrementing = false;
+
+            public function getMorphClass(): string
+            {
+                return 'customer'; // an anonymous class name has a NUL byte itself
+            }
+        })->newFromBuilder(['id' => "7\0x"]);
+        $draft = fn (string $id = 's', string $purpose = 'p', string $text = 't') => EntryDraft::forRef('test', $id, $purpose, '2026-03-10', $text);
+
+        foreach ([
+            'source id' => fn () => $draft("a\0b"),
+            'purpose' => fn () => $draft(purpose: "a\0b"),
+            'description' => fn () => $draft(text: "a\0b"),
+            'memo' => fn () => $draft()->increase('1100', 1, memo: "a\0b"),
+            'account' => fn () => $draft()->increase("1100\0", 1),
+            'party' => fn () => $draft()->increase('1200', 1, $party()),
+            'actor' => fn () => $draft()->by($party()),
+            'closing actor' => fn () => $this->accounting->softClosePeriod($this->ledger, '2026-01', $party()),
+            'reversal reason' => fn () => $this->accounting->reverse($this->ledger, $entry, "bad\0reason"),
+            'series' => fn () => DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, "INV\0x", '2026')),
+            'scope' => fn () => DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, 'INV', "2026\0x")),
+            'balance party' => fn () => $this->accounting->balance($this->ledger->account('1200'), null, $party()),
+            'hold status' => fn () => $this->accounting->holds($this->ledger)->status($party()),
+            'account lookup' => fn () => $this->ledger->account("1100\0x"),
+            'account name' => fn () => $this->ledger->account('1100')->update(['name' => "a\0b"]),
+            'new account' => fn () => Account::query()->create(['ledger_id' => $this->ledger->getKey(), 'code' => "9\0", 'name' => 'x', 'type' => 'asset']),
+            'ledger name' => fn () => $this->accounting->createLedger("a\0b", 'USD', '2026-01-01', 'UTC'),
+            'currency name' => fn () => $this->accounting->defineCurrency('GBP', 2, "a\0b"),
+        ] as $what => $call) {
+            $this->assertRefusedAs('NUL byte', $call, $what);
+        }
+        $this->assertSame(1, $this->entryCount());
+    }
+
+    public function test_a_float_amount_is_refused_not_cut_to_an_int(): void
+    {
+        $draft = fn () => EntryDraft::forRef('test', 's', 'p', '2026-03-10', 't');
+        $holds = $this->accounting->holds($this->ledger);
+
+        foreach ([
+            'increase' => fn () => $draft()->increase('1100', 19.99),
+            'decrease' => fn () => $draft()->decrease('1100', 19.99),
+            'a whole float' => fn () => $draft()->increase('1100', 1999.0),
+            'a numeric string with decimals' => fn () => $draft()->increase('1100', '19.99'),
+            'baseAmount' => fn () => $draft()->increase('1100', 100, currency: 'EUR', baseAmount: 109.5),
+            'gain' => fn () => $draft()->exchangeGain('EUR', 1.5),
+            'loss' => fn () => $draft()->exchangeLoss('EUR', 1.5),
+            'hold' => fn () => $holds->place($this->customer, '1100', '1100', 1.5),
+            'settlement' => fn () => $holds->settle($this->customer, '1100', paidBaseAmount: 1.5),
+            'allocation' => fn () => Allocation::split(10.5, [1, 1]),
+        ] as $what => $call) {
+            $this->assertRefusedAs($what === 'hold' ? 'liability' : 'integer in minor units', $call, $what);
+        }
+        $this->accounting->post($this->ledger, $draft()->increase('1100', '1999')->increase('4000', 1999));
+        $this->assertSame(1999, $this->bal('1100'));
+    }
+
+    public function test_every_index_name_fits_mysql(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL cuts a long name, so it would not show.');
+        }
+        foreach (DB::select("select name from sqlite_master where type = 'index' and tbl_name like 'accounting_%'") as $index) {
+            $this->assertLessThanOrEqual(63, strlen($index->name), $index->name);
+        }
+        $this->assertTrue(Schema::hasIndex('accounting_period_balances', 'accounting_period_balances_account_idx'));
+    }
+
+    private function assertRefusedAs(string $message, Closure $call, string $what): void
+    {
+        try {
+            $call();
+        } catch (InvalidArgumentException|\Jd1378\Accounting\Exceptions\InvalidEntry $e) {
+            $this->assertStringContainsString($message, $e->getMessage(), $what);
+
+            return;
+        }
+        $this->fail("{$what} was accepted.");
+    }
+}

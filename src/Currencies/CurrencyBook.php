@@ -6,6 +6,7 @@ use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Models\Currency;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Text;
 
 /**
  * The currencies a ledger may use. Exchange rates are not kept here: the
@@ -27,11 +28,8 @@ final class CurrencyBook
     {
         // Before the lookup: a case-insensitive collation would find 'USD' for 'usd'.
         Currency::assertDefinable($code, $decimals);
-        if ($name !== null && ! mb_check_encoding($name, 'UTF-8')) {
-            throw new InvalidArgumentException('A currency name is not valid UTF-8.');
-        }
-        if ($name !== null && mb_strlen($name) > 255) {
-            throw new InvalidArgumentException('A currency name has at most 255 characters.');
+        if ($name !== null) {
+            Text::assertStorable($name, 'A currency name', 255);
         }
 
         $currency = Currency::query()->firstOrCreate(['code' => $code], ['decimals' => $decimals, 'name' => $name]);

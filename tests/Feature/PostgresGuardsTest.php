@@ -490,6 +490,70 @@ class PostgresGuardsTest extends TestCase
         }
     }
 
+    public function test_a_first_posting_that_commits_midway_still_numbers_the_next_one(): void
+    {
+        config(['accounting.numbering.enabled' => true]);
+        $this->accounting->preparePeriods($this->ledger, '2026-01-01', '2026-03-31');
+        $raced = false;
+        DB::listen(function ($query) use (&$raced) {
+            // Right after this posting first looks at the year, another one starts it.
+            if (! $raced && $query->connectionName === 'pgsql' && str_contains($query->sql, 'accounting_sequences')) {
+                $raced = true;
+                $this->assertNull($this->onSecondConnection(fn () => $this->accounting->post($this->ledger, $this->sale('first'))));
+            }
+        });
+
+        $second = $this->accounting->post($this->ledger, $this->sale('second'));
+
+        $this->assertTrue($raced);
+        $this->assertSame('JE-2026-000002', $second->number);
+        $this->assertSame([], $this->accounting->verify()->breaches);
+    }
+
+    /** The grants of ARCHITECTURE.md, "Production database setup". */
+    public function test_the_documented_application_role_can_run_the_books(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        DB::unprepared('drop role if exists accounting_test_app; create role accounting_test_app;
+            grant usage on schema public to accounting_test_app;
+            grant select, insert, update on all tables in schema public to accounting_test_app;
+            grant usage on sequence accounting_transfers_id_seq to accounting_test_app');
+        try {
+            DB::statement('set role accounting_test_app');
+            $sale = $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-11'));
+            $this->accounting->reverse($this->ledger, $sale, 'test');
+            $this->accounting->softClosePeriod($this->ledger, '2026-01');
+            $this->assertTrue($this->accounting->hardClosePeriod($this->ledger, '2026-01')->isClosed());
+            $this->assertSame(100, $this->bal('1100'));
+            $this->assertSame([], $this->accounting->verify()->breaches);
+            $this->assertRefused(fn () => $this->accounting->purgeLedger($this->ledger), 'purge', 'permission denied');
+        } finally {
+            DB::statement('reset role');
+            DB::unprepared('drop owned by accounting_test_app; drop role accounting_test_app');
+        }
+    }
+
+    /** Each constraint on its own: the poster never trips them, so nothing else would miss one. */
+    public function test_the_row_constraints_hold_without_the_package(): void
+    {
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $id = $this->rawEntry('2026-03-10', 2);
+            $this->rawTransfer($id, 1, '1100', '4000');
+            $this->rawTransfer($id, 1, '1100', '4000');
+        }), 'a seq used twice', 'entry_id_seq');
+        $this->assertRefused(fn () => DB::transaction(function () {
+            foreach ([1, 2] as $_) {
+                $this->rawTransfer($this->rawEntry('2026-03-10', 1, null, ['number' => 'JE-2026-000001']), 1, '1100', '4000');
+            }
+        }), 'a number used twice', 'number');
+        $this->assertRefused(fn () => DB::transaction(fn () => $this->rawEntry('2026-03-10', 0)), 'an entry of no transfers', 'transfer_count_check');
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $this->rawTransfer($this->rawEntry('2026-03-10', 1), 1, '1100', '4000', ['debit_party_type' => 'x']);
+        }), 'a party type without an id', 'parties_check');
+        $this->assertRefused(fn () => DB::table('accounting_ledgers')->insert(['id' => strtolower((string) Str::ulid()), 'name' => 'x',
+            'base_currency' => 'USD', 'timezone' => 'UTC', 'starts_on' => '2026-01-01', 'calendar' => 'x', 'fiscal_year_start_month' => 13]), 'month 13', 'fiscal_year_check');
+    }
+
     /** Run $work with the package on a second database session (lock_timeout 300ms); returns the error message, or null. */
     private function onSecondConnection(callable $work): ?string
     {

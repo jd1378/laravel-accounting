@@ -13,6 +13,7 @@ use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Text;
 
 /**
  * One set of books. The settings that give its rows their meaning are stored
@@ -53,6 +54,9 @@ class Ledger extends Model
     protected static function booted(): void
     {
         static::saving(function (Ledger $ledger) {
+            if ($ledger->isDirty('name')) {
+                Text::assertStorable((string) $ledger->name, 'A ledger name', 255);
+            }
             if ($ledger->isDirty(['calendar', 'fiscal_year_start_month'])) {
                 self::makeCalendar((string) $ledger->calendar, (int) $ledger->fiscal_year_start_month);
             }
@@ -159,6 +163,8 @@ class Ledger extends Model
 
     public function account(string $code): Account
     {
+        Text::assertStorable($code, 'An account code');
+
         return $this->accounts()->where('code', $code)->firstOrFail();
     }
 

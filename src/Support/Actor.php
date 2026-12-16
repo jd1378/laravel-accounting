@@ -17,11 +17,7 @@ final class Actor
         if (! $actor->exists) {
             throw new InvalidArgumentException('An actor must be a saved model.');
         }
-        if (mb_strlen($actor->getMorphClass()) > 100) {
-            throw new InvalidArgumentException("An actor's morph type has at most 100 characters.");
-        }
-        if (mb_strlen((string) $actor->getKey()) > 64) {
-            throw new InvalidArgumentException("An actor's key has at most 64 characters.");
-        }
+        Text::assertStorable($actor->getMorphClass(), "An actor's morph type", 100);
+        Text::assertStorable((string) $actor->getKey(), "An actor's key", 64);
     }
 }

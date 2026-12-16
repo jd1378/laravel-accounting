@@ -255,7 +255,7 @@ return new class extends Migration
         $db = DB::connection($this->getConnection());
         if (in_array($db->getDriverName(), ['pgsql', 'mysql', 'mariadb'], true)) {
             // Plain CHECKs on transfers, entries and accounts, for PostgreSQL
-            // and MySQL 8.0.16+. (SQLite cannot add constraints to an
+            // and MySQL. (SQLite cannot add constraints to an
             // existing table; there the same rules are enforced by the
             // application and the invariants.) The other CHECKs (account
             // type, period status and range, currency format) come with the
@@ -320,7 +320,8 @@ SQL);
             $t->primary(['period_id', 'account_id', 'currency', 'party_key']);
             // One balance's rows across the closed periods (and the account
             // key's delete check): the primary key leads with the period.
-            $t->index(['account_id', 'party_key', 'currency', 'period_id']);
+            // Named: the default name is past MySQL's 64 characters.
+            $t->index(['account_id', 'party_key', 'currency', 'period_id'], 'accounting_period_balances_account_idx');
             $t->foreign('currency')->references('code')->on('accounting_currencies')->restrictOnDelete();
         });
 
@@ -340,10 +341,10 @@ SQL);
         });
 
         // Gapless counters (entry numbers, invoice numbers, ...).
-        $schema->create('accounting_sequences', function (Blueprint $t) {
+        $schema->create('accounting_sequences', function (Blueprint $t) use ($binary) {
             $t->foreignUlid('ledger_id')->constrained('accounting_ledgers')->restrictOnDelete();
-            $t->string('series', 32);
-            $t->string('scope', 32);
+            $t->string('series', 32)->collation($binary);
+            $t->string('scope', 32)->collation($binary);
             $t->unsignedBigInteger('next_value');
 
             $t->primary(['ledger_id', 'series', 'scope']);

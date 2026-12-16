@@ -4,6 +4,7 @@ namespace Jd1378\Accounting;
 
 use Brick\Math\BigInteger;
 use InvalidArgumentException;
+use Jd1378\Accounting\Support\Ints;
 
 /**
  * Exact splitting of an integer amount: the parts always add up to the
@@ -24,8 +25,9 @@ final class Allocation
      * @param  array<array-key, int>  $weights  non-negative, at least one positive
      * @return array<array-key, int>
      */
-    public static function split(int $total, array $weights): array
+    public static function split(int|float $total, array $weights): array
     {
+        $total = Ints::exact($total, 'total');
         if ($weights === []) {
             throw new InvalidArgumentException('Allocation needs at least one weight.');
         }

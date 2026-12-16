@@ -23,6 +23,7 @@ final class InvariantChecker
         Checks\NumbersAreGapless::class,
         Checks\NeverNegativeBalances::class,
         Checks\EmptyHoldingsCarryNoValue::class,
+        Checks\BalancesFit::class,
     ];
 
     public function __construct(private readonly Container $container)

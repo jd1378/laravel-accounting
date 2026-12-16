@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Support;
 
+use InvalidArgumentException;
 use OverflowException;
 
 /** @internal */
@@ -22,6 +23,22 @@ final class Ints
         }
 
         return (int) $s;
+    }
+
+    /**
+     * An amount as the caller passed it. Amount parameters take int|float
+     * only to land here: typed int, PHP would cut 19.99 to 19 with no more
+     * than a deprecation notice. A whole float is refused too: 20.0 * 100 is
+     * whole, 19.99 * 100 is 1998.9999999999998, and code that passes one
+     * passes the other. Only the caller knows how to round.
+     */
+    public static function exact(int|float $value, string $what): int
+    {
+        if (! is_int($value)) {
+            throw new InvalidArgumentException("{$what} is an integer in minor units (got the float ".var_export($value, true)."): round it yourself, then cast it, e.g. (int) round(\$price * 100).");
+        }
+
+        return $value;
     }
 
     /** $a + $b, refusing instead of turning into a float. */

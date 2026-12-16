@@ -428,6 +428,22 @@ class InvariantsTest extends TestCase
             "reversals_mirror_originals: entry {$reversal} reverses a year-end close or a hold entry, which are never reversed",
         ], $messages);
     }
+
+    public function test_a_balance_close_to_the_64_bit_limit_is_reported_before_it_is_unreadable(): void
+    {
+        $deposit = fn (string $ref) => $this->accounting->post($this->ledger, EntryDraft::forRef('test', $ref, 'p', '2026-03-10', 'Deposit')
+            ->increase('1100', 3_000_000_000_000_000_000, currency: 'USDT', baseAmount: 100)
+            ->increase('3000', 3_000_000_000_000_000_000, currency: 'USDT', baseAmount: 100));
+        $deposit('1');
+        $this->assertTrue($this->accounting->verify()->ok());
+
+        $deposit('2');
+        $report = $this->accounting->verify();
+        $this->assertSame(Severity::Attention, $report->worst());
+        $this->assertSame(['balances_fit', 'balances_fit'], array_map(fn ($b) => $b->invariant, $report->breaches));
+        $this->assertSame('6000000000000000000', $report->breaches[0]->context['amount']);
+        $this->assertSame(6_000_000_000_000_000_000, $this->accounting->balance($this->ledger->account('1100'), currency: 'USDT')->amount);
+    }
 }
 
 /** A domain check whose breaches take the default severity. */

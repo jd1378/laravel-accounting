@@ -25,6 +25,7 @@ use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Dates;
+use Jd1378\Accounting\Support\Text;
 use Jd1378\Accounting\Support\UtcDateTime;
 use Symfony\Component\Uid\Ulid;
 
@@ -158,9 +159,7 @@ final class Poster
         if (Holds::owns($original->purpose)) {
             throw new CannotReverse("A hold's entries are not reversed: release a hold to cancel it, and record a payout that failed after settle() as an entry of its own.");
         }
-        if (! mb_check_encoding($reason, 'UTF-8')) {
-            throw new \InvalidArgumentException('A reversal reason is not valid UTF-8.');
-        }
+        Text::assertStorable($reason, 'A reversal reason');
         if (trim($reason) === '') {
             throw new CannotReverse('A reversal needs a reason.');
         }
@@ -250,29 +249,25 @@ final class Poster
      * counter every setting shares (YEAR_LOCK), so two processes with
      * different settings cannot both start the year. Returns the series
      * (null: the year is not numbered) and whether this posting starts it.
-     * Every read is an indexed lookup, whatever the size of the year.
+     * Every read is an indexed lookup, whatever the size of the year: the
+     * YEAR_LOCK counter row says whether the year has started.
      *
      * @return array{0: ?string, 1: bool}
      */
     private function seriesOfYear(Ledger $ledger, string $fiscalYear): array
     {
-        $started = fn () => AccountingDb::connection()->table('accounting_entries as e')
-            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
-            ->where('e.ledger_id', $ledger->getKey())
-            ->where('p.fiscal_year', $fiscalYear)
-            ->exists();
-        if (($series = $this->numberedSeries($ledger, $fiscalYear)) !== null) {
-            return [$series, false];
+        // The row commits with the year's first posting, so once it is seen
+        // that posting's number is too. Read the other way round, a first
+        // posting that commits in between would leave this entry unnumbered.
+        $started = AccountingDb::connection()->table('accounting_sequences')
+            ->where(['ledger_id' => $ledger->getKey(), 'series' => self::YEAR_LOCK, 'scope' => $fiscalYear])
+            ->exists()
+            // Above 1: a first posting that held the lock committed while this one waited for it.
+            || $this->takeNumber($ledger, self::YEAR_LOCK, $fiscalYear) > 1;
+        if ($started) {
+            return [$this->numberedSeries($ledger, $fiscalYear), false];
         }
-        if ($started()) {
-            return [null, false];
-        }
-        // Read again once the lock is ours: a first posting that held it committed meanwhile.
-        $this->takeNumber($ledger, self::YEAR_LOCK, $fiscalYear);
-        if (($series = $this->numberedSeries($ledger, $fiscalYear)) !== null) {
-            return [$series, false];
-        }
-        if ($started() || ! config('accounting.numbering.enabled', false)) {
+        if (! config('accounting.numbering.enabled', false)) {
             return [null, false];
         }
         $series = (string) config('accounting.numbering.series', 'JE');

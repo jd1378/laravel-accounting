@@ -15,6 +15,7 @@ use Jd1378\Accounting\Posting\EntryDraft;
 use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Ints;
+use Jd1378\Accounting\Support\Text;
 
 /**
  * Holds: set money aside before it leaves (a withdrawal request), then either
@@ -72,10 +73,10 @@ final class Holds
         Model $source,
         string|Account $from,
         string|Account $heldIn,
-        int $amount,
+        int|float $amount,
         ?Model $party = null,
         ?string $currency = null,
-        ?int $baseAmount = null,
+        int|float|null $baseAmount = null,
         ?string $description = null,
         ?Model $actor = null,
     ): Entry {
@@ -120,8 +121,9 @@ final class Holds
      * carrying value is posted as an exchange gain or loss in the same entry.
      * Keep it with the document: a retry must pass the same value.
      */
-    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, ?int $paidBaseAmount = null): Entry
+    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, int|float|null $paidBaseAmount = null): Entry
     {
+        $paidBaseAmount = $paidBaseAmount === null ? null : Ints::exact($paidBaseAmount, 'paidBaseAmount');
         $paid = $paidFrom instanceof Account ? $paidFrom : $this->ledger->account($paidFrom);
 
         return $this->end($source, function (array $line) use ($source, $paid, $description, $actor, $paidBaseAmount) {
@@ -201,6 +203,7 @@ final class Holds
     /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model} */
     private function held(Model $source): array
     {
+        Text::assertStorable((string) $source->getKey(), "A held document's key");
         $hold = Entry::query()
             ->where('ledger_id', $this->ledger->getKey())
             ->where('source_type', $source->getMorphClass())
@@ -294,6 +297,8 @@ final class Holds
 
     private function entry(Model $source, string $purpose): ?Entry
     {
+        Text::assertStorable((string) $source->getKey(), "A held document's key");
+
         return Entry::query()
             ->where('ledger_id', $this->ledger->getKey())
             ->where('source_type', $source->getMorphClass())

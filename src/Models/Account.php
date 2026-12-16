@@ -12,6 +12,7 @@ use Jd1378\Accounting\Enums\PartyRule;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Text;
 use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
@@ -65,6 +66,11 @@ class Account extends Model
     protected static function booted(): void
     {
         static::saving(function (Account $account) {
+            foreach (['code' => 32, 'name' => 255] as $column => $max) {
+                if ($account->isDirty($column)) {
+                    Text::assertStorable((string) $account->{$column}, "An account {$column}", $max);
+                }
+            }
             if ($account->parent_id !== null && ($account->isDirty('parent_id') || ! $account->exists)) {
                 $account->assertValidParent();
             }

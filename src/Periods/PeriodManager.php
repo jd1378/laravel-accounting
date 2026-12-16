@@ -430,7 +430,12 @@ final class PeriodManager
             // and hashed as stored rather than summed a second time (on
             // PostgreSQL the period guard then checks them against the rows).
             $db = AccountingDb::connection();
-            $db->table('accounting_period_balances')->where('period_id', $period->getKey())->delete();
+            $stray = $db->table('accounting_period_balances')->where('period_id', $period->getKey());
+            // Looked for first: PostgreSQL asks for the DELETE privilege even
+            // when no row matches, and the application's role has none.
+            if ($stray->exists()) {
+                $stray->delete();
+            }
             $db->table('accounting_period_balances')->insertUsing(
                 ['period_id', 'account_id', 'currency', 'party_key', 'net_amount', 'base_debit', 'base_credit'],
                 $db->query()->fromSub($this->liveTotals($period), 't')

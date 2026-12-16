@@ -30,6 +30,7 @@ use Jd1378\Accounting\Reports\TrialBalance;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Dates;
+use Jd1378\Accounting\Support\Text;
 
 /** The package's public API. Also available as the Accounting facade. */
 class Accounting
@@ -88,14 +89,14 @@ class Accounting
         if ($owner !== null && ! $owner->exists) {
             throw new InvalidArgumentException('A ledger owner must be a saved model.');
         }
-        self::fits($name, 255, 'A ledger name');
+        Text::assertStorable($name, 'A ledger name', 255);
         $exchangeAccount ??= config('accounting.exchange.account');
         if ($exchangeAccount !== null) {
-            self::fits((string) $exchangeAccount, 32, 'An exchange account code');
+            Text::assertStorable((string) $exchangeAccount, 'An exchange account code', 32);
         }
         if ($owner !== null) {
-            self::fits($owner->getMorphClass(), 100, "A ledger owner's morph type");
-            self::fits((string) $owner->getKey(), 64, "A ledger owner's key");
+            Text::assertStorable($owner->getMorphClass(), "A ledger owner's morph type", 100);
+            Text::assertStorable((string) $owner->getKey(), "A ledger owner's key", 64);
         }
 
         return Ledger::query()->create([
@@ -153,8 +154,8 @@ class Accounting
         // violation, so two deploys seeding at once both succeed.
         AccountingDb::connection()->transaction(function () use ($ledger, $chart) {
             foreach ($chart as $row) {
-                self::fits((string) $row['code'], 32, 'An account code');
-                self::fits((string) $row['name'], 255, 'An account name');
+                Text::assertStorable((string) $row['code'], 'An account code', 32);
+                Text::assertStorable((string) $row['name'], 'An account name', 255);
                 $type = $row['type'] instanceof AccountType ? $row['type']
                     : (AccountType::tryFrom($row['type']) ?? throw new InvalidArgumentException("Unknown account type {$row['type']}."));
                 $parties = $row['parties'] ?? PartyRule::None;
@@ -402,16 +403,5 @@ class Accounting
             $db->table('accounting_ledgers')->where('id', $id)->delete();
         });
         $ledger->exists = false;
-    }
-
-    /** Refused here, not as a database error (or silently kept whole on SQLite). */
-    private static function fits(string $value, int $max, string $what): void
-    {
-        if (! mb_check_encoding($value, 'UTF-8')) {
-            throw new InvalidArgumentException("{$what} is not valid UTF-8.");
-        }
-        if (mb_strlen($value) > $max) {
-            throw new InvalidArgumentException("{$what} has at most {$max} characters.");
-        }
     }
 }

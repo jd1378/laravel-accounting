@@ -15,6 +15,7 @@ use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Dates;
 use Jd1378\Accounting\Support\Ints;
+use Jd1378\Accounting\Support\Text;
 
 /**
  * Balances are derived, never stored: closed-period totals (immutable, so
@@ -482,6 +483,10 @@ final class Balances
         if ($party !== null && ! $party->exists) {
             // Its null key would match no row: a silent zero, not an answer.
             throw new InvalidArgumentException('A party must be a saved model.');
+        }
+        if ($party !== null) {
+            // Cut at a NUL byte by the driver, it would read another party's balance.
+            Text::assertStorable((string) $party->getKey(), "A party's key");
         }
 
         return $party === null ? null : [$party->getMorphClass(), (string) $party->getKey()];

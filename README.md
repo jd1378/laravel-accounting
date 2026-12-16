@@ -17,7 +17,7 @@ Read [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) for the reasoning behind e
 ## Requirements
 
 - PHP 8.2+, Laravel 11, 12 or 13
-- **PostgreSQL 14+** for the full guarantees. On SQLite the composite foreign keys apply (keep the connection's `foreign_key_constraints` on: a posting refuses one without it), and the application guards and invariant checker cover the rest. MySQL 8.0.16+ and MariaDB are **experimental**: the row CHECKs and composite foreign keys apply but the triggers are not installed, and nothing in CI runs on them, not even the migrations (see ARCHITECTURE.md, "Driver support").
+- **PostgreSQL 14+** for the full guarantees. On SQLite the composite foreign keys apply (keep the connection's `foreign_key_constraints` on: a posting refuses one without it), and the application guards and invariant checker cover the rest. MySQL 8.0.17+ (older versions lack the collation the keys use) and MariaDB are **experimental**: the row CHECKs and composite foreign keys apply but the triggers are not installed, and nothing in CI runs on them, not even the migrations (see ARCHITECTURE.md, "Driver support").
 - `ext-intl` for `JalaliMonthlyCalendar`
 
 ## Install
@@ -106,7 +106,7 @@ SequenceAllocator::format('INV', '2026', $seq);   // 'INV-2026-000042'
 Allocation::split(1_000, [3, 3, 3]);   // [334, 333, 333]
 ```
 
-Amounts are **positive integers in minor units** (cents for USD, rials for IRR); `increase()` and `decrease()` give them their direction. "Up" means what it says for every account type: an asset you have more of, a liability you owe more of, revenue you earned more of. A contra account (`'contra' => true`, e.g. sales returns or accumulated depreciation) goes up on the opposite side of its type and reports its balance with that sign. Amount parameters are PHP `int`s: in a file without `declare(strict_types=1)`, PHP silently truncates a float such as `1.9` to `1`, so declare strict types in your posting code (a float then throws `TypeError`) and convert form input to integers yourself.
+Amounts are **positive integers in minor units** (cents for USD, rials for IRR); `increase()` and `decrease()` give them their direction. "Up" means what it says for every account type: an asset you have more of, a liability you owe more of, revenue you earned more of. A contra account (`'contra' => true`, e.g. sales returns or accumulated depreciation) goes up on the opposite side of its type and reports its balance with that sign. An amount is an `int`: a float is refused, a whole one too, because `19.99 * 100` is `1998.9999999999998`. Round it yourself, then cast: `(int) round($price * 100)`.
 
 There is no `debit()` / `credit()`: one way to write leaves one way to be wrong, and an unbalanced entry is refused with its journal in the message. An account cannot go both up and down in one entry for the same currency and party (net it into one line); moving money between two parties of one account is fine.
 
@@ -346,6 +346,7 @@ A breach your own invariant yields is `integrity` unless it passes another sever
 | `numbers_are_gapless` | in years that are numbered: gaps, duplicates and non-canonical entry numbers, unnumbered entries in a numbered year, a year in two series |
 | `never_negative_balances` | `never_negative` balances below zero today or later (a reversal can cause one: settle it with the user); `attention` |
 | `empty_holdings_carry_no_value` | non-revaluable foreign balances with no units but a base value (a holding relieved at other than its carrying value); `attention` |
+| `balances_fit` | accounts past half of what a 64-bit integer holds, in units or base value, warned of while they can still be read; `attention` |
 
 The built-in checks always run. Add domain checks (for example "the receivables balance per customer equals that customer's open invoices") by implementing `Jd1378\Accounting\Invariants\Invariant` and listing the class in `accounting.invariants`.
 
