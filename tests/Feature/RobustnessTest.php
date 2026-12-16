@@ -482,6 +482,24 @@ class RobustnessTest extends TestCase
         $this->accounting->post($this->ledger, EntryDraft::forRef('t', '1', 'p', '2026-03-10', 'x')
             ->increase('1100', 1, currency: 'XYZ', baseAmount: 1)->increase('4000', 1, currency: 'XYZ', baseAmount: 1));
     }
+
+    public function test_publishing_the_migrations_again_adds_only_new_ones(): void
+    {
+        $files = fn () => collect(glob(database_path('migrations/*_accounting_*')))->map(fn ($p) => basename($p))->all();
+        $shipped = collect(glob(__DIR__.'/../../database/migrations/*'))->map(fn ($p) => basename($p))->all();
+        try {
+            $this->artisan('vendor:publish', ['--tag' => 'accounting-migrations'])->assertExitCode(0);
+            $this->assertSame($shipped, $files());
+            $edited = database_path('migrations/'.$shipped[0]);
+            file_put_contents($edited, '<?php // edited');
+            $this->travel(1)->days();
+            $this->artisan('vendor:publish', ['--tag' => 'accounting-migrations'])->assertExitCode(0);
+            $this->assertSame($shipped, $files());
+            $this->assertSame('<?php // edited', file_get_contents($edited));
+        } finally {
+            array_map(fn ($f) => @unlink(database_path('migrations/'.$f)), $files());
+        }
+    }
 }
 
 class FailsMidway implements \Jd1378\Accounting\Invariants\Invariant

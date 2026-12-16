@@ -32,7 +32,9 @@ class AccountingServiceProvider extends ServiceProvider
             __DIR__.'/../config/accounting.php' => config_path('accounting.php'),
         ], 'accounting-config');
 
-        $this->publishesMigrations([
+        // Not publishesMigrations(): it renames them to today's date, so
+        // publishing again after an upgrade would copy the old ones once more.
+        $this->publishes([
             __DIR__.'/../database/migrations' => database_path('migrations'),
         ], 'accounting-migrations');
 
