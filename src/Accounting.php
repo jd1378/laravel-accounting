@@ -30,6 +30,7 @@ use Jd1378\Accounting\Reports\TrialBalance;
 use Jd1378\Accounting\Sequences\SequenceAllocator;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Dates;
+use Jd1378\Accounting\Support\ModelKey;
 use Jd1378\Accounting\Support\Text;
 
 /** The package's public API. Also available as the Accounting facade. */
@@ -52,8 +53,10 @@ class Accounting
      * Declare a currency and the decimals of its minor unit, the unit amounts
      * are stored in (USD 2, IRR 0, USDT 6; at most 8). Idempotent; decimals
      * never change. The ledger never converts: decimals are for display.
+     *
+     * @param  int  $decimals
      */
-    public function defineCurrency(string $code, int $decimals, ?string $name = null): Currency
+    public function defineCurrency(string $code, mixed $decimals, ?string $name = null): Currency
     {
         return $this->currencies->define($code, $decimals, $name);
     }
@@ -95,8 +98,7 @@ class Accounting
             Text::assertStorable((string) $exchangeAccount, 'An exchange account code', 32);
         }
         if ($owner !== null) {
-            Text::assertStorable($owner->getMorphClass(), "A ledger owner's morph type", 100);
-            Text::assertStorable((string) $owner->getKey(), "A ledger owner's key", 64);
+            ModelKey::of($owner, 'A ledger owner');
         }
 
         return Ledger::query()->create([
@@ -135,7 +137,10 @@ class Accounting
     public function seedChart(Ledger $ledger, array $chart): void
     {
         $keys = ['code', 'name', 'type', 'parent', 'postable', 'parties', 'fixed_currency', 'revaluable', 'never_negative', 'contra'];
-        foreach ($chart as $row) {
+        foreach ($chart as $i => $row) {
+            if (! is_array($row) || ! isset($row['code'], $row['name'], $row['type'])) {
+                throw new InvalidArgumentException("Chart row {$i} needs a code, a name and a type.");
+            }
             if (($unknown = array_diff(array_keys($row), $keys)) !== []) {
                 throw new InvalidArgumentException('A chart row has unknown key(s) '.implode(', ', $unknown).'; known: '.implode(', ', $keys).'.');
             }
@@ -153,6 +158,8 @@ class Accounting
         // firstOrCreate() inserts under a savepoint and re-reads on a unique
         // violation, so two deploys seeding at once both succeed.
         AccountingDb::connection()->transaction(function () use ($ledger, $chart) {
+            // First in the lock order, and a purge is waited for, then named.
+            $ledger = $ledger->lockedRow();
             foreach ($chart as $row) {
                 Text::assertStorable((string) $row['code'], 'An account code', 32);
                 Text::assertStorable((string) $row['name'], 'An account name', 255);

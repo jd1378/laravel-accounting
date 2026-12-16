@@ -22,10 +22,11 @@ final class Allocation
      *   Allocation::split(100, [1, 1, 1])        // [34, 33, 33]
      *   Allocation::split(1_000, ['a' => 3, 'b' => 1])  // ['a' => 750, 'b' => 250]
      *
+     * @param  int  $total
      * @param  array<array-key, int>  $weights  non-negative, at least one positive
      * @return array<array-key, int>
      */
-    public static function split(int|float $total, array $weights): array
+    public static function split(mixed $total, array $weights): array
     {
         $total = Ints::exact($total, 'total');
         if ($weights === []) {

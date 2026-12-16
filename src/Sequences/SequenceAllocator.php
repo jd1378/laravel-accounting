@@ -17,6 +17,13 @@ use LogicException;
 final class SequenceAllocator
 {
     /**
+     * Put before a series in the counters that number the journal. No other
+     * series has a '-', so a counter says by its name whether it numbers
+     * entries or the application's documents. @internal
+     */
+    public const JOURNAL = '-';
+
+    /**
      * A number for the application's own documents (Accounting::nextNumber()).
      * The entry-number series (numbering.series, and any series the ledger's
      * entries were numbered in) is the ledger's own and refused: a number
@@ -27,13 +34,13 @@ final class SequenceAllocator
         self::assertSeries($series);
         Text::assertStorable($series, 'A series', 32);
         Text::assertStorable($scope, 'A scope', 32);
-        // Entries are numbered per fiscal year, from 1: a series that numbered
-        // entries has a first number in one of the ledger's fiscal years.
-        $firsts = $ledger->periods()->distinct()->pluck('fiscal_year')
-            ->map(fn ($year) => self::format($series, (string) $year, 1));
         if ($series === (string) config('accounting.numbering.series', 'JE')
-            || $ledger->entries()->whereIn('number', $firsts->all())->exists()) {
+            || AccountingDb::connection()->table('accounting_sequences')->where('ledger_id', $ledger->getKey())->where('series', self::JOURNAL.$series)->exists()) {
             throw new InvalidArgumentException("Series {$series} numbers journal entries; use another series for your documents.");
+        }
+
+        if (AccountingDb::connection()->transactionLevel() > 0 && $ledger->exists) {
+            $ledger->lockedRow(); // before the counter, in the lock order; a purge is waited for, then named
         }
 
         return $this->take($ledger, $series, $scope);

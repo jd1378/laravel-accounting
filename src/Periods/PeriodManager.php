@@ -29,6 +29,9 @@ use Jd1378\Accounting\Support\UtcDateTime;
  */
 final class PeriodManager
 {
+    /** How far ahead ensureRange() goes. */
+    private const PREPARE_YEARS = 10;
+
     /** Inside the caller's transaction, first thing: share-lock the ledger and return its current row. */
     public function lockForPosting(Ledger $ledger): Ledger
     {
@@ -80,6 +83,11 @@ final class PeriodManager
         if ($from->toDateString() > $to->toDateString()) {
             throw new InvalidArgumentException("Period range starts after it ends ({$from->toDateString()} > {$to->toDateString()}).");
         }
+        $horizon = $ledger->today()->addYears(self::PREPARE_YEARS)->toDateString();
+        if ($to->toDateString() > $horizon) {
+            // A typo in the year would write thousands of rows, which freeze the ledger's calendar.
+            throw new InvalidArgumentException("Periods are prepared at most ".self::PREPARE_YEARS." years ahead (until {$horizon}, got {$to->toDateString()}).");
+        }
         AccountingDb::connection()->transaction(function () use ($ledger, $from, $to) {
             // The ledger first, as every other path that creates a period.
             $ledger = $this->lockForPosting($ledger);
@@ -115,6 +123,7 @@ final class PeriodManager
         // REPEATABLE READ snapshot could miss one (and a racing insert's row).
         AccountingDb::assertReadCommitted('Creating a period');
         $calendar = $ledger->calendar();
+        self::assertStorableYear($calendar, $calendar->fiscalYear($key));
         [$start, $end] = $calendar->bounds($key);
         AccountingDb::connection()->table('accounting_periods')->insertOrIgnore([
             'id' => strtolower((string) Str::ulid()),
@@ -131,6 +140,15 @@ final class PeriodManager
             ->where('ledger_id', $ledger->getKey())
             ->where('key', $key)
             ->firstOrFail();
+    }
+
+    /** Dates are stored and compared as Y-m-d text: a fiscal year that starts before 0001 or ends after 9999 has none. @internal */
+    public static function assertStorableYear(PeriodCalendar $calendar, string $fiscalYear): void
+    {
+        [$start, $end] = $calendar->fiscalYearBounds($fiscalYear);
+        if ($start->year < 1 || $end->year > 9999) {
+            throw new InvalidArgumentException("Fiscal year {$fiscalYear} is not within the years 0001 to 9999.");
+        }
     }
 
     /** The exclusive end date of the latest hard-closed period, or '' if none. */
@@ -168,6 +186,7 @@ final class PeriodManager
 
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             AccountingDb::assertReadCommitted('A soft close');
+            $ledger->calendar()->bounds($key); // refuses a malformed key before it reaches the database
             if (($done = $this->alreadyIn($ledger, $key, PeriodStatus::SoftClosed)) !== null) {
                 $this->assertAfterStart($ledger, $key);
 
@@ -424,6 +443,7 @@ final class PeriodManager
 
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
             AccountingDb::assertReadCommitted('A hard close');
+            $ledger->calendar()->bounds($key); // as in softClose()
             if (($done = $this->alreadyIn($ledger, $key, PeriodStatus::Closed)) !== null) {
                 return $done;
             }

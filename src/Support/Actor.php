@@ -17,7 +17,6 @@ final class Actor
         if (! $actor->exists) {
             throw new InvalidArgumentException('An actor must be a saved model.');
         }
-        Text::assertStorable($actor->getMorphClass(), "An actor's morph type", 100);
-        Text::assertStorable((string) $actor->getKey(), "An actor's key", 64);
+        ModelKey::of($actor, 'An actor');
     }
 }

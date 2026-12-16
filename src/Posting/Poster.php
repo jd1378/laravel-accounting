@@ -46,8 +46,8 @@ final class Poster
 
     public const REVALUATION_SOURCE = 'accounting_revaluation';
 
-    /** The counter series a fiscal year's first postings serialize on. Its '-' keeps it apart from every real series. @internal */
-    public const YEAR_LOCK = '-year';
+    /** The counter series a fiscal year's first postings serialize on: the journal's prefix with no series. @internal */
+    public const YEAR_LOCK = SequenceAllocator::JOURNAL;
 
     public function __construct(
         private readonly PeriodManager $periods,
@@ -153,6 +153,8 @@ final class Poster
 
     private function mirror(Ledger $ledger, Entry $original, string $reason, ?Model $actor, DateTimeInterface|string|null $date): Entry
     {
+        // Before its date is chosen: a close that commits in between would refuse that date.
+        $ledger = $ledger->lockedRow();
         // Mirror the stored entry, never the caller's model: a relation loaded
         // with a constraint (or replaced in memory) would reverse only part of it.
         $original = Entry::query()->where('ledger_id', $ledger->getKey())->with('transfers')->find($original->getKey())
@@ -193,9 +195,10 @@ final class Poster
             throw new CannotReverse('A reversal description has at most 500 characters; shorten the reason.');
         }
 
-        $codes = Account::query()->whereKey(
-            $original->transfers->flatMap(fn ($t) => [$t->debit_account_id, $t->credit_account_id])->unique()->all()
-        )->pluck('code', 'id');
+        $codes = [];
+        foreach ($original->transfers->flatMap(fn ($t) => [$t->debit_account_id, $t->credit_account_id])->unique()->chunk(AccountingDb::IDS_PER_QUERY) as $ids) {
+            $codes += Account::query()->whereKey($ids->all())->pluck('code', 'id')->all();
+        }
 
         $mirror = [];
         foreach ($original->transfers as $t) {
@@ -254,14 +257,12 @@ final class Poster
      * adjustments, reversals) follow it after the numbering settings change
      * for the next year. First postings of a year wait for each other on a
      * counter every setting shares (YEAR_LOCK), so two processes with
-     * different settings cannot both start the year. Returns the series
-     * (null: the year is not numbered) and whether this posting starts it.
+     * different settings cannot both start the year. Null: the year is not
+     * numbered.
      * Every read is an indexed lookup, whatever the size of the year: the
      * YEAR_LOCK counter row says whether the year has started.
-     *
-     * @return array{0: ?string, 1: bool}
      */
-    private function seriesOfYear(Ledger $ledger, string $fiscalYear): array
+    private function seriesOfYear(Ledger $ledger, string $fiscalYear): ?string
     {
         // The row commits with the year's first posting, so once it is seen
         // that posting's number is too. Read the other way round, a first
@@ -272,10 +273,10 @@ final class Poster
             // Above 1: a first posting that held the lock committed while this one waited for it.
             || $this->takeNumber($ledger, self::YEAR_LOCK, $fiscalYear) > 1;
         if ($started) {
-            return [$this->numberedSeries($ledger, $fiscalYear), false];
+            return $this->numberedSeries($ledger, $fiscalYear);
         }
         if (! config('accounting.numbering.enabled', false)) {
-            return [null, false];
+            return null;
         }
         $series = (string) config('accounting.numbering.series', 'JE');
         SequenceAllocator::assertSeries($series);
@@ -283,26 +284,25 @@ final class Poster
         if (mb_strlen(SequenceAllocator::format($series, $fiscalYear, 0)) > 32 - 4) {
             throw new InvalidArgumentException("numbering.series '{$series}' is too long: {$series}-{$fiscalYear}-<number> must fit 32 characters with room for ten digits.");
         }
-
-        return [$series, true];
-    }
-
-    /** The series whose number 1 of $fiscalYear an entry carries (a numbered year starts at 1), or null. */
-    private function numberedSeries(Ledger $ledger, string $fiscalYear): ?string
-    {
-        $db = AccountingDb::connection();
-        $counters = $db->table('accounting_sequences')
-            ->where('ledger_id', $ledger->getKey())
-            ->where('scope', $fiscalYear)
-            ->pluck('series');
-        foreach ($counters as $series) {
-            if (! str_contains((string) $series, '-')
-                && $db->table('accounting_entries')->where('ledger_id', $ledger->getKey())->where('number', SequenceAllocator::format((string) $series, $fiscalYear, 1))->exists()) {
-                return (string) $series;
-            }
+        $issued = AccountingDb::connection()->table('accounting_sequences')
+            ->where(['ledger_id' => $ledger->getKey(), 'series' => $series, 'scope' => $fiscalYear])->value('next_value');
+        if ($issued !== null) {
+            throw new InvalidEntry("Counter {$series}/{$fiscalYear} already issued ".($issued - 1)." numbers to other documents; a fiscal year's entries are numbered in a series of their own (numbering.series).");
         }
 
-        return null;
+        return $series;
+    }
+
+    /** The series $fiscalYear is numbered in, by its journal counter, or null. */
+    private function numberedSeries(Ledger $ledger, string $fiscalYear): ?string
+    {
+        $counter = AccountingDb::connection()->table('accounting_sequences')
+            ->where('ledger_id', $ledger->getKey())
+            ->where('scope', $fiscalYear)
+            ->pluck('series')
+            ->first(fn ($series) => $series !== self::YEAR_LOCK && str_starts_with((string) $series, SequenceAllocator::JOURNAL));
+
+        return $counter === null ? null : substr((string) $counter, strlen(SequenceAllocator::JOURNAL));
     }
 
     /** A number of the journal's own counters, which SequenceAllocator::next() refuses to application code. */
@@ -398,7 +398,7 @@ final class Poster
             $codes[$t->debit->accountCode] = true;
             $codes[$t->credit->accountCode] = true;
         }
-        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', array_keys($codes))->sharedLock()->get()->keyBy('code');
+        $accounts = self::lockedAccounts($ledger, array_keys($codes));
 
         if ($reverses !== null) {
             $reversed = Entry::query()->whereKey($reverses)->lockForUpdate()->first();
@@ -420,18 +420,15 @@ final class Poster
         $number = null;
         $calendar = $ledger->calendar();
         $fiscalYear = $calendar->fiscalYear($calendar->key($date));
-        [$series, $first] = $this->seriesOfYear($ledger, $fiscalYear);
+        $series = $this->seriesOfYear($ledger, $fiscalYear);
         if ($series !== null) {
-            $value = $this->takeNumber($ledger, $series, $fiscalYear);
-            if ($first && $value !== 1) {
-                throw new InvalidEntry("Counter {$series}/{$fiscalYear} already issued ".($value - 1)." numbers to other documents; a fiscal year's entries are numbered from 1 in a series of their own (numbering.series).");
-            }
+            $value = $this->takeNumber($ledger, SequenceAllocator::JOURNAL.$series, $fiscalYear);
             $number = SequenceAllocator::format($series, $fiscalYear, $value);
         }
 
         $period = $this->periods->periodForPosting($ledger, $date, $adjusting);
 
-        $guarded = $ordinary ? $this->lockNeverNegative($accounts->all(), $transfers) : [];
+        $guarded = $ordinary ? $this->lockNeverNegative($accounts, $transfers) : [];
 
         $db = AccountingDb::connection();
         $entryId = self::newEntryId($ledger->getKey(), $sourceType);
@@ -507,6 +504,27 @@ final class Poster
     }
 
     /**
+     * Accounts of $ledger by code, share-locked: a concurrent change of an
+     * account's rules waits for this posting.
+     *
+     * @param  list<string|int>  $codes
+     * @return array<array-key, Account>
+     */
+    private static function lockedAccounts(Ledger $ledger, array $codes): array
+    {
+        $codes = array_unique(array_map('strval', $codes));
+        sort($codes, SORT_STRING);
+        $accounts = [];
+        foreach (array_chunk($codes, AccountingDb::IDS_PER_QUERY) as $chunk) {
+            foreach (Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', $chunk)->sharedLock()->get() as $account) {
+                $accounts[$account->code] = $account;
+            }
+        }
+
+        return $accounts;
+    }
+
+    /**
      * Lock the (account, currency, party) of every never_negative balance
      * this entry decreases, in a fixed order: no deadlock between two
      * transactions that post one entry each. A transaction that posts several
@@ -579,14 +597,15 @@ final class Poster
     {
         $baseCurrency = $ledger->base_currency;
         $exchangeCode = $ledger->exchange_account;
-        $codes = array_unique(array_map(fn (DraftLine $l) => $l->accountCode, $draft->lines()));
+        $codes = array_map(fn (DraftLine $l) => $l->accountCode, $draft->lines());
         // FOR SHARE: a concurrent change of an account's rules (allowed only
         // while it has no transfers) waits for this posting, which then sees
         // the rules it was posted under, and the database refuses the change.
-        $accounts = Account::query()->where('ledger_id', $ledger->getKey())->whereIn('code', $codes)->sharedLock()->get()->keyBy('code');
+        $accounts = self::lockedAccounts($ledger, $codes);
 
         $lines = [];
         $seen = [];
+        $known = []; // each currency is looked up once
         foreach ($draft->lines() as $l) {
             if ($l->ledgerId !== null && $l->ledgerId !== (string) $ledger->getKey()) {
                 throw new InvalidEntry("Account {$l->accountCode} was given as a model of another ledger.");
@@ -602,7 +621,7 @@ final class Poster
                 }
                 $base = $l->amount;
             } else {
-                $this->currencies->decimals($currency); // must be defined
+                $known[$currency] ??= $this->currencies->decimals($currency); // must be defined
                 $base = $l->baseAmount
                     ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its base amount (baseAmount: ...).");
             }
@@ -624,7 +643,7 @@ final class Poster
             if ($currency === $baseCurrency) {
                 throw new InvalidEntry("An exchange gain or loss is in a currency other than the base currency ({$baseCurrency}).");
             }
-            $this->currencies->decimals($currency);
+            $known[$currency] ??= $this->currencies->decimals($currency);
             $lines[] = new ResolvedLine($this->exchangeAccount($ledger)->code, $currency, 0, $signedBase, null, null,
                 $signedBase < 0 ? 'Exchange gain' : 'Exchange loss', TransferKind::ExchangeResult);
         }

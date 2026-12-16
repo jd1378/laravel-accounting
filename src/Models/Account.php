@@ -10,7 +10,9 @@ use InvalidArgumentException;
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PartyRule;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
+use Jd1378\Accounting\Exceptions\LedgerNotFound;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Text;
 use Jd1378\Accounting\Support\UtcDateTime;
@@ -90,13 +92,19 @@ class Account extends Model
                 AccountingDb::assertReadCommitted("Changing account {$account->code}'s posting rules");
                 // Postings share-lock their accounts: wait for one in flight, so
                 // its transfers are seen, and keep new ones out until this commits.
-                static::query()->whereKey($account->getKey())->lockForUpdate()->first();
+                static::query()->whereKey($account->getKey())->lockForUpdate()->first()
+                    ?? throw new LedgerNotFound("Account {$account->code} does not exist; its ledger may have been purged.");
             }
             // Turning never_negative on only guards postings from now on.
             $enabling = $account->isDirty('never_negative') && $account->never_negative;
             if ($enabling && $account->ledger()->where('exchange_account', $account->code)->exists()) {
                 // The exchange account goes both ways; a frozen flag there would stop every exchange for good.
                 throw new ImmutableRecord("Account {$account->code} is its ledger's exchange account, which is never never_negative.");
+            }
+            if ($enabling && $account->holdsRetainedEarnings()) {
+                // A loss takes it below zero, so the year-end close refuses such
+                // an account: with the flag frozen, its years could never close again.
+                throw new ImmutableRecord("Account {$account->code} takes the year-end close, which a loss brings below zero; it is never never_negative.");
             }
             if ($rules && ($account->isDirty(array_diff(self::RULES, ['never_negative'])) || ! $enabling) && $account->isUsed()) {
                 throw new ImmutableRecord("Account {$account->code} has transfers; its posting rules are fixed (only never_negative can still be turned on).");
@@ -135,6 +143,13 @@ class Account extends Model
     public function children(): HasMany
     {
         return $this->hasMany(self::class, 'parent_id');
+    }
+
+    /** Whether a fiscal year was closed into this account. */
+    private function holdsRetainedEarnings(): bool
+    {
+        return Entry::query()->where('ledger_id', $this->ledger_id)->where('source_type', Poster::FISCAL_YEAR_SOURCE)->get(['id', 'meta'])
+            ->contains(fn (Entry $e) => ($e->meta['retained_earnings'] ?? null) === $this->code);
     }
 
     /** Whether any transfer touches this account. */

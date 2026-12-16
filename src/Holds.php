@@ -3,7 +3,6 @@
 namespace Jd1378\Accounting;
 
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\Relations\Relation;
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PartyRule;
 use Jd1378\Accounting\Exceptions\IdempotencyConflict;
@@ -73,10 +72,10 @@ final class Holds
         Model $source,
         string|Account $from,
         string|Account $heldIn,
-        int|float $amount,
+        mixed $amount,
         ?Model $party = null,
         ?string $currency = null,
-        int|float|null $baseAmount = null,
+        mixed $baseAmount = null,
         ?string $description = null,
         ?Model $actor = null,
     ): Entry {
@@ -97,9 +96,6 @@ final class Holds
         }
         if (mb_strlen((string) $source->getKey()) > 64 || str_contains($source->getMorphClass(), ':')) {
             throw new InvalidEntry("A held document is the party on the held account, so its key has at most 64 characters and its morph type no ':'.");
-        }
-        if ($party !== null && self::modelOf($party->getMorphClass()) === null) {
-            throw new InvalidEntry("Party type {$party->getMorphClass()} names no model, so the hold could never be ended: add it to the morph map.");
         }
 
         $placed = $this->poster->post($this->ledger, $this->draft($source, self::PLACE, $description ?? 'Hold placed', $actor)
@@ -124,7 +120,7 @@ final class Holds
      * carrying value is posted as an exchange gain or loss in the same entry.
      * Keep it with the document: a retry must pass the same value.
      */
-    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, int|float|null $paidBaseAmount = null): Entry
+    public function settle(Model $source, string|Account $paidFrom, ?string $description = null, ?Model $actor = null, mixed $paidBaseAmount = null): Entry
     {
         $paidBaseAmount = $paidBaseAmount === null ? null : Ints::exact($paidBaseAmount, 'paidBaseAmount');
         $paid = $paidFrom instanceof Account ? $paidFrom : $this->ledger->account($paidFrom);
@@ -154,9 +150,13 @@ final class Holds
     /** The hold is cancelled: the money goes back where it came from, at the hold's carrying value. */
     public function release(Model $source, ?string $description = null, ?Model $actor = null): Entry
     {
-        return $this->end($source, fn (array $line) => $this->draft($source, self::END, $description ?? 'Hold released', $actor, [$line['heldIn']->code, $line['from']->code])
-            ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Released')
-            ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'));
+        $giveBack = \Closure::bind(fn (EntryDraft $draft, ...$args) => $draft->increaseStored(...$args), null, EntryDraft::class);
+
+        return $this->end($source, fn (array $line) => $giveBack(
+            $this->draft($source, self::END, $description ?? 'Hold released', $actor, [$line['heldIn']->code, $line['from']->code])
+                ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Released'),
+            $line['from'], $line['amount'], $line['party'][0], $line['party'][1], $line['currency'], $line['base'], 'Released',
+        ));
     }
 
     /** HELD, ENDED (settled or released), or null when none was placed. */
@@ -189,7 +189,7 @@ final class Holds
         return $purpose === self::PLACE || $purpose === self::END;
     }
 
-    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model}): EntryDraft  $draft */
+    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model}): EntryDraft  $draft */
     private function end(Model $source, callable $draft): Entry
     {
         // Lock order as in posting: the ledger (shared), then the placement.
@@ -205,7 +205,7 @@ final class Holds
         });
     }
 
-    /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: ?Model, held: Model} */
+    /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model} */
     private function held(Model $source): array
     {
         Text::assertStorable((string) $source->getKey(), "A held document's key");
@@ -230,20 +230,12 @@ final class Holds
         if ($t->credit_party_type !== $source->getMorphClass() || $t->credit_party_id !== (string) $source->getKey()) {
             throw new InvalidEntry("Entry {$hold->getKey()} was not placed by Holds::place(): the held side names the document as party.");
         }
-        $party = null;
-        if ($t->debit_party_id !== null) {
-            $class = self::modelOf($t->debit_party_type)
-                ?? throw new InvalidEntry("The hold's party type {$t->debit_party_type} names no model: restore its morph map alias to end the hold.");
-            // Only its type and key are used, so the row is not loaded: a
-            // deleted or scoped-out party still ends its hold.
-            $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->debit_party_id]);
-        }
         $base = $this->heldCarrying($hold, $heldIn, $t->currency, [$t->credit_party_type, $t->credit_party_id], $t->amount);
         if ($t->currency === $this->ledger->base_currency) {
             $base = null;
         }
 
-        return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => $party, 'held' => $source];
+        return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => [$t->debit_party_type, $t->debit_party_id], 'held' => $source];
     }
 
     /**
@@ -296,14 +288,6 @@ final class Holds
         }
 
         return $balances;
-    }
-
-    /** @return class-string<Model>|null the model a stored morph type stands for */
-    private static function modelOf(string $morphType): ?string
-    {
-        $class = Relation::getMorphedModel($morphType) ?? $morphType;
-
-        return is_subclass_of($class, Model::class) ? $class : null;
     }
 
     /** From the primary: on a lagging replica a hold just placed would not exist. */

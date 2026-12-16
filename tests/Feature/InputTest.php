@@ -56,7 +56,7 @@ class InputTest extends TestCase
         $this->assertSame(1, $this->entryCount());
     }
 
-    public function test_a_float_amount_is_refused_not_cut_to_an_int(): void
+    public function test_an_amount_that_is_not_an_int_is_refused_not_cast(): void
     {
         $draft = fn () => EntryDraft::forRef('test', 's', 'p', '2026-03-10', 't');
         $holds = $this->accounting->holds($this->ledger);
@@ -65,7 +65,10 @@ class InputTest extends TestCase
             'increase' => fn () => $draft()->increase('1100', 19.99),
             'decrease' => fn () => $draft()->decrease('1100', 19.99),
             'a whole float' => fn () => $draft()->increase('1100', 1999.0),
-            'a numeric string with decimals' => fn () => $draft()->increase('1100', '19.99'),
+            'a numeric string' => fn () => $draft()->increase('1100', '1999'),
+            'true' => fn () => $draft()->increase('1100', true),
+            'null' => fn () => $draft()->increase('1100', null),
+            'a true baseAmount' => fn () => $draft()->increase('1100', 100, currency: 'EUR', baseAmount: true),
             'baseAmount' => fn () => $draft()->increase('1100', 100, currency: 'EUR', baseAmount: 109.5),
             'gain' => fn () => $draft()->exchangeGain('EUR', 1.5),
             'loss' => fn () => $draft()->exchangeLoss('EUR', 1.5),
@@ -75,8 +78,33 @@ class InputTest extends TestCase
         ] as $what => $call) {
             $this->assertRefusedAs($what === 'hold' ? 'liability' : 'integer in minor units', $call, $what);
         }
-        $this->accounting->post($this->ledger, $draft()->increase('1100', '1999')->increase('4000', 1999));
+        $this->accounting->post($this->ledger, $draft()->increase('1100', 1999)->increase('4000', 1999));
         $this->assertSame(1999, $this->bal('1100'));
+    }
+
+    public function test_a_party_loaded_without_its_key_is_refused(): void
+    {
+        // Cast to '', every such customer would be one and the same party.
+        $keyless = Customer::query()->select('name')->firstOrFail();
+        $this->assertRefusedAs('key column', fn () => EntryDraft::forRef('t', '1', 'p', '2026-03-10', 't')->increase('1200', 1, $keyless), 'party');
+        $this->assertRefusedAs('key column', fn () => EntryDraft::forRef('t', '1', 'p', '2026-03-10', 't')->by($keyless), 'actor');
+        $this->assertRefusedAs('key column', fn () => $this->accounting->balance($this->ledger->account('1200'), null, $keyless), 'balance');
+        $this->assertRefusedAs('key column', fn () => $this->accounting->createLedger('x', 'USD', '2026-01-01', 'UTC', $keyless), 'owner');
+    }
+
+    public function test_malformed_keys_and_chart_rows_are_named_not_raw_errors(): void
+    {
+        foreach ([
+            'soft close' => fn () => $this->accounting->softClosePeriod($this->ledger, "\xC3\x28"),
+            'hard close' => fn () => $this->accounting->hardClosePeriod($this->ledger, "\xC3\x28"),
+            'year end' => fn () => $this->accounting->postYearEndClose($this->ledger, "\xC3\x28", '3900'),
+        ] as $what => $call) {
+            $this->assertRefusedAs('Not a', $call, $what);
+        }
+        foreach ([['name' => 'x', 'type' => 'asset'], ['code' => '1', 'type' => 'asset'], ['code' => '1', 'name' => 'x'], 'abc'] as $row) {
+            $this->assertRefusedAs('Chart row 0 needs', fn () => $this->accounting->seedChart($this->ledger, [$row]), json_encode($row));
+        }
+        $this->assertRefusedAs('decimals', fn () => $this->accounting->defineCurrency('GBP', true), 'bool decimals');
     }
 
     public function test_every_index_name_fits_mysql(): void

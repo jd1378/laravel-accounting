@@ -77,7 +77,7 @@ class Ledger extends Model
             AccountingDb::assertReadCommitted("Changing a ledger's settings");
             // Postings share-lock the ledger: wait for one in flight, so its
             // rows are seen, and keep new ones out until this change commits.
-            static::query()->whereKey($ledger->getKey())->lockForUpdate()->first();
+            $ledger->lockedRow(exclusive: true);
             $ledger->assertSettingsChangeable();
         });
     }

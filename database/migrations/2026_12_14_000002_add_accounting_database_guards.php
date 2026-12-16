@@ -341,7 +341,7 @@ CREATE CONSTRAINT TRIGGER accounting_entries_complete AFTER INSERT ON accounting
 CREATE OR REPLACE FUNCTION accounting_accounts_guard() RETURNS trigger AS $$
 DECLARE
   p record;
-  cur text;
+  cur bpchar; -- as the id: compared with text, every step up would scan all accounts
   depth integer := 0;
   below integer;
 BEGIN
@@ -379,6 +379,12 @@ BEGIN
     IF NEW.never_negative AND NOT OLD.never_negative
        AND EXISTS (SELECT 1 FROM accounting_ledgers WHERE id = OLD.ledger_id AND exchange_account = OLD.code) THEN
       RAISE EXCEPTION 'accounting: account % is its ledger''s exchange account, which is never never_negative', OLD.code;
+    END IF;
+    -- Its years could never close again: a loss takes it below zero.
+    IF NEW.never_negative AND NOT OLD.never_negative
+       AND EXISTS (SELECT 1 FROM accounting_entries WHERE ledger_id = OLD.ledger_id AND source_type = 'accounting_fiscal_year'
+                     AND meta->>'retained_earnings' = OLD.code) THEN
+      RAISE EXCEPTION 'accounting: account % takes the year-end close; it is never never_negative', OLD.code;
     END IF;
     -- The row is locked before this runs, and a child insert share-locks
     -- its parent: a concurrent child is seen here, or sees this change.
@@ -634,13 +640,29 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER accounting_period_balances_insert_guard BEFORE INSERT ON accounting_period_balances
   FOR EACH ROW EXECUTE FUNCTION accounting_period_balances_insert_guard();
 
--- Every function above, found rather than listed, so none is left out.
+-- Every function above, by name: an application's own accounting_* function
+-- keeps its search_path. (A test fails when one is missing here.)
 DO $$
 DECLARE
   f regprocedure;
 BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = current_schema() AND p.proname LIKE 'accounting\_%' LOOP
+            WHERE n.nspname = current_schema() AND p.proname IN (
+              'accounting_purging',
+              'accounting_refuse_change',
+              'accounting_refuse_truncate',
+              'accounting_sequences_guard',
+              'accounting_certificate_matches',
+              'accounting_purge_complete',
+              'accounting_entries_insert_guard',
+              'accounting_transfer_side_ok',
+              'accounting_transfers_insert_guard',
+              'accounting_entry_complete',
+              'accounting_accounts_guard',
+              'accounting_ledgers_guard',
+              'accounting_currencies_guard',
+              'accounting_periods_guard',
+              'accounting_period_balances_insert_guard') LOOP
     EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
   END LOOP;
 END

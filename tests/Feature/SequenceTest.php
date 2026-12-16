@@ -24,7 +24,7 @@ class SequenceTest extends TestCase
             config(['accounting.numbering' => $numbering]);
             $this->assertNull($this->accounting->post($this->ledger, $this->sale("S{$i}"))->number);
         }
-        $this->assertSame(0, DB::table('accounting_sequences')->where('series', 'JE')->count());
+        $this->assertSame(0, DB::table('accounting_sequences')->where('series', '-JE')->count());
         $this->assertSame([], $this->accounting->verify()->breaches);
 
         // The journal's series stays reserved, so numbering can be turned on for a later year.
@@ -148,7 +148,7 @@ class SequenceTest extends TestCase
         $this->assertNull(DB::table('accounting_entries')->where('entry_date', '2026-01-02')->value('number'));
         $this->assertSame([], $this->accounting->verify()->breaches);
 
-        DB::table('accounting_sequences')->where('series', 'JE')->increment('next_value');
+        DB::table('accounting_sequences')->where('series', '-JE')->increment('next_value');
         $this->assertSame(['JE-2025-* has 2 entries numbered 1..2 for 3 issued numbers'], array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches));
     }
 
@@ -177,12 +177,12 @@ class SequenceTest extends TestCase
         config(['accounting.numbering.series' => 'GL']);
         // As if the setting had changed mid-year before the posting guard existed.
         DB::table('accounting_entries')->where('number', 'JE-2026-000002')->update(['number' => 'GL-2026-000001']);
-        DB::table('accounting_sequences')->where('series', 'JE')->update(['next_value' => 2]);
-        DB::table('accounting_sequences')->insert(['ledger_id' => $this->ledger->getKey(), 'series' => 'GL', 'scope' => '2026', 'next_value' => 2]);
+        DB::table('accounting_sequences')->where('series', '-JE')->update(['next_value' => 2]);
+        DB::table('accounting_sequences')->insert(['ledger_id' => $this->ledger->getKey(), 'series' => '-GL', 'scope' => '2026', 'next_value' => 2]);
         $this->assertSame(['fiscal year 2026 is numbered in 2 series (GL, JE)'], array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches));
 
         // The old series' counter is still checked: a number taken without an entry is a gap.
-        DB::table('accounting_sequences')->where('series', 'JE')->update(['next_value' => 3]);
+        DB::table('accounting_sequences')->where('series', '-JE')->update(['next_value' => 3]);
         $this->assertContains('JE-2026-* has 1 entries numbered 1..1 for 2 issued numbers', array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches));
     }
 
@@ -229,5 +229,37 @@ class SequenceTest extends TestCase
         $this->assertSame([], $this->accounting->verify()->breaches);
         $this->expectException(\InvalidArgumentException::class);
         DB::transaction(fn () => $this->accounting->nextNumber($this->ledger, \Jd1378\Accounting\Posting\Poster::YEAR_LOCK, '2027'));
+    }
+
+    public function test_numbers_swapped_between_two_years_are_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these writes itself.');
+        }
+        $this->startBooksOn('2025-01-01');
+        $a = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2025-12-30'));
+        $b = $this->accounting->post($this->ledger, $this->sale('S2', 100, '2026-01-02'));
+        foreach ([[$a, 'x'], [$b, $a->number], [$a, $b->number]] as [$entry, $number]) {
+            DB::table('accounting_entries')->where('id', $entry->getKey())->update(['number' => $number]);
+        }
+        $this->assertSame(['1 entries numbered JE-2025-* are of another fiscal year', '1 entries numbered JE-2026-* are of another fiscal year'],
+            array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches));
+    }
+
+    public function test_an_entry_deleted_from_the_middle_leaves_a_reported_gap(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these writes itself.');
+        }
+        foreach (['S1', 'S2', 'S3'] as $ref) {
+            $entries[] = $this->accounting->post($this->ledger, $this->sale($ref))->getKey();
+        }
+        $this->assertTrue($this->accounting->verify()->ok());
+        DB::table('accounting_transfers')->where('entry_id', $entries[1])->delete();
+        DB::table('accounting_entries')->where('id', $entries[1])->delete();
+
+        $report = $this->accounting->verify();
+        $this->assertFalse($report->ok());
+        $this->assertSame(['JE-2026-* has 2 entries numbered 1..3 for 3 issued numbers'], array_map(fn ($b) => $b->message, $report->breaches));
     }
 }

@@ -9,8 +9,10 @@ use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
 use Jd1378\Accounting\Holds;
 use Jd1378\Accounting\Models\Account;
+use Jd1378\Accounting\Support\Actor;
 use Jd1378\Accounting\Support\Dates;
 use Jd1378\Accounting\Support\Ints;
+use Jd1378\Accounting\Support\ModelKey;
 use Jd1378\Accounting\Support\Text;
 
 /**
@@ -117,7 +119,7 @@ final class EntryDraft
      * The account's balance goes up by $amount.
      *
      * @param  string|Account  $account  code or model
-     * @param  int  $amount  positive, minor units of $currency; a float is refused, never cut to an int
+     * @param  int  $amount  positive, minor units of $currency; anything but an int is refused, never cast
      * @param  Model|null  $party  the customer, user or supplier this line belongs to; required on
      *                             accounts with parties "required", refused on "none"
      * @param  string|null  $currency  null = the ledger's base currency
@@ -125,13 +127,13 @@ final class EntryDraft
      *                                currency, >= 0, minor units
      * @param  string|null  $memo  per-line text (no personal data)
      */
-    public function increase(string|Account $account, int|float $amount, ?Model $party = null, ?string $currency = null, int|float|null $baseAmount = null, ?string $memo = null): self
+    public function increase(string|Account $account, mixed $amount, ?Model $party = null, ?string $currency = null, mixed $baseAmount = null, ?string $memo = null): self
     {
         return $this->add(true, $account, $amount, $party, $currency, $baseAmount, $memo);
     }
 
     /** The account's balance goes down by $amount. Same parameters as increase(). */
-    public function decrease(string|Account $account, int|float $amount, ?Model $party = null, ?string $currency = null, int|float|null $baseAmount = null, ?string $memo = null): self
+    public function decrease(string|Account $account, mixed $amount, ?Model $party = null, ?string $currency = null, mixed $baseAmount = null, ?string $memo = null): self
     {
         return $this->add(false, $account, $amount, $party, $currency, $baseAmount, $memo);
     }
@@ -141,7 +143,7 @@ final class EntryDraft
      * $currency moves. E.g. a 100 USDT receivable booked at $100 and paid
      * when worth $110: ->exchangeGain('USDT', 1_000).
      */
-    public function exchangeGain(string $currency, int|float $baseAmount): self
+    public function exchangeGain(string $currency, mixed $baseAmount): self
     {
         $baseAmount = Ints::exact($baseAmount, 'baseAmount');
         self::currency($currency);
@@ -154,7 +156,7 @@ final class EntryDraft
     }
 
     /** A realized exchange loss in $currency (see exchangeGain()). */
-    public function exchangeLoss(string $currency, int|float $baseAmount): self
+    public function exchangeLoss(string $currency, mixed $baseAmount): self
     {
         $baseAmount = Ints::exact($baseAmount, 'baseAmount');
         self::currency($currency);
@@ -180,13 +182,7 @@ final class EntryDraft
 
     public function by(?Model $actor): self
     {
-        if ($actor !== null) {
-            if (! $actor->exists) {
-                throw new InvalidArgumentException('An actor must be a saved model.');
-            }
-            self::fits($actor->getMorphClass(), 100, "actor's morph type");
-            self::fits((string) $actor->getKey(), 64, "actor's key");
-        }
+        Actor::assertStorable($actor);
         $this->actor = $actor;
 
         return $this;
@@ -228,6 +224,18 @@ final class EntryDraft
     public function restatedAccounts(): array
     {
         return $this->restates;
+    }
+
+    /**
+     * A line for a party as it is stored, not as a model: what a hold gives
+     * back goes to the very balance it came from, whatever became of the
+     * party's row or morph alias. Private, so only Holds reaches it.
+     */
+    private function increaseStored(Account $account, int $amount, ?string $partyType, ?string $partyId, string $currency, ?int $baseAmount, string $memo): self
+    {
+        $this->lines[] = new DraftLine($account->code, true, $amount, $partyType, $partyId, $currency, $baseAmount, $memo, (string) $account->ledger_id);
+
+        return $this;
     }
 
     public function isAdjustingEntry(): bool
@@ -272,7 +280,7 @@ final class EntryDraft
         return hash('sha256', json_encode(['v3', $this->adjusting, $parts], JSON_THROW_ON_ERROR));
     }
 
-    private function add(bool $increase, string|Account $account, int|float $amount, ?Model $party, ?string $currency, int|float|null $baseAmount, ?string $memo): self
+    private function add(bool $increase, string|Account $account, mixed $amount, ?Model $party, ?string $currency, mixed $baseAmount, ?string $memo): self
     {
         $amount = Ints::exact($amount, 'amount');
         $baseAmount = $baseAmount === null ? null : Ints::exact($baseAmount, 'baseAmount');
@@ -287,10 +295,7 @@ final class EntryDraft
             // Party balances are keyed "type:id"; a colon in the type would make two parties share a key.
             throw new InvalidArgumentException("A party's morph type cannot contain ':' (got {$party->getMorphClass()}).");
         }
-        if ($party !== null) {
-            self::fits($party->getMorphClass(), 100, "party's morph type");
-            self::fits((string) $party->getKey(), 64, "party's key");
-        }
+        [$partyType, $partyId] = $party === null ? [null, null] : ModelKey::of($party, 'A party');
         self::utf8($account instanceof Account ? $account->code : $account, 'account code');
         if ($currency !== null) {
             self::currency($currency);
@@ -303,8 +308,8 @@ final class EntryDraft
             $account instanceof Account ? $account->code : $account,
             $increase,
             $amount,
-            $party?->getMorphClass(),
-            $party === null ? null : (string) $party->getKey(),
+            $partyType,
+            $partyId,
             $currency,
             $baseAmount,
             $memo,

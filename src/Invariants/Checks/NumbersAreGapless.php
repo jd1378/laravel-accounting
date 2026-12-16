@@ -13,9 +13,7 @@ use Jd1378\Accounting\Support\AccountingDb;
  * Each entry-number counter has issued exactly as many numbers as there are
  * numbered entries in its scope, the lowest is 1 and the highest is the
  * last issued. With the unique (ledger, number) index that means 1..n with
- * no gap and no duplicate. Entry counters are those of numbering.series
- * (while numbering is on) and of every series that numbered an entry (the
- * settings may have changed).
+ * no gap and no duplicate, and each is of the counter's fiscal year.
  * Numbered entries of a scope with no counter (a deleted counter), a fiscal
  * year numbered in more than one series, and entries without a number in a
  * fiscal year that has a counter, are reported too.
@@ -30,30 +28,13 @@ final class NumbersAreGapless implements Invariant
     public function check(Ledger $ledger): iterable
     {
         $db = AccountingDb::connection();
-        // A fiscal year keeps the numbering it started with, so the years
-        // numbered before numbering was turned off are still checked.
-        $configured = config('accounting.numbering.enabled', false) ? [(string) config('accounting.numbering.series', 'JE')] : [];
-
-        // A series numbered entries if the first number of one of its
-        // counters is an entry's (an exact, indexed lookup); the others
-        // number the application's documents.
-        $all = $db->table('accounting_sequences')
+        // A counter says by its name whether it numbers the journal, whatever
+        // the settings say now; the others number the application's documents.
+        $counters = $db->table('accounting_sequences')
             ->where('ledger_id', $ledger->getKey())
             ->where('series', '<>', Poster::YEAR_LOCK)
-            ->get(['series', 'scope', 'next_value']);
-        $first = fn ($c) => SequenceAllocator::format((string) $c->series, (string) $c->scope, 1);
-        $used = [];
-        foreach ($all->chunk(500) as $chunk) {
-            foreach ($db->table('accounting_entries')->where('ledger_id', $ledger->getKey())->whereIn('number', $chunk->map($first)->all())->pluck('number') as $n) {
-                $used[$n] = true;
-            }
-        }
-        $entrySeries = $all->filter(fn ($c) => isset($used[$first($c)]))->pluck('series')->merge($configured)->unique()->all();
-        // Entries are numbered per fiscal year: a counter of the same series
-        // in another scope numbered documents, before the series became the journal's.
-        $years = $db->table('accounting_periods')->where('ledger_id', $ledger->getKey())->distinct()->pluck('fiscal_year')->map(fn ($y) => (string) $y)->all();
-        $counters = $all->filter(fn ($c) => isset($used[$first($c)])
-            || (in_array($c->series, $entrySeries, true) && in_array((string) $c->scope, $years, true)))->values();
+            ->get(['series', 'scope', 'next_value'])
+            ->filter(fn ($c) => str_starts_with((string) $c->series, SequenceAllocator::JOURNAL));
 
         // A range of the unique (ledger, number) index: numbers compare byte
         // for byte (the column's collation), and a prefix ends with '-', so
@@ -78,7 +59,7 @@ final class NumbersAreGapless implements Invariant
         $seriesOfScope = [];
         $unnumberedChecked = [];
         foreach ($counters as $c) {
-            $series = (string) $c->series;
+            $series = substr((string) $c->series, strlen(SequenceAllocator::JOURNAL));
             $prefix = substr(SequenceAllocator::format($series, (string) $c->scope, 0), 0, -6);
             $issued = (int) $c->next_value - 1;
             $numbered = $inScope($prefix)->count();
@@ -103,6 +84,14 @@ final class NumbersAreGapless implements Invariant
             if ($numbered !== $issued || ($numbered > 0 && ($lowest !== 1 || $highest !== $issued))) {
                 yield new Breach($this->name(), $ledger->getKey(), "{$prefix}* has {$numbered} entries numbered {$lowest}..{$highest} for {$issued} issued numbers", [
                     'scope' => $c->scope, 'issued' => $issued, 'entries' => $numbered, 'lowest' => $lowest, 'highest' => $highest,
+                ]);
+            }
+            // Swapped between two years, numbers keep every count and range.
+            $foreign = $inScope($prefix)->whereExists(fn ($q) => $q->selectRaw('1')->from('accounting_periods as p')
+                ->whereColumn('p.id', 'accounting_entries.period_id')->where('p.fiscal_year', '<>', (string) $c->scope))->count();
+            if ($foreign > 0) {
+                yield new Breach($this->name(), $ledger->getKey(), "{$foreign} entries numbered {$prefix}* are of another fiscal year", [
+                    'scope' => $c->scope, 'foreign' => $foreign,
                 ]);
             }
             if ($numbered > 0) {

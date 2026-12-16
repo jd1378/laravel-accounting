@@ -3,6 +3,7 @@
 namespace Jd1378\Accounting\Tests\Feature;
 
 use Illuminate\Support\Str;
+use Illuminate\Support\Facades\DB;
 use Jd1378\Accounting\Exceptions\CannotReverse;
 use Jd1378\Accounting\Exceptions\InsufficientBalance;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
@@ -682,24 +683,92 @@ class WalletTest extends TestCase
         $this->assertSame('held', $holds->status($withdrawal));
     }
 
-    public function test_a_hold_whose_party_alias_is_gone_says_so(): void
+    public function test_a_hold_ends_for_the_party_it_was_placed_for_whatever_became_of_its_alias(): void
     {
         $this->deposit('1', 100_000000);
-        $withdrawal = Invoice::query()->create(['number' => 'WD-1']);
         $holds = $this->accounting->holds($this->ledger);
-        \Illuminate\Database\Eloquent\Relations\Relation::morphMap(['wallet_user' => Customer::class]);
-        try {
-            $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'alias', 'deposit', '2026-03-10', 'Deposit')
-                ->increase('1150', 10_000000, currency: 'USDT', baseAmount: 1_000)
-                ->increase('2150', 10_000000, $this->customer, 'USDT', 1_000));
+        $stored = fn () => DB::table('accounting_transfer_sides')->where('account_id', $this->ledger->account('2150')->getKey())
+            ->groupBy('party_type')->selectRaw('party_type, -sum(amount) as units')->pluck('units', 'party_type')->map(fn ($u) => (int) $u)->all();
+        $place = function (string $number) use ($holds) {
+            $withdrawal = Invoice::query()->create(['number' => $number]);
             $holds->place($withdrawal, '2150', '2160', 10_000000, $this->customer, 'USDT', 1_000);
+
+            return $withdrawal;
+        };
+        [$a, $b] = [$place('WD-1'), $place('WD-2')];
+
+        // A morph map adopted after the holds were placed: the customer's own type is another one now.
+        \Illuminate\Database\Eloquent\Relations\Relation::morphMap(['customer' => Customer::class]);
+        try {
+            $holds->release($a);
+            $holds->settle($b, '1150', paidBaseAmount: 1_000);
         } finally {
             \Illuminate\Database\Eloquent\Relations\Relation::morphMap([], false);
         }
+        $this->assertSame([Customer::class => 90_000000], $stored(), 'no second balance under the new alias');
 
-        $this->expectException(InvalidEntry::class);
-        $this->expectExceptionMessage('names no model');
-        $holds->release($withdrawal);
+        // And one whose alias is gone.
+        \Illuminate\Database\Eloquent\Relations\Relation::morphMap(['wallet_user' => Customer::class]);
+        try {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'alias', 'deposit', '2026-03-10', 'Deposit')
+                ->increase('1150', 10_000000, currency: 'USDT', baseAmount: 1_000)->increase('2150', 10_000000, $this->customer, 'USDT', 1_000));
+            $c = $place('WD-3');
+        } finally {
+            \Illuminate\Database\Eloquent\Relations\Relation::morphMap([], false);
+        }
+        $holds->release($c);
+        $this->assertSame([Customer::class => 90_000000, 'wallet_user' => 10_000000], collect($stored())->sortKeys()->all());
+        $this->assertSame([], $this->accounting->verify()->breaches);
+    }
+
+    public function test_a_base_currency_hold_settles_and_releases_at_its_amount(): void
+    {
+        $holds = $this->accounting->holds($this->ledger);
+        $paid = Invoice::query()->create(['number' => 'WD-1']);
+        $this->baseCurrencyHold($paid);
+        try {
+            $holds->settle($paid, '1100', paidBaseAmount: 99_00);
+            $this->fail('paid at another amount');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('paid at its amount', $e->getMessage());
+        }
+        $settled = $holds->settle($paid, '1100');
+        $this->assertSame($settled->getKey(), $holds->settle($paid, '1100', paidBaseAmount: 100_00)->getKey(), 'a retry is the same outcome');
+        $this->assertSame([0, 0, 0], [$this->bal('1100'), $this->bal('2250'), $this->bal('2260')]);
+
+        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', 'usd2', 'deposit', '2026-03-10', 'Deposit')->increase('1100', 40_00)->increase('2250', 40_00, $this->customer));
+        $cancelled = Invoice::query()->create(['number' => 'WD-2']);
+        $holds->place($cancelled, '2250', '2260', 40_00, $this->customer);
+        $holds->release($cancelled);
+        $this->assertSame([40_00, 40_00, 0], [$this->bal('1100'), $this->bal('2250', party: $this->customer), $this->bal('2260')]);
+        $this->assertSame([], $this->accounting->verify()->breaches);
+    }
+
+    public function test_balance_locks_are_taken_in_one_order_however_the_lines_pair(): void
+    {
+        $guarded = fn (string $code, string $type) => ['code' => $code, 'name' => $code, 'type' => $type, 'never_negative' => true];
+        $this->accounting->seedChart($this->ledger, [$guarded('1171', 'asset'), $guarded('1172', 'asset'), $guarded('2171', 'liability'), $guarded('2172', 'liability')]);
+        $codes = $this->ledger->accounts()->pluck('code', 'id');
+        $post = function (string $ref, string $verb, array $amounts) {
+            $draft = EntryDraft::forRef('t', $ref, 'p', '2026-03-10', 'All four');
+            foreach ($amounts as $code => $amount) {
+                $draft->{$verb}((string) $code, $amount);
+            }
+            $this->accounting->post($this->ledger, $draft);
+        };
+        $post('in', 'increase', ['1171' => 100, '1172' => 100, '2171' => 100, '2172' => 100]);
+        $locked = [];
+        DB::listen(function ($query) use (&$locked, $codes) {
+            if (str_contains($query->sql, 'insert into "accounting_balance_locks"')) {
+                $locked[] = collect($query->bindings)->map(fn ($b) => $codes[$b] ?? null)->filter()->first();
+            }
+        });
+        // Paired, the first takes 2172 before 1172 and the second 1172 before 2172.
+        $post('out-1', 'decrease', ['2171' => 10, '2172' => 20, '1171' => 20, '1172' => 10]);
+        $post('out-2', 'decrease', ['2171' => 20, '2172' => 10, '1171' => 10, '1172' => 20]);
+
+        $this->assertCount(8, $locked);
+        $this->assertSame(array_slice($locked, 0, 4), array_slice($locked, 4), 'opposite orders would deadlock');
     }
 
     public function test_reversing_a_run_dated_before_an_earlier_written_outcome_clears_what_it_left(): void

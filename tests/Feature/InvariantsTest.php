@@ -254,7 +254,7 @@ class InvariantsTest extends TestCase
         config(['accounting.numbering.enabled' => false]);
         $this->accounting->post($this->ledger, $this->sale('S1'));
         config(['accounting.numbering.enabled' => true]);
-        DB::table('accounting_sequences')->insert(['ledger_id' => $this->ledger->getKey(), 'series' => 'JE', 'scope' => '2026', 'next_value' => 1]);
+        DB::table('accounting_sequences')->insert(['ledger_id' => $this->ledger->getKey(), 'series' => '-JE', 'scope' => '2026', 'next_value' => 1]);
 
         $messages = array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches);
         $this->assertSame(['1 entries of fiscal year 2026 have no JE number'], $messages);

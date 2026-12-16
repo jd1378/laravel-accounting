@@ -15,7 +15,7 @@ use Jd1378\Accounting\Posting\Poster;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Dates;
 use Jd1378\Accounting\Support\Ints;
-use Jd1378\Accounting\Support\Text;
+use Jd1378\Accounting\Support\ModelKey;
 
 /**
  * Balances are derived, never stored: closed-period totals (immutable, so
@@ -129,19 +129,21 @@ final class Balances
     {
         [$fromDay, $toDay] = self::range($from, $to);
         $db = AccountingDb::connection();
-        // The accounts and the closing entries are named up front: the rows
-        // are then read along the per-account indexes, with no join per row.
+        // The accounts are named up front: the rows are then read along the
+        // per-account indexes, with no join per row. The closing entries are
+        // found in the same statement as the rows: read before it, one that
+        // commits in between would sweep the report to zero.
         $accounts = $db->table('accounting_accounts')
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('type', [AccountType::Revenue->value, AccountType::Expense->value])
             ->orderBy('code')
             ->pluck('id')->all();
-        $closings = $db->table('accounting_entries')
+        $closings = fn () => $db->table('accounting_entries')
             ->where('ledger_id', $ledger->getKey())
             ->where('source_type', Poster::FISCAL_YEAR_SOURCE)
             ->where('entry_date', '>=', $fromDay)
             ->where('entry_date', '<=', $toDay)
-            ->pluck('id')->all();
+            ->select('id');
         $out = [];
         // By code across the chunks too: the accounts come sorted.
         foreach (array_chunk($accounts, AccountingDb::IDS_PER_QUERY) as $ids) {
@@ -150,7 +152,7 @@ final class Balances
                 ->whereIn('s.account_id', $ids)
                 ->where('s.entry_date', '>=', $fromDay)
                 ->where('s.entry_date', '<=', $toDay)
-                ->whereNotIn('s.entry_id', $closings)
+                ->whereNotIn('s.entry_id', $closings())
                 ->groupBy('s.account_id')
                 ->selectRaw('s.account_id as account_id, sum(s.base_amount) as net')
                 ->pluck('net', 'account_id');
@@ -207,7 +209,7 @@ final class Balances
     ): LazyCollection {
         [$fromDay, $toDay] = self::range($from, $to);
         self::assertPostable($account);
-        self::party($party); // refuse an unsaved party now, not on enumeration
+        self::party($party); // refuse a party without a key now, not on enumeration
         $currency ??= $account->fixed_currency;
         // Read when the rows are, so a backdated entry committed in between
         // is in both or in neither. Nothing is dated before 0001-01-01.
@@ -484,16 +486,8 @@ final class Balances
     /** @return array{0: string, 1: string}|null null = every party */
     private static function party(?Model $party): ?array
     {
-        if ($party !== null && ! $party->exists) {
-            // Its null key would match no row: a silent zero, not an answer.
-            throw new InvalidArgumentException('A party must be a saved model.');
-        }
-        if ($party !== null) {
-            // Cut at a NUL byte by the driver, it would read another party's balance.
-            Text::assertStorable((string) $party->getKey(), "A party's key");
-        }
-
-        return $party === null ? null : [$party->getMorphClass(), (string) $party->getKey()];
+        // By its key alone, so a deleted party's balance can still be read.
+        return $party === null ? null : ModelKey::of($party, 'A party');
     }
 
     /** @return array{0: string, 1: string} a swapped range is refused, not read as an empty report */

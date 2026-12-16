@@ -342,23 +342,19 @@ class PostgresGuardsTest extends TestCase
         foreach ([$this->customer, $other] as $i => $user) {
             $this->accounting->post($this->ledger, EntryDraft::forRef('dep', (string) $i, 'deposit', '2026-03-10', 'Deposit')
                 ->increase('1100', 1_000)->increase('2150', 1_000, $user));
+            // Its lock row exists and is committed: waiting on another session's new row would prove nothing.
+            $this->accounting->post($this->ledger, EntryDraft::forRef('wd', "first-{$i}", 'withdraw', '2026-03-10', 'Withdraw')
+                ->decrease('2150', 1, $user)->decrease('1100', 1));
         }
 
         DB::beginTransaction();
         $this->accounting->post($this->ledger, EntryDraft::forRef('wd', '1', 'withdraw', '2026-03-11', 'Withdraw')
             ->decrease('2150', 600, $this->customer)->decrease('1100', 600));
 
-        $account = $this->ledger->account('2150')->getKey();
-        // Exactly what the poster does: one upsert that writes the lock row.
-        // It waits on another session's uncommitted write of the same key.
-        $lockOf = fn ($user) => function (\PDO $pdo) use ($account, $user) {
-            $key = $user->getMorphClass().':'.$user->getKey();
-            $pdo->exec("insert into accounting_balance_locks (account_id, currency, party_key, version)
-                values ('{$account}', 'USD', '{$key}', 1)
-                on conflict (account_id, currency, party_key) do update set version = accounting_balance_locks.version + 1");
-        };
-        $this->assertSame('55P03', $this->otherSession($lockOf($this->customer)), 'same wallet must wait');
-        $this->assertNull($this->otherSession($lockOf($other)), 'another wallet must not wait');
+        $withdraw = fn (Customer $user, string $ref) => fn () => $this->accounting->post($this->ledger, EntryDraft::forRef('wd', $ref, 'withdraw', '2026-03-11', 'Withdraw')
+            ->decrease('2150', 600, $user)->decrease('1100', 600));
+        $this->assertStringContainsString('55P03', (string) $this->onSecondConnection($withdraw($this->customer, '2')), 'same wallet must wait');
+        $this->assertNull($this->onSecondConnection($withdraw($other, '3')), 'another wallet must not wait');
 
         DB::commit();
     }
@@ -510,6 +506,85 @@ class PostgresGuardsTest extends TestCase
         $this->assertSame([], $this->accounting->verify()->breaches);
     }
 
+    /** Run $then on a second session right after this one's first query that contains $sql. */
+    private function afterFirstQuery(string $sql, callable $then): void
+    {
+        $done = false;
+        DB::listen(function ($query) use (&$done, $sql, $then) {
+            if (! $done && $query->connectionName === 'pgsql' && str_contains($query->sql, $sql)) {
+                $done = true;
+                $then();
+            }
+        });
+    }
+
+    public function test_a_reversal_holds_the_ledger_before_it_chooses_its_date(): void
+    {
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1', 100, '2026-01-10'));
+        $error = null;
+        $this->afterFirstQuery('max(case when status', function () use (&$error) {
+            $error = $this->onSecondConnection(fn () => $this->accounting->softClosePeriod($this->ledger, '2026-01'));
+        });
+
+        $reversal = $this->accounting->reverse($this->ledger, $entry, 'test');
+        $this->assertStringContainsString('55P03', (string) $error, 'the close waits');
+        $this->assertSame('2026-01-10', $reversal->entry_date->toDateString());
+    }
+
+    public function test_a_year_end_close_holds_its_retained_earnings_account(): void
+    {
+        $this->startBooksOn('2025-01-01');
+        $this->accounting->post($this->ledger, $this->expense('E1', 100, '2025-05-01'));
+        $error = null;
+        $this->afterFirstQuery('accounting_transfer_sides', function () use (&$error) {
+            $error = $this->onSecondConnection(fn () => Account::query()->where('code', '3900')->firstOrFail()->update(['never_negative' => true]));
+        });
+
+        $this->accounting->postYearEndClose($this->ledger, '2025', '3900');
+        $this->assertStringContainsString('55P03', (string) $error, 'the rule change waits');
+        $this->assertRefused(fn () => DB::table('accounting_accounts')->where('code', '3900')->update(['never_negative' => true]), 'flag on the year-end account', 'takes the year-end close');
+    }
+
+    /** README, "Transactions, isolation and retries". */
+    public function test_a_serialization_failure_is_retried_by_the_documented_loop(): void
+    {
+        $this->accounting->preparePeriods($this->ledger, '2026-01-01', '2026-03-31');
+        $attempts = 0;
+        $work = function () use (&$attempts) {
+            DB::statement('set transaction isolation level repeatable read');
+            DB::select('select 1 from accounting_ledgers');
+            if (++$attempts === 1) {
+                $this->assertNull($this->onSecondConnection(fn () => $this->accounting->softClosePeriod($this->ledger, '2026-01')));
+            }
+
+            return $this->accounting->post($this->ledger, $this->sale('S1'));
+        };
+
+        $entry = retry(3, fn () => DB::transaction($work), 0, fn (\Throwable $e) => str_contains($e->getMessage(), 'SQLSTATE[40001]'));
+
+        $this->assertSame(2, $attempts);
+        $this->assertTrue($entry->wasRecentlyCreated);
+        $this->assertSame(1, $this->entryCount());
+    }
+
+    public function test_adding_a_child_account_does_not_scan_every_ledgers_accounts(): void
+    {
+        DB::unprepared("set session_replication_role = replica;
+            insert into accounting_accounts (id, ledger_id, code, name, type)
+            select lpad(g::text, 26, '0'), '{$this->ledger->getKey()}', 'x' || g, 'x', 'asset' from generate_series(1, 5000) g;
+            set session_replication_role = origin; analyze accounting_accounts");
+        $parent = $this->ledger->account('1000')->getKey();
+        $scans = DB::transaction(function () use ($parent) {
+            $count = fn () => DB::selectOne("select seq_scan as n from pg_stat_xact_user_tables where relname = 'accounting_accounts'")->n;
+            $before = $count();
+            DB::table('accounting_accounts')->insert(['id' => strtolower((string) Str::ulid()), 'ledger_id' => $this->ledger->getKey(),
+                'code' => '1010', 'name' => 'Child', 'type' => 'asset', 'parent_id' => $parent]);
+
+            return $count() - $before;
+        });
+        $this->assertSame(0, $scans);
+    }
+
     /** The grants of ARCHITECTURE.md, "Production database setup". */
     public function test_the_documented_application_role_can_run_the_books(): void
     {
@@ -550,6 +625,23 @@ class PostgresGuardsTest extends TestCase
         $this->assertRefused(fn () => DB::transaction(function () {
             $this->rawTransfer($this->rawEntry('2026-03-10', 1), 1, '1100', '4000', ['debit_party_type' => 'x']);
         }), 'a party type without an id', 'parties_check');
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $this->rawTransfer($this->rawEntry('2026-03-10', 1), 1, '1100', '1200', ['credit_party_id' => 'x']);
+        }), 'a credit party id without a type', 'parties_check');
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $this->rawTransfer($this->rawEntry('2026-03-10', 1), 1, '1100', '4000', ['currency' => 'EUR', 'base_amount' => -1]);
+        }), 'a negative base amount', 'amounts_check');
+        $this->assertRefused(fn () => DB::transaction(function () {
+            $this->rawTransfer($this->rawEntry('2026-03-10', 1), 1, '1100', '4000', ['kind' => 'bogus']);
+        }), 'an unknown kind', 'kind_check');
+        $march = app(PeriodManager::class)->ensure($this->ledger, '2026-03')->getKey();
+        $this->assertRefused(fn () => $this->rawEntry('2026-04-01', 1, $march), 'an entry on the day its period ends', 'accounting:');
+        $this->startBooksOn('2026-03-05');
+        $this->assertRefused(fn () => $this->rawEntry('2026-03-04', 1, $march), 'an entry before the books start', 'accounting:');
+        $this->assertRefused(fn () => DB::transaction(function () use ($march) {
+            DB::statement('set transaction isolation level repeatable read');
+            DB::table('accounting_periods')->where('id', $march)->update(['status' => 'closed', 'entry_count' => 0, 'checksum' => str_repeat('0', 64)]);
+        }), 'a raw close under REPEATABLE READ', 'READ COMMITTED');
         $this->assertRefused(fn () => DB::table('accounting_ledgers')->insert(['id' => strtolower((string) Str::ulid()), 'name' => 'x',
             'base_currency' => 'USD', 'timezone' => 'UTC', 'starts_on' => '2026-01-01', 'calendar' => 'x', 'fiscal_year_start_month' => 13]), 'month 13', 'fiscal_year_check');
     }
@@ -1383,7 +1475,9 @@ PHP;
 
     public function test_the_migrations_roll_back_and_apply_again(): void
     {
-        $functions = fn () => DB::selectOne("select count(*) as n from pg_proc where proname like 'accounting\\_%'")->n;
+        // An application's own function with this prefix is not the package's to change.
+        DB::unprepared("create function accounting_of_the_app() returns int language sql as 'select 1'");
+        $functions = fn () => DB::selectOne("select count(*) as n from pg_proc where proname like 'accounting\\_%' and proname <> 'accounting_of_the_app'")->n;
         $this->assertGreaterThan(0, $functions());
 
         $this->artisan('migrate:rollback')->assertExitCode(0);
@@ -1394,6 +1488,8 @@ PHP;
         $this->assertGreaterThan(0, $functions());
         $config = DB::selectOne("select array_to_string(proconfig, ',') as c from pg_proc where proname = 'accounting_periods_guard'")->c;
         $this->assertStringContainsString('search_path=pg_catalog, public, pg_temp', $config);
+        $this->assertNull(DB::selectOne("select proconfig from pg_proc where proname = 'accounting_of_the_app'")->proconfig);
+        DB::unprepared('drop function accounting_of_the_app()');
     }
 
     public function test_a_repeatable_read_posting_behind_a_later_hard_close_fails_to_serialize(): void

@@ -39,7 +39,7 @@ class Currency extends Model
         if (! preg_match('/\A[A-Z0-9]{2,10}\z/', $code)) {
             throw new InvalidArgumentException("Currency code must be 2-10 upper-case letters or digits (got {$code}).");
         }
-        if (filter_var($decimals, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 8]]) === false) {
+        if (is_bool($decimals) || filter_var($decimals, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 8]]) === false) {
             throw new InvalidArgumentException('Currency decimals must be 0..8: 64-bit amounts must still hold billions of units.');
         }
     }
@@ -52,6 +52,5 @@ class Currency extends Model
                 throw new ImmutableRecord("Currency {$c->getOriginal('code')}: code and decimals never change.");
             }
         });
-        static::deleted(fn (Currency $c) => app(\Jd1378\Accounting\Currencies\CurrencyBook::class)->forget($c->code));
     }
 }

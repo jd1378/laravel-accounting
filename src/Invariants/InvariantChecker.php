@@ -67,9 +67,12 @@ final class InvariantChecker
                 $name = $invariant->name();
                 // Its own (sub)transaction: a failed statement cannot abort the
                 // snapshot the other checks still read.
-                array_push($breaches, ...AccountingDb::connection()->transaction(
-                    fn () => iterator_to_array($invariant->check($ledger), false),
-                ));
+                AccountingDb::connection()->transaction(function () use ($invariant, $ledger, &$breaches) {
+                    // One by one: what it found before it failed still counts.
+                    foreach ($invariant->check($ledger) as $breach) {
+                        $breaches[] = $breach;
+                    }
+                });
             } catch (Throwable $e) {
                 // A check that cannot run is itself a finding; it must not
                 // hide the results of the others.

@@ -28,7 +28,8 @@ class Period extends Model
     use HasUlids;
     use UsesAccountingConnection;
 
-    public const UPDATED_AT = null;
+    /** The package writes created_at, in UTC; as an Eloquent timestamp, toArray() would read it in the application's timezone. */
+    public $timestamps = false;
 
     protected $table = 'accounting_periods';
 

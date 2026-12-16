@@ -16,6 +16,10 @@
             <directory>tests/Feature</directory>
         </testsuite>
     </testsuites>
+    <php>
+        <!-- One test posts an entry over more accounts than one query takes parameters. -->
+        <ini name="memory_limit" value="1G"/>
+    </php>
     <source>
         <include>
             <directory>src</directory>

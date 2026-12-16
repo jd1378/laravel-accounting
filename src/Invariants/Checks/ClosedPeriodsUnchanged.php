@@ -45,8 +45,10 @@ final class ClosedPeriodsUnchanged implements Invariant
             ->get();
 
         foreach ($closed as $period) {
-            if (! $period->isClosed()) {
-                yield new Breach($this->name(), $ledger->getKey(), "period {$period->key} is {$period->status->value} but carries a hard-close record or certificate; a hard close is final", [
+            // Raw: the cast throws on an unknown status, which EntriesWithinTheirPeriod reports.
+            $status = (string) $period->getRawOriginal('status');
+            if ($status !== PeriodStatus::Closed->value) {
+                yield new Breach($this->name(), $ledger->getKey(), "period {$period->key} is {$status} but carries a hard-close record or certificate; a hard close is final", [
                     'period' => $period->key,
                 ]);
                 if ($period->checksum === null) {

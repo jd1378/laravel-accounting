@@ -83,7 +83,7 @@ final class PeriodEnd
             throw new InvalidEntry("A reversal of an earlier revaluation is dated {$laterReversal->toDateString()}; revalue on or after it.");
         }
 
-        $exchange = $this->poster->exchangeAccount($ledger)->code;
+        $exchange = (string) $ledger->exchange_account;
         $rows = AccountingDb::connection()->table('accounting_transfer_sides as s')
             ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
             ->where('s.ledger_id', $ledger->getKey())
@@ -118,6 +118,10 @@ final class PeriodEnd
                 $toExchange[$r->currency] = self::add($toExchange[$r->currency] ?? 0, self::neg($diff));
             }
         }
+        if ($lines !== []) {
+            // Only now: a ledger with nothing to revalue needs no exchange account.
+            $this->poster->exchangeAccount($ledger);
+        }
         // One exchange line per currency: the account never meets itself.
         foreach ($toExchange as $currency => $base) {
             if ($base !== 0) {
@@ -143,7 +147,11 @@ final class PeriodEnd
 
     private function closeYearLocked(Ledger $ledger, string $fiscalYear, string $retainedEarningsCode, ?Model $actor): ?Entry
     {
-        $retained = $ledger->account($retainedEarningsCode);
+        $calendar = $ledger->calendar();
+        PeriodManager::assertStorableYear($calendar, $fiscalYear);
+        // Share-locked like a posting's accounts: a rule changed meanwhile is
+        // waited for and seen here, or waits for this close.
+        $retained = Account::query()->sharedLock()->findOrFail($ledger->account($retainedEarningsCode)->getKey());
         if ($retained->type !== AccountType::Equity || $retained->contra || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required
             || ! $retained->is_postable || $retained->isArchived() || $retained->never_negative) {
             // never_negative: a loss may take it below zero, and verify would report that for good.
@@ -162,7 +170,6 @@ final class PeriodEnd
             throw new InvalidEntry("Fiscal year {$fiscalYear} was closed into {$earlier}; close it into the same account again.");
         }
 
-        $calendar = $ledger->calendar();
         [$start, $end] = $calendar->fiscalYearBounds($fiscalYear);
         $endDay = $end->toDateString();
         if (! config('accounting.periods.allow_early_close', false) && $ledger->today()->toDateString() < $endDay) {
