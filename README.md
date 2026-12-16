@@ -382,6 +382,10 @@ Every PostgreSQL test runs `migrate:fresh`, which drops every table: the suite r
 
 CI (`.github/workflows/ci.yml`) runs the suite on SQLite with PHP 8.2 and the lowest allowed dependencies, with Laravel 11 and 12 pinned, and on PHP 8.4 with the highest (Laravel 13), and on PostgreSQL 14 and 17, where the database guard tests run. PHPUnit fails on warnings, notices, deprecations and risky tests. The actions are pinned to commit hashes; Dependabot proposes their bumps.
 
+## Upgrading and security
+
+[CHANGELOG.md](CHANGELOG.md) lists every change and what a version number promises. Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes.
+
 ## License
 
 [MIT](LICENSE)
