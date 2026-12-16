@@ -358,6 +358,7 @@ The built-in checks always run. Add domain checks (for example "the receivables 
 - **`declare(strict_types=1)`** in posting code, and integers from form input.
 - **READ COMMITTED and retries** (see "Transactions, isolation and retries").
 - **Authorization**: who may post adjusting entries, reverse entries (adjustments especially), close, reopen and purge, and that a ledger belongs to the user's tenant (models take no request input).
+- **Close readiness**: a close checks that the period ended, that earlier ones are closed and that a year's close is posted. It cannot see what you have not posted yet (a queue, an open register day, an unfinished bank reconciliation): check that first, since a hard close is final (BEST_PRACTICES 8.5).
 - **An audit log**, written in the same transaction as each privileged call, with the reason: the package records actors, not why (BEST_PRACTICES 19.2).
 - **Retention and erasure**: check the law before `purgeLedger()`, and log who ran it.
 - **The database roles** of ARCHITECTURE.md, "Production database setup".
