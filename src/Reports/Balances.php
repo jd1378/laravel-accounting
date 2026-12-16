@@ -37,7 +37,7 @@ final class Balances
     public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
         self::assertPostable($account);
-        $currency ??= $account->fixed_currency ?? $account->ledger->base_currency;
+        $currency ??= $account->fixed_currency ?? $account->loadMissing('ledger')->ledger->base_currency;
         $day = $asOf === null ? null : self::day($asOf);
         $only = self::party($party);
 
@@ -134,6 +134,7 @@ final class Balances
         $accounts = $db->table('accounting_accounts')
             ->where('ledger_id', $ledger->getKey())
             ->whereIn('type', [AccountType::Revenue->value, AccountType::Expense->value])
+            ->orderBy('code')
             ->pluck('id')->all();
         $closings = $db->table('accounting_entries')
             ->where('ledger_id', $ledger->getKey())
@@ -141,21 +142,23 @@ final class Balances
             ->where('entry_date', '>=', $fromDay)
             ->where('entry_date', '<=', $toDay)
             ->pluck('id')->all();
-        $rows = $db->table('accounting_transfer_sides as s')
-            ->where('s.ledger_id', $ledger->getKey())
-            ->whereIn('s.account_id', $accounts)
-            ->where('s.entry_date', '>=', $fromDay)
-            ->where('s.entry_date', '<=', $toDay)
-            ->whereNotIn('s.entry_id', $closings)
-            ->groupBy('s.account_id')
-            ->selectRaw('s.account_id as account_id, sum(s.base_amount) as net')
-            ->pluck('net', 'account_id');
-
         $out = [];
-        foreach (Account::query()->whereKey($rows->keys()->all())->orderBy('code')->get() as $a) {
-            $n = Ints::fromDb($rows[$a->getKey()]);
-            if ($n !== 0) {
-                $out[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra, $a->parent_id);
+        // By code across the chunks too: the accounts come sorted.
+        foreach (array_chunk($accounts, AccountingDb::IDS_PER_QUERY) as $ids) {
+            $rows = $db->table('accounting_transfer_sides as s')
+                ->where('s.ledger_id', $ledger->getKey())
+                ->whereIn('s.account_id', $ids)
+                ->where('s.entry_date', '>=', $fromDay)
+                ->where('s.entry_date', '<=', $toDay)
+                ->whereNotIn('s.entry_id', $closings)
+                ->groupBy('s.account_id')
+                ->selectRaw('s.account_id as account_id, sum(s.base_amount) as net')
+                ->pluck('net', 'account_id');
+            foreach (Account::query()->whereKey($rows->keys()->all())->orderBy('code')->get() as $a) {
+                $n = Ints::fromDb($rows[$a->getKey()]);
+                if ($n !== 0) {
+                    $out[] = new TrialBalanceRow($a->getKey(), $a->code, $a->name, $a->type, $n, $a->contra, $a->parent_id);
+                }
             }
         }
 
@@ -182,7 +185,8 @@ final class Balances
      * Paging: streams in keyset pages of 500, oldest first. Memory stays
      * flat, an entry committed mid-stream is never shown twice, and each
      * page continues along the index, so it costs the same however deep in
-     * the range it is. Each page is its own read, so an entry
+     * the range it is (except within one entry: a $detailed page re-reads the
+     * entry it continues, so an entry of 100,000 lines is slow to page). Each page is its own read, so an entry
      * committed mid-stream that sorts at or before the last row streamed is
      * left out (and the last running balance then differs from balance()): a
      * backdated one, and also one dated on the cursor's date whose id (a

@@ -98,6 +98,9 @@ final class Holds
         if (mb_strlen((string) $source->getKey()) > 64 || str_contains($source->getMorphClass(), ':')) {
             throw new InvalidEntry("A held document is the party on the held account, so its key has at most 64 characters and its morph type no ':'.");
         }
+        if ($party !== null && self::modelOf($party->getMorphClass()) === null) {
+            throw new InvalidEntry("Party type {$party->getMorphClass()} names no model, so the hold could never be ended: add it to the morph map.");
+        }
 
         $placed = $this->poster->post($this->ledger, $this->draft($source, self::PLACE, $description ?? 'Hold placed', $actor)
             ->decrease($fromAccount, $amount, $party, $currency, $baseAmount, 'Held')
@@ -134,7 +137,7 @@ final class Holds
                 throw new InvalidEntry("A {$line['currency']} hold is settled with paidBaseAmount: what the units paid carry on account {$paid->code}.");
             }
             $paidBase = $line['base'] === null ? null : $paidBaseAmount;
-            $draft = $this->draft($source, self::END, $description ?? 'Hold settled', $actor)
+            $draft = $this->draft($source, self::END, $description ?? 'Hold settled', $actor, [$line['heldIn']->code])
                 ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Settled')
                 ->decrease($paid, $line['amount'], null, $line['currency'], $paidBase, 'Settled');
             // The liability is relieved at more than the asset carried: a gain.
@@ -151,7 +154,7 @@ final class Holds
     /** The hold is cancelled: the money goes back where it came from, at the hold's carrying value. */
     public function release(Model $source, ?string $description = null, ?Model $actor = null): Entry
     {
-        return $this->end($source, fn (array $line) => $this->draft($source, self::END, $description ?? 'Hold released', $actor)
+        return $this->end($source, fn (array $line) => $this->draft($source, self::END, $description ?? 'Hold released', $actor, [$line['heldIn']->code, $line['from']->code])
             ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Released')
             ->increase($line['from'], $line['amount'], $line['party'], $line['currency'], $line['base'], 'Released'));
     }
@@ -170,12 +173,14 @@ final class Holds
      * A draft under a reserved purpose, dated today in the ledger's timezone.
      * EntryDraft::forHold() is private, so no application draft can pass for
      * a placement or an outcome; this closure runs in EntryDraft's scope.
+     *
+     * @param  list<string>  $restates  see EntryDraft::restatedAccounts()
      */
-    private function draft(Model $source, string $purpose, string $description, ?Model $actor): EntryDraft
+    private function draft(Model $source, string $purpose, string $description, ?Model $actor, array $restates = []): EntryDraft
     {
         $forHold = \Closure::bind(fn (...$args) => EntryDraft::forHold(...$args), null, EntryDraft::class);
 
-        return $forHold($source, $purpose, $this->ledger->today(), $description)->by($actor);
+        return $forHold($source, $purpose, $this->ledger->today(), $description, $restates)->by($actor);
     }
 
     /** Whether $purpose is one Holds owns: application drafts may not use it. */
@@ -189,7 +194,7 @@ final class Holds
     {
         // Lock order as in posting: the ledger (shared), then the placement.
         return AccountingDb::connection()->transaction(function () use ($source, $draft) {
-            Ledger::query()->whereKey($this->ledger->getKey())->sharedLock()->firstOrFail();
+            $this->ledger->lockedRow();
             try {
                 return $this->poster->post($this->ledger, $draft($this->held($source)));
             } catch (IdempotencyConflict $e) {
@@ -227,10 +232,8 @@ final class Holds
         }
         $party = null;
         if ($t->debit_party_id !== null) {
-            $class = Relation::getMorphedModel($t->debit_party_type) ?? $t->debit_party_type;
-            if (! is_subclass_of($class, Model::class)) {
-                throw new InvalidEntry("The hold's party type {$t->debit_party_type} names no model: restore its morph map alias to end the hold.");
-            }
+            $class = self::modelOf($t->debit_party_type)
+                ?? throw new InvalidEntry("The hold's party type {$t->debit_party_type} names no model: restore its morph map alias to end the hold.");
             // Only its type and key are used, so the row is not loaded: a
             // deleted or scoped-out party still ends its hold.
             $party = (new $class)->newFromBuilder([(new $class)->getKeyName() => $t->debit_party_id]);
@@ -295,11 +298,20 @@ final class Holds
         return $balances;
     }
 
+    /** @return class-string<Model>|null the model a stored morph type stands for */
+    private static function modelOf(string $morphType): ?string
+    {
+        $class = Relation::getMorphedModel($morphType) ?? $morphType;
+
+        return is_subclass_of($class, Model::class) ? $class : null;
+    }
+
+    /** From the primary: on a lagging replica a hold just placed would not exist. */
     private function entry(Model $source, string $purpose): ?Entry
     {
         Text::assertStorable((string) $source->getKey(), "A held document's key");
 
-        return Entry::query()
+        return Entry::query()->useWritePdo()
             ->where('ledger_id', $this->ledger->getKey())
             ->where('source_type', $source->getMorphClass())
             ->where('source_id', (string) $source->getKey())

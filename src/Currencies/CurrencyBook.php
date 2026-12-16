@@ -14,7 +14,7 @@ use Jd1378\Accounting\Support\Text;
  */
 final class CurrencyBook
 {
-    /** @var array<string, int> */
+    /** @var array<string, int> by database and code: a process may serve several (tenants, tests) */
     private array $decimals = [];
 
     /**
@@ -43,23 +43,31 @@ final class CurrencyBook
     /** @internal called when a currency row is deleted */
     public function forget(string $code): void
     {
-        unset($this->decimals[$code]);
+        unset($this->decimals[self::key($code)]);
     }
 
     public function decimals(string $code): int
     {
-        if (isset($this->decimals[$code])) {
-            return $this->decimals[$code];
+        $key = self::key($code);
+        if (isset($this->decimals[$key])) {
+            return $this->decimals[$key];
         }
         // Before the lookup: a case-insensitive collation (MySQL) would find 'USD' for 'usd'.
         if (! preg_match('/\A[A-Z0-9]{2,10}\z/', $code)) {
             throw new InvalidArgumentException("A currency code is 2-10 upper-case letters or digits (got {$code}).");
         }
-        $decimals = Currency::query()->whereKey($code)->value('decimals')
+        $decimals = Currency::query()->useWritePdo()->whereKey($code)->value('decimals')
             ?? throw new InvalidEntry("Unknown currency {$code}; define it first.");
         // Cached once committed: a definition that rolls back is forgotten.
-        AccountingDb::connection()->afterCommit(fn () => $this->decimals[$code] = (int) $decimals);
+        AccountingDb::connection()->afterCommit(fn () => $this->decimals[$key] = (int) $decimals);
 
         return (int) $decimals;
+    }
+
+    private static function key(string $code): string
+    {
+        $db = AccountingDb::connection();
+
+        return "{$db->getName()}|{$db->getDatabaseName()}|{$code}";
     }
 }

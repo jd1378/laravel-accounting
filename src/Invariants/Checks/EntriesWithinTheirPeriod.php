@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting\Invariants\Checks;
 
+use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
@@ -9,7 +10,7 @@ use Jd1378\Accounting\Models\Period;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * Period rows agree with the ledger's calendar, and every entry's date is
+ * Period rows have a known status and agree with the ledger's calendar, and every entry's date is
  * inside its period and not before the books start. (A write into a closed period is caught exactly by
  * ClosedPeriodsUnchanged. A write into an open period before a later closed
  * one, possible with sequential_close off, is not caught: comparing
@@ -48,6 +49,15 @@ final class EntriesWithinTheirPeriod implements Invariant
                     'period' => $p->key, 'stored' => (string) $p->fiscal_year, 'calendar' => $year,
                 ]);
             }
+        }
+
+        // Read raw: the model's cast throws on an unknown status.
+        $unknown = $db->table('accounting_periods')
+            ->where('ledger_id', $ledger->getKey())
+            ->whereNotIn('status', array_column(PeriodStatus::cases(), 'value'))
+            ->pluck('status', 'key');
+        foreach ($unknown as $key => $status) {
+            yield new Breach($this->name(), $ledger->getKey(), "period {$key} has the unknown status '{$status}'", ['period' => (string) $key, 'status' => $status]);
         }
 
         $outside = $db->table('accounting_entries as e')

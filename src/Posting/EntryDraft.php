@@ -46,6 +46,9 @@ final class EntryDraft
 
     private bool $adjusting = false;
 
+    /** @var list<string> */
+    private array $restates = [];
+
     private function __construct(
         public readonly string $sourceType,
         public readonly string $sourceId,
@@ -87,14 +90,21 @@ final class EntryDraft
         return new self($source->getMorphClass(), (string) $source->getKey(), self::purpose($purpose), self::date($date), $description);
     }
 
-    /** Holds' own drafts, under its reserved purposes: private, so only Holds reaches it (see Holds::draft()). */
-    private static function forHold(Model $source, string $purpose, DateTimeInterface|string $date, string $description): self
+    /**
+     * Holds' own drafts, under its reserved purposes: private, so only Holds reaches it (see Holds::draft()).
+     *
+     * @param  list<string>  $restates  see restatedAccounts()
+     */
+    private static function forHold(Model $source, string $purpose, DateTimeInterface|string $date, string $description, array $restates = []): self
     {
         if (! $source->exists) {
             throw new InvalidArgumentException('Post from a saved source document: its key is the idempotency key.');
         }
 
-        return new self($source->getMorphClass(), (string) $source->getKey(), $purpose, self::date($date), $description, true);
+        $draft = new self($source->getMorphClass(), (string) $source->getKey(), $purpose, self::date($date), $description, true);
+        $draft->restates = $restates;
+
+        return $draft;
     }
 
     /** For sources that are not Eloquent models (a webhook event id, a chain tx hash, a batch run). */
@@ -205,6 +215,19 @@ final class EntryDraft
     public function exchangeResults(): array
     {
         return $this->exchangeResults;
+    }
+
+    /**
+     * Codes of the accounts where this draft only moves a hold's own money
+     * out, or back: it must pass there whatever happened to the account or
+     * to the amount's value since (archived, revalued past
+     * max_line_amount), or the money stays locked. @internal
+     *
+     * @return list<string>
+     */
+    public function restatedAccounts(): array
+    {
+        return $this->restates;
     }
 
     public function isAdjustingEntry(): bool

@@ -355,7 +355,12 @@ class Accounting
         return $this->balances->statement($account, $from, $to, $party, $currency, $detailed);
     }
 
-    /** @param  iterable<Ledger>|null  $ledgers */
+    /**
+     * Check the invariants. A report that checked no ledger, or was given one
+     * that no longer exists, is not ok() (severity unchecked).
+     *
+     * @param  iterable<Ledger>|null  $ledgers  null = every ledger
+     */
     public function verify(?iterable $ledgers = null): InvariantReport
     {
         return $this->invariants->run($ledgers);
@@ -381,18 +386,17 @@ class Accounting
         $db->transaction(function () use ($db, $ledger) {
             $id = $ledger->getKey();
             // The posting/close lock, exclusively: postings share it.
-            if ($db->table('accounting_ledgers')->where('id', $id)->lockForUpdate()->first(['id']) === null) {
-                throw new InvalidArgumentException("Ledger {$id} does not exist; it may have been purged already.");
-            }
+            $ledger->lockedRow(exclusive: true);
+            // A posting that committed during that wait must be erased too.
+            AccountingDb::assertReadCommitted('A purge');
             if ($db->getDriverName() === 'pgsql') {
                 $db->select("select set_config('accounting.purge_ledger', ?, true)", [$id]);
             }
-            $periodIds = $db->table('accounting_periods')->where('ledger_id', $id)->pluck('id');
-            $accountIds = $db->table('accounting_accounts')->where('ledger_id', $id)->pluck('id');
+            $idsIn = fn (string $table) => $db->table($table)->where('ledger_id', $id)->select('id');
 
             $db->table('accounting_transfers')->where('ledger_id', $id)->delete();
-            $db->table('accounting_period_balances')->whereIn('period_id', $periodIds)->delete();
-            $db->table('accounting_balance_locks')->whereIn('account_id', $accountIds)->delete();
+            $db->table('accounting_period_balances')->whereIn('period_id', $idsIn('accounting_periods'))->delete();
+            $db->table('accounting_balance_locks')->whereIn('account_id', $idsIn('accounting_accounts'))->delete();
             // Reversals first: they reference their originals.
             $db->table('accounting_entries')->where('ledger_id', $id)->whereNotNull('reverses_entry_id')->delete();
             $db->table('accounting_entries')->where('ledger_id', $id)->delete();
@@ -402,6 +406,9 @@ class Accounting
             $db->table('accounting_accounts')->where('ledger_id', $id)->delete();
             $db->table('accounting_ledgers')->where('id', $id)->delete();
         });
-        $ledger->exists = false;
+        // Once committed: an outer transaction that rolls back keeps the ledger.
+        $db->afterCommit(function () use ($ledger) {
+            $ledger->exists = false;
+        });
     }
 }

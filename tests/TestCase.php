@@ -112,7 +112,13 @@ abstract class TestCase extends Orchestra
         }
         Carbon::setTestNow();
         CarbonImmutable::setTestNow();
-        parent::tearDown();
+        $connections = isset($this->app) ? DB::getConnections() : [];
+        parent::tearDown(); // rolls the migrations back on them
+        foreach ($connections as $connection) {
+            // Not left to PHP's cycle collector: one large test makes it run
+            // so rarely that the suite runs out of database connections.
+            $connection->disconnect();
+        }
     }
 
     protected static function usingPgsql(): bool

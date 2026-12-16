@@ -32,7 +32,7 @@ final class PeriodManager
     /** Inside the caller's transaction, first thing: share-lock the ledger and return its current row. */
     public function lockForPosting(Ledger $ledger): Ledger
     {
-        return Ledger::query()->whereKey($ledger->getKey())->sharedLock()->firstOrFail();
+        return $ledger->lockedRow();
     }
 
     /**
@@ -173,7 +173,7 @@ final class PeriodManager
 
                 return $done;
             }
-            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $ledger = $ledger->lockedRow(exclusive: true);
             $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {
@@ -201,7 +201,7 @@ final class PeriodManager
      * Reopen a soft-closed period and every later soft-closed one, so a soft
      * close never sits after an open period (refused once it, or a later
      * one, is hard-closed). On an open or missing period it reopens the
-     * later soft closes. Returns the period named; the periods' rows keep
+     * later soft closes; a missing one with none after it is refused. Returns the period named; the periods' rows keep
      * only the latest reopen, so record the reason, and which periods a
      * cascade reopened, in your application.
      */
@@ -210,16 +210,22 @@ final class PeriodManager
         Actor::assertStorable($actor);
 
         return AccountingDb::connection()->transaction(function () use ($ledger, $key, $actor) {
-            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
             AccountingDb::assertReadCommitted('A reopen');
             $this->assertAfterStart($ledger, $key);
             $start = $ledger->calendar()->bounds($key)[0]->toDateString();
-            $existing = Period::query()->where('ledger_id', $ledger->getKey())->where('key', $key)->first();
-            $softClosed = Period::query()
+            $softClosed = fn () => Period::query()
                 ->where('ledger_id', $ledger->getKey())
                 ->where('status', PeriodStatus::SoftClosed->value)
                 ->where('starts_on', '>=', $start)
                 ->pluck('id')->all();
+            // Nothing to reopen: no exclusive lock either (see alreadyIn()).
+            if (($open = $this->alreadyIn($ledger, $key, PeriodStatus::Open)) !== null && $softClosed() === []) {
+                return $open;
+            }
+            $ledger = $ledger->lockedRow(exclusive: true);
+            $this->assertAfterStart($ledger, $key);
+            $existing = Period::query()->where('ledger_id', $ledger->getKey())->where('key', $key)->first();
+            $softClosed = $softClosed();
             if ($existing?->status === PeriodStatus::Open && $softClosed === []) {
                 return $existing;
             }
@@ -227,6 +233,10 @@ final class PeriodManager
             // would block every later close.
             if ($existing?->isClosed() || $this->closedThrough($ledger) > $start) {
                 throw new PeriodNotClosable("Period {$key} is behind a hard close and cannot reopen.");
+            }
+            if ($existing === null && $softClosed === []) {
+                // Its row would freeze the ledger's calendar for nothing.
+                throw new PeriodNotClosable("Period {$key} was never closed; there is nothing to reopen.");
             }
             $period = $existing ?? $this->ensure($ledger, $key);
             // The soft close stays on record next to the reopen.
@@ -311,20 +321,24 @@ final class PeriodManager
         foreach ($yearEnds as $i => $end) {
             $bucket .= " when s.entry_date < ? then {$i}";
         }
-        $rows = $db->table('accounting_transfer_sides as s')
-            ->where('s.ledger_id', $ledger->getKey())
-            ->whereIn('s.account_id', $accounts)
-            ->where('s.entry_date', '<', end($yearEnds))
-            ->when($from !== null, fn ($q) => $q->where('s.entry_date', '>=', $from))
-            ->selectRaw("s.account_id, s.currency, s.party_type, s.party_id, {$bucket} end as bucket, s.base_amount", $yearEnds);
-        // Each balance at the end of each bucket that has rows: a bucket
-        // without rows leaves it as the bucket before it left it.
-        $running = $db->query()->fromSub($rows, 'r')
-            ->groupBy('account_id', 'currency', 'party_type', 'party_id', 'bucket')
-            ->selectRaw('bucket, sum(sum(base_amount)) over (partition by account_id, currency, party_type, party_id order by bucket) as balance');
-        $first = $db->query()->fromSub($running, 'b')->where('balance', '<>', 0)->min('bucket');
+        $first = null;
+        foreach (array_chunk($accounts, AccountingDb::IDS_PER_QUERY) as $ids) {
+            $rows = $db->table('accounting_transfer_sides as s')
+                ->where('s.ledger_id', $ledger->getKey())
+                ->whereIn('s.account_id', $ids)
+                ->where('s.entry_date', '<', end($yearEnds))
+                ->when($from !== null, fn ($q) => $q->where('s.entry_date', '>=', $from))
+                ->selectRaw("s.account_id, s.currency, s.party_type, s.party_id, {$bucket} end as bucket, s.base_amount", $yearEnds);
+            // Each balance at the end of each bucket that has rows: a bucket
+            // without rows leaves it as the bucket before it left it.
+            $running = $db->query()->fromSub($rows, 'r')
+                ->groupBy('account_id', 'currency', 'party_type', 'party_id', 'bucket')
+                ->selectRaw('bucket, sum(sum(base_amount)) over (partition by account_id, currency, party_type, party_id order by bucket) as balance');
+            $found = $db->query()->fromSub($running, 'b')->where('balance', '<>', 0)->min('bucket');
+            $first = $found === null ? $first : min($first ?? (int) $found, (int) $found);
+        }
 
-        return $first === null ? null : $yearEnds[(int) $first];
+        return $first === null ? null : $yearEnds[$first];
     }
 
     /** The latest fiscal year end on or before the last hard close's end, or null if none is closed. */
@@ -413,7 +427,7 @@ final class PeriodManager
             if (($done = $this->alreadyIn($ledger, $key, PeriodStatus::Closed)) !== null) {
                 return $done;
             }
-            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $ledger = $ledger->lockedRow(exclusive: true);
             $this->assertAfterStart($ledger, $key);
             $period = $this->ensure($ledger, $key);
             if ($period->isClosed()) {

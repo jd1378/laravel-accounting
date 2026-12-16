@@ -49,7 +49,11 @@ final class NumbersAreGapless implements Invariant
             }
         }
         $entrySeries = $all->filter(fn ($c) => isset($used[$first($c)]))->pluck('series')->merge($configured)->unique()->all();
-        $counters = $all->filter(fn ($c) => in_array($c->series, $entrySeries, true))->values();
+        // Entries are numbered per fiscal year: a counter of the same series
+        // in another scope numbered documents, before the series became the journal's.
+        $years = $db->table('accounting_periods')->where('ledger_id', $ledger->getKey())->distinct()->pluck('fiscal_year')->map(fn ($y) => (string) $y)->all();
+        $counters = $all->filter(fn ($c) => isset($used[$first($c)])
+            || (in_array($c->series, $entrySeries, true) && in_array((string) $c->scope, $years, true)))->values();
 
         // A range of the unique (ledger, number) index: numbers compare byte
         // for byte (the column's collation), and a prefix ends with '-', so

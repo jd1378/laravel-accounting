@@ -31,7 +31,12 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
         // Noon UTC of the calendar date: immune to any DST or offset edge.
         $cal->setTime((float) CarbonImmutable::create($date->year, $date->month, $date->day, 12, 0, 0, 'UTC')->getTimestampMs());
 
-        return sprintf('%04d-%02d', $cal->get(IntlCalendar::FIELD_YEAR), $cal->get(IntlCalendar::FIELD_MONTH) + 1);
+        $year = $cal->get(IntlCalendar::FIELD_YEAR);
+        if ($year < 1) {
+            throw new InvalidArgumentException("The Persian calendar starts on 0622-03-22 (got {$date->toDateString()}).");
+        }
+
+        return sprintf('%04d-%02d', $year, $cal->get(IntlCalendar::FIELD_MONTH) + 1);
     }
 
     public function bounds(string $key): array

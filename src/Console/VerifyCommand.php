@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Log;
 use Jd1378\Accounting\Accounting;
 use Jd1378\Accounting\Invariants\Severity;
 use Jd1378\Accounting\Models\Ledger;
+use Throwable;
 
 /**
  * Run on a schedule (daily is typical). It only reports: the books are never
@@ -24,6 +25,19 @@ class VerifyCommand extends Command
     protected $description = 'Check the accounting invariants and report every breach (exit 1 integrity, 3 unchecked, 4 attention)';
 
     public function handle(Accounting $accounting): int
+    {
+        try {
+            return $this->check($accounting);
+        } catch (Throwable $e) {
+            // Uncaught, it would exit 1: "integrity breach", not "could not run".
+            $this->error('The check could not run: '.$e->getMessage());
+            Log::error('accounting.invariants could not run', ['exception' => $e]);
+
+            return Severity::Unchecked->exitCode();
+        }
+    }
+
+    private function check(Accounting $accounting): int
     {
         $ids = (array) $this->option('ledger');
         $ledgers = $ids === [] ? null : Ledger::query()->whereKey($ids)->get();

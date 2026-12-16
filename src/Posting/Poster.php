@@ -122,7 +122,7 @@ final class Poster
 
                 return [self::pairOrRefuse($entry->lines), false];
             },
-            $entry->date, $entry->description, $entry->adjusting, $entry->actor, null,
+            $entry->date, $entry->description, $entry->adjusting, $entry->actor, $entry->meta,
         );
     }
 
@@ -146,6 +146,13 @@ final class Poster
         if (! $original->exists || ! $ledger->exists) {
             throw new \InvalidArgumentException('Reverse a saved entry of a saved ledger.');
         }
+        // In one transaction, so every read is from the primary: on a lagging
+        // replica an entry just posted would not exist.
+        return AccountingDb::connection()->transaction(fn () => $this->mirror($ledger, $original, $reason, $actor, $date));
+    }
+
+    private function mirror(Ledger $ledger, Entry $original, string $reason, ?Model $actor, DateTimeInterface|string|null $date): Entry
+    {
         // Mirror the stored entry, never the caller's model: a relation loaded
         // with a constraint (or replaced in memory) would reverse only part of it.
         $original = Entry::query()->where('ledger_id', $ledger->getKey())->with('transfers')->find($original->getKey())
@@ -349,7 +356,7 @@ final class Poster
             // (or transaction) is rolled back; answer with the winner.
             $existing = $this->find($ledger, $sourceType, $sourceId, $purpose);
             if ($existing === null && $reverses !== null) {
-                $by = Entry::query()->where('reverses_entry_id', $reverses)->value('id');
+                $by = Entry::query()->useWritePdo()->where('reverses_entry_id', $reverses)->value('id');
                 if ($by !== null) {
                     throw new CannotReverse("Entry {$reverses} was already reversed by {$by}.", 0, $e);
                 }
@@ -532,8 +539,9 @@ final class Poster
         $version = $db->raw($db->getQueryGrammar()->wrap('accounting_balance_locks.version').' + 1');
         foreach ($keys as [$account, $currency, $partyType, $partyId]) {
             $key = ['account_id' => $account->getKey(), 'currency' => $currency, 'party_key' => $partyId === null ? '' : "{$partyType}:{$partyId}"];
-            // One upsert that always writes the row, never SELECT ... FOR
-            // UPDATE or ON CONFLICT DO NOTHING: under REPEATABLE READ a
+            // One upsert that always writes the row. ON CONFLICT DO NOTHING
+            // takes no lock on a row that exists, and SELECT ... FOR UPDATE
+            // finds none that does not exist yet. And under REPEATABLE READ a
             // concurrent withdrawal that committed after this snapshot (even
             // the one that created the row) makes it fail with a serialization
             // error (retry) instead of letting the check below read a stale
@@ -598,7 +606,7 @@ final class Poster
                 $base = $l->baseAmount
                     ?? throw new InvalidEntry("The {$currency} line on {$l->accountCode} needs its base amount (baseAmount: ...).");
             }
-            $this->assertUsable($account, $currency, $l->partyId !== null);
+            $this->assertUsable($account, $currency, $l->partyId !== null, in_array($l->accountCode, $draft->restatedAccounts(), true));
 
             $debit = $l->increase === $account->increasesOnDebit();
             $sign = $debit ? 1 : -1;
@@ -629,6 +637,12 @@ final class Poster
         // split it into smaller transfers.
         $max = config('accounting.posting.max_line_amount', 100_000_000_000_000);
         foreach ($lines as $line) {
+            if ($max !== null && in_array($line->accountCode, $draft->restatedAccounts(), true)) {
+                // What a hold carries is in the books already; what is paid for it may be as much.
+                $max = max((int) $max, abs($line->baseAmount));
+            }
+        }
+        foreach ($lines as $line) {
             if ($max !== null && abs($line->baseAmount) > (int) $max) {
                 throw new InvalidEntry('Base amount '.abs($line->baseAmount)." on {$line->accountCode} exceeds the configured maximum ({$max}).");
             }
@@ -655,7 +669,7 @@ final class Poster
         if (count($unbalanced) === 1) {
             $c = $unbalanced[0];
             throw new InvalidEntry("Increases and decreases in {$c} differ by {$groups[$c]['amount']}; an entry must balance."
-                .' Check which accounts go up and which go down: '.implode('; ', (new EntryPreview($lines, []))->journal()));
+                .' Check which accounts go up and which go down: '.self::journal($lines));
         }
         // A declared result in a currency whose units move is folded into that
         // currency's exchange row, which takes whatever the lines leave: the
@@ -664,12 +678,12 @@ final class Poster
         if ($foldedResult && $baseTotal !== 0) {
             throw new InvalidEntry("Base amounts differ by {$baseTotal}; with an exchange result declared in a currency that is also exchanged, "
                 .'the lines and the result must balance exactly (an exchange result earns no tolerance). '
-                .implode('; ', (new EntryPreview($lines, []))->journal()));
+                .self::journal($lines));
         }
         if (abs($baseTotal) > $foreignLines) {
             throw new InvalidEntry("Base amounts differ by {$baseTotal}; an entry must balance in the base currency "
                 .'(a realized exchange difference goes on ->exchangeGain() / ->exchangeLoss()). '
-                .implode('; ', (new EntryPreview($lines, []))->journal()));
+                .self::journal($lines));
         }
 
         foreach ($groups as $currency => $g) {
@@ -756,13 +770,21 @@ final class Poster
             // A currency whose units and base amounts point opposite ways
             // (e.g. units in, value out) cannot be stored as transfers.
             throw new InvalidEntry('These lines cannot be stored as balanced transfers: '.$e->getMessage().' '
-                .implode('; ', (new EntryPreview($lines, []))->journal()), 0, $e);
+                .self::journal($lines), 0, $e);
         }
         if (count($transfers) > self::MAX_TRANSFERS) {
             throw new InvalidEntry('An entry has at most '.self::MAX_TRANSFERS.' transfers; split it.');
         }
 
         return $transfers;
+    }
+
+    /** @param  list<ResolvedLine>  $lines  the first 20 for an error message: a draft can have thousands */
+    private static function journal(array $lines): string
+    {
+        $more = count($lines) - 20;
+
+        return implode('; ', (new EntryPreview(array_slice($lines, 0, 20), []))->journal()).($more > 0 ? "; ... and {$more} more lines" : '');
     }
 
     /** @param  list<ResolvedLine>  $lines */
@@ -780,12 +802,12 @@ final class Poster
         }
     }
 
-    private function assertUsable(Account $account, string $currency, bool $hasParty): void
+    private function assertUsable(Account $account, string $currency, bool $hasParty, bool $restated): void
     {
         if (! $account->is_postable) {
             throw new InvalidEntry("Account {$account->code} is a group account; post to one of its children.");
         }
-        if ($account->isArchived()) {
+        if ($account->isArchived() && ! $restated) {
             throw new InvalidEntry("Account {$account->code} is archived.");
         }
         if ($account->fixed_currency !== null && $account->fixed_currency !== $currency) {
@@ -868,9 +890,10 @@ final class Poster
         }
     }
 
+    /** From the primary: on a lagging replica a retry would miss its own entry. */
     private function find(Ledger $ledger, string $sourceType, string $sourceId, string $purpose): ?Entry
     {
-        return Entry::query()
+        return Entry::query()->useWritePdo()
             ->where('ledger_id', $ledger->getKey())
             ->where('source_type', $sourceType)
             ->where('source_id', $sourceId)

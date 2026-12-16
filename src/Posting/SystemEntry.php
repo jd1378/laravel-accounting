@@ -21,6 +21,7 @@ final class SystemEntry
     /**
      * @param  list<ResolvedLine>  $lines  balanced per currency, paired by the Pairer
      * @param  list<PairedTransfer>|null  $transfers  already paired (a reversal mirrors stored rows)
+     * @param  array<string, mixed>|null  $meta
      */
     public function __construct(
         public readonly string $sourceType,
@@ -33,6 +34,7 @@ final class SystemEntry
         public readonly bool $adjusting = false,
         public readonly ?Model $actor = null,
         public readonly ?string $reversesEntryId = null,
+        public readonly ?array $meta = null,
     ) {
     }
 

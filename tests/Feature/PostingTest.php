@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Exceptions\LedgerNotFound;
 use Jd1378\Accounting\Exceptions\PeriodClosed;
 use Jd1378\Accounting\Models\Entry;
 use Jd1378\Accounting\Models\Transfer;
@@ -432,7 +433,7 @@ class PostingTest extends TestCase
             try {
                 $this->accounting->purgeLedger($ledger);
                 $this->fail("a second purge of {$what} passed silently");
-            } catch (InvalidArgumentException) {
+            } catch (InvalidArgumentException|LedgerNotFound) {
                 $this->addToAssertionCount(1);
             }
         }

@@ -10,6 +10,8 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use InvalidArgumentException;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
+use Jd1378\Accounting\Exceptions\InvalidEntry;
+use Jd1378\Accounting\Exceptions\LedgerNotFound;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
 use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Support\AccountingDb;
@@ -59,6 +61,9 @@ class Ledger extends Model
             }
             if ($ledger->isDirty(['calendar', 'fiscal_year_start_month'])) {
                 self::makeCalendar((string) $ledger->calendar, (int) $ledger->fiscal_year_start_month);
+            }
+            if ($ledger->isDirty(['calendar', 'starts_on'])) {
+                $ledger->calendar()->key($ledger->starts_on); // refuses a start the calendar cannot name
             }
             if ($ledger->isDirty('timezone') && ! in_array($ledger->timezone, timezone_identifiers_list(), true)) {
                 throw new InvalidArgumentException("Unknown timezone {$ledger->timezone}.");
@@ -165,7 +170,15 @@ class Ledger extends Model
     {
         Text::assertStorable($code, 'An account code');
 
-        return $this->accounts()->where('code', $code)->firstOrFail();
+        return $this->accounts()->where('code', $code)->first()
+            ?? throw new InvalidEntry("Unknown account {$code} in ledger {$this->getKey()}.");
+    }
+
+    /** This ledger's current row, locked until the transaction ends: shared by postings, exclusive for closes. @internal */
+    public function lockedRow(bool $exclusive = false): self
+    {
+        return self::query()->whereKey($this->getKey())->lock($exclusive)->first()
+            ?? throw new LedgerNotFound("Ledger {$this->getKey()} does not exist; it may have been purged.");
     }
 
     /** A calendar class takes the fiscal year start as its constructor's $fiscalYearStartMonth. */

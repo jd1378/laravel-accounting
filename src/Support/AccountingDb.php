@@ -9,6 +9,9 @@ use LogicException;
 /** @internal */
 final class AccountingDb
 {
+    /** Ids bound in one query at most: PostgreSQL takes 65,535 parameters, SQLite as few as 32,766. */
+    public const IDS_PER_QUERY = 10_000;
+
     public static function connection(): ConnectionInterface
     {
         return DB::connection(config('accounting.connection'));

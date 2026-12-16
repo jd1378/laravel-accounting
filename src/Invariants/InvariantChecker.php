@@ -36,8 +36,20 @@ final class InvariantChecker
         $breaches = [];
         $ledgers ??= Ledger::query()->lazyById(100);
 
+        $checked = 0;
         foreach ($ledgers as $ledger) {
-            array_push($breaches, ...$this->inOneSnapshot(fn () => $this->checkLedger($ledger)));
+            $checked++;
+            array_push($breaches, ...$this->inOneSnapshot(function () use ($ledger) {
+                // Read again in the snapshot: its settings may have changed since it was loaded.
+                $current = Ledger::query()->find($ledger->getKey());
+
+                return $current !== null ? $this->checkLedger($current)
+                    : [new Breach('ledger_exists', (string) $ledger->getKey(), 'the ledger does not exist; nothing was checked', severity: Severity::Unchecked)];
+            }));
+        }
+        if ($checked === 0) {
+            // A wrong selection must not read as sound books.
+            $breaches[] = new Breach('ledger_exists', '', 'no ledger was given; nothing was checked', severity: Severity::Unchecked);
         }
 
         return new InvariantReport($breaches);

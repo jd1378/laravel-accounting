@@ -145,19 +145,19 @@ final class PeriodEnd
     {
         $retained = $ledger->account($retainedEarningsCode);
         if ($retained->type !== AccountType::Equity || $retained->contra || $retained->fixed_currency !== null || $retained->parties === PartyRule::Required
-            || ! $retained->is_postable || $retained->isArchived()) {
-            throw new InvalidEntry('Retained earnings must be a postable, unarchived, non-contra equity account open to every currency, without a required party.');
+            || ! $retained->is_postable || $retained->isArchived() || $retained->never_negative) {
+            // never_negative: a loss may take it below zero, and verify would report that for good.
+            throw new InvalidEntry('Retained earnings must be a postable, unarchived, non-contra equity account open to every currency, without a required party, that may go negative (a loss).');
         }
         // Every run of a year closes into one account: a supplement into
         // another would split the year's earnings without a word.
-        $earlier = AccountingDb::connection()->table('accounting_transfer_sides as s')
-            ->join('accounting_entries as e', 'e.id', '=', 's.entry_id')
-            ->join('accounting_accounts as a', 'a.id', '=', 's.account_id')
-            ->where('e.ledger_id', $ledger->getKey())
-            ->where('e.source_type', Poster::FISCAL_YEAR_SOURCE)
-            ->where('e.source_id', "{$ledger->getKey()}:{$fiscalYear}")
-            ->where('a.type', AccountType::Equity->value)
-            ->value('a.code');
+        // Read from the runs' own record: one whose revenue equals its
+        // expenses has no row on the retained earnings account.
+        $earlier = Entry::query()
+            ->where('ledger_id', $ledger->getKey())
+            ->where('source_type', Poster::FISCAL_YEAR_SOURCE)
+            ->where('source_id', "{$ledger->getKey()}:{$fiscalYear}")
+            ->first()?->meta['retained_earnings'] ?? null;
         if ($earlier !== null && $earlier !== $retained->code) {
             throw new InvalidEntry("Fiscal year {$fiscalYear} was closed into {$earlier}; close it into the same account again.");
         }
@@ -218,7 +218,7 @@ final class PeriodEnd
             }
         }
 
-        return $this->post($ledger, Poster::FISCAL_YEAR_SOURCE, "{$ledger->getKey()}:{$fiscalYear}", Balances::YEAR_END_PURPOSE, $lastDay, "Close fiscal year {$fiscalYear}", $lines, $actor);
+        return $this->post($ledger, Poster::FISCAL_YEAR_SOURCE, "{$ledger->getKey()}:{$fiscalYear}", Balances::YEAR_END_PURPOSE, $lastDay, "Close fiscal year {$fiscalYear}", $lines, $actor, ['retained_earnings' => $retained->code]);
     }
 
     /**
@@ -233,7 +233,7 @@ final class PeriodEnd
     private function locked(Ledger $ledger, callable $work): mixed
     {
         return AccountingDb::connection()->transaction(function () use ($ledger, $work) {
-            $ledger = Ledger::query()->whereKey($ledger->getKey())->lockForUpdate()->firstOrFail();
+            $ledger = $ledger->lockedRow(exclusive: true);
             AccountingDb::assertReadCommitted('Revaluation and the year-end close');
             // A new version of the ledger row, as a close writes: a REPEATABLE
             // READ posting whose snapshot predates this entry then fails to
@@ -278,15 +278,18 @@ final class PeriodEnd
      * nothing and returns the latest run that still stands (null if none).
      *
      * @param  list<ResolvedLine>  $lines
+     * @param  array<string, mixed>|null  $meta
      */
-    private function post(Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $day, string $description, array $lines, ?Model $actor): ?Entry
+    private function post(Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $day, string $description, array $lines, ?Model $actor, ?array $meta = null): ?Entry
     {
+        // In run order, by the number in the purpose: created_at is the
+        // writer's clock outside PostgreSQL, and two servers' clocks differ.
         $previous = Entry::query()
             ->where('ledger_id', $ledger->getKey())
             ->where('source_type', $sourceType)
             ->where('source_id', $sourceId)
-            ->orderBy('created_at')->orderBy('id')
-            ->get();
+            ->get()
+            ->sortBy(fn (Entry $e) => (int) (explode(':', $e->purpose)[1] ?? 1));
 
         if ($lines === []) {
             return $previous->reverse()->first(fn (Entry $e) => ! $e->reversal()->exists());
@@ -305,6 +308,7 @@ final class PeriodEnd
             lines: $lines,
             adjusting: true,
             actor: $actor,
+            meta: $meta,
         ));
     }
 }
