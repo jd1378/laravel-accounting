@@ -19,6 +19,11 @@ use Illuminate\Database\Eloquent\Model;
  */
 final class UtcDateTime implements CastsAttributes
 {
+    /** @param  string  $precision  the column's fractional digits: '0' (Eloquent's own timestamps) or '6' */
+    public function __construct(private readonly string $precision = '6')
+    {
+    }
+
     /** @param  array<string, mixed>  $attributes */
     public function get(Model $model, string $key, mixed $value, array $attributes): ?CarbonImmutable
     {
@@ -39,7 +44,8 @@ final class UtcDateTime implements CastsAttributes
         // the application's timezone.
         $time = $value instanceof DateTimeInterface ? CarbonImmutable::instance($value) : CarbonImmutable::parse((string) $value);
 
-        return $time->utc()->format('Y-m-d H:i:s.u');
+        // Cut to the column: PostgreSQL would round, SQLite would keep the digits.
+        return $time->utc()->format($this->precision === '0' ? 'Y-m-d H:i:s' : 'Y-m-d H:i:s.u');
     }
 
     /** Now, as these columns store it (microseconds, like the PostgreSQL triggers' clock). */

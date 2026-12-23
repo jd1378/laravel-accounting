@@ -33,7 +33,7 @@ final class JalaliMonthlyCalendar implements PeriodCalendar
 
         $year = $cal->get(IntlCalendar::FIELD_YEAR);
         if ($year < 1) {
-            throw new InvalidArgumentException("The Persian calendar starts on 0622-03-22 (got {$date->toDateString()}).");
+            throw new InvalidArgumentException("The Persian calendar starts on 0622-03-21 (got {$date->toDateString()}).");
         }
 
         return sprintf('%04d-%02d', $year, $cal->get(IntlCalendar::FIELD_MONTH) + 1);

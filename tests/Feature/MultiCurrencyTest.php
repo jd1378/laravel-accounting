@@ -364,15 +364,17 @@ class MultiCurrencyTest extends TestCase
     public function test_revaluation_totals_past_64_bits_are_refused(): void
     {
         $this->accounting->post($this->ledger, $this->deposit('1', 100_000000, 10_000));
-        $other = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Other']);
-        $this->accounting->post($this->ledger, EntryDraft::forRef('dep', '2', 'deposit', '2026-03-10', 'Deposit')
-            ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
-            ->increase('2150', 100_000000, $other, 'USDT', 10_000));
+        foreach (['2', '3'] as $ref) {
+            $other = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => "Other {$ref}"]);
+            $this->accounting->post($this->ledger, EntryDraft::forRef('dep', $ref, 'deposit', '2026-03-10', 'Deposit')
+                ->increase('1150', 100_000000, currency: 'USDT', baseAmount: 10_000)
+                ->increase('2150', 100_000000, $other, 'USDT', 10_000));
+        }
 
-        // Two user balances each re-measured to -6e18: their exchange total passes 64 bits.
+        // Three user balances each re-measured to -4e18 (each below 2^62): their exchange total passes 64 bits.
         $this->expectException(InvalidEntry::class);
         $this->expectExceptionMessage('overflow');
-        $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $units) => $units < 0 ? -6_000_000_000_000_000_000 : 20_000);
+        $this->accounting->revalue($this->ledger, '2026-03-14', fn ($a, $c, int $units) => $units < 0 ? -4_000_000_000_000_000_000 : 20_000);
     }
 
     public function test_an_exchange_result_the_lines_do_not_carry_is_refused(): void
@@ -553,6 +555,40 @@ class MultiCurrencyTest extends TestCase
         $this->accounting->revalue($this->ledger, '2026-03-15', $at(103));
         $this->assertSame(10_300, $this->bal('1150'));
         $this->assertSame(300, $this->bal('7900'));
+    }
+
+    public function test_the_refusal_names_the_latest_reversal_that_blocks_a_revaluation(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-01-10'));
+        $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
+        $r1 = $this->accounting->revalue($this->ledger, '2026-01-31', $at(105));
+        $r2 = $this->accounting->revalue($this->ledger, '2026-02-10', $at(104));
+        $this->accounting->reverse($this->ledger, $r2, 'wrong rate', date: '2026-03-12');
+        $this->accounting->reverse($this->ledger, $r1, 'wrong rate', date: '2026-03-14');
+
+        try {
+            $this->accounting->revalue($this->ledger, '2026-02-28', $at(103));
+            $this->fail('revalued under later reversals of earlier runs');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('A reversal of an earlier revaluation is dated 2026-03-14', $e->getMessage());
+        }
+        $this->assertNotNull($this->accounting->revalue($this->ledger, '2026-03-14', $at(103)));
+    }
+
+    public function test_a_revaluation_never_puts_a_balance_where_verify_warns_of_it(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-01-10'));
+
+        foreach ([PHP_INT_MAX, 2 ** 62] as $target) {
+            try {
+                $this->accounting->revalue($this->ledger, '2026-03-14', fn () => $target);
+                $this->fail("revalued to {$target}");
+            } catch (InvalidEntry $e) {
+                $this->assertStringContainsString('below 2^62', $e->getMessage());
+            }
+        }
+        $this->accounting->revalue($this->ledger, '2026-03-14', fn () => 2 ** 62 - 1);
+        $this->assertSame([], array_values(array_filter($this->accounting->verify()->breaches, fn ($b) => $b->invariant === 'balances_fit')));
     }
 
     public function test_a_declared_result_in_an_exchanged_currency_is_carried_exactly(): void

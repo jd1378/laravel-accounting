@@ -13,9 +13,11 @@ use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Exceptions\InvalidEntry;
 use Jd1378\Accounting\Exceptions\LedgerNotFound;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Periods\CheckedCalendar;
 use Jd1378\Accounting\Periods\PeriodCalendar;
 use Jd1378\Accounting\Support\AccountingDb;
 use Jd1378\Accounting\Support\Text;
+use Jd1378\Accounting\Support\UtcDateTime;
 
 /**
  * One set of books. The settings that give its rows their meaning are stored
@@ -50,6 +52,9 @@ class Ledger extends Model
         return [
             'starts_on' => 'immutable_date:Y-m-d',
             'fiscal_year_start_month' => 'integer',
+            // datetimes(): whole seconds, as 1.0.0 stored them, in UTC since.
+            'created_at' => UtcDateTime::class.':0',
+            'updated_at' => UtcDateTime::class.':0',
         ];
     }
 
@@ -58,6 +63,10 @@ class Ledger extends Model
         static::saving(function (Ledger $ledger) {
             if ($ledger->isDirty('name')) {
                 Text::assertStorable((string) $ledger->name, 'A ledger name', 255);
+                Text::assertNotBlank((string) $ledger->name, 'A ledger name');
+            }
+            if ($ledger->isDirty('exchange_account') && $ledger->exchange_account !== null) {
+                Text::assertStorable((string) $ledger->exchange_account, 'An exchange account code', 32);
             }
             if ($ledger->isDirty(['calendar', 'fiscal_year_start_month'])) {
                 self::makeCalendar((string) $ledger->calendar, (int) $ledger->fiscal_year_start_month);
@@ -191,6 +200,6 @@ class Ledger extends Model
             throw new InvalidArgumentException("Calendar {$class} does not implement ".PeriodCalendar::class.'.');
         }
 
-        return self::$calendars["{$class}|{$startMonth}"] ??= app()->make($class, ['fiscalYearStartMonth' => $startMonth]);
+        return self::$calendars["{$class}|{$startMonth}"] ??= new CheckedCalendar(app()->make($class, ['fiscalYearStartMonth' => $startMonth]));
     }
 }

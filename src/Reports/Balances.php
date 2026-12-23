@@ -9,6 +9,7 @@ use Illuminate\Support\LazyCollection;
 use InvalidArgumentException;
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PeriodStatus;
+use Jd1378\Accounting\Exceptions\LedgerNotFound;
 use Jd1378\Accounting\Models\Account;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Posting\Poster;
@@ -36,7 +37,7 @@ final class Balances
      */
     public function of(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null, ?string $currency = null): Balance
     {
-        self::assertPostable($account);
+        $account = self::stored($account);
         $currency ??= $account->fixed_currency ?? $account->loadMissing('ledger')->ledger->base_currency;
         $day = $asOf === null ? null : self::day($asOf);
         $only = self::party($party);
@@ -54,7 +55,7 @@ final class Balances
      */
     public function all(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): array
     {
-        self::assertPostable($account);
+        $account = self::stored($account);
         // Every currency in one pass, as of() reads one.
         $sums = $this->sums($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], self::party($party), null, true);
         ksort($sums, SORT_STRING);
@@ -71,7 +72,7 @@ final class Balances
     /** The account's value in the base currency, across every currency it holds. */
     public function base(Account $account, DateTimeInterface|string|null $asOf = null, ?Model $party = null): int
     {
-        self::assertPostable($account);
+        $account = self::stored($account);
         $net = $this->net($account->ledger_id, $asOf === null ? null : self::day($asOf), [$account->getKey()], self::party($party), null, false);
 
         return $account->natural($net[$account->getKey()] ?? 0);
@@ -107,6 +108,7 @@ final class Balances
 
     public function trialBalance(Ledger $ledger, DateTimeInterface|string|null $asOf = null): TrialBalance
     {
+        self::assertExists($ledger);
         $net = $this->net($ledger->getKey(), $asOf === null ? null : self::day($asOf), null, null, null, false);
 
         $rows = [];
@@ -128,6 +130,7 @@ final class Balances
     public function incomeStatement(Ledger $ledger, DateTimeInterface|string $from, DateTimeInterface|string $to): IncomeStatement
     {
         [$fromDay, $toDay] = self::range($from, $to);
+        self::assertExists($ledger);
         $db = AccountingDb::connection();
         // The accounts are named up front: the rows are then read along the
         // per-account indexes, with no join per row. The closing entries are
@@ -208,7 +211,7 @@ final class Balances
         bool $detailed = false,
     ): LazyCollection {
         [$fromDay, $toDay] = self::range($from, $to);
-        self::assertPostable($account);
+        $account = self::stored($account);
         self::party($party); // refuse a party without a key now, not on enumeration
         $currency ??= $account->fixed_currency;
         // Read when the rows are, so a backdated entry committed in between
@@ -373,6 +376,13 @@ final class Balances
     {
         $db = AccountingDb::connection();
 
+        // Closed totals key a party as "type:id", so a type with a ':' could
+        // name another party's totals. post() refuses such a type: only rows
+        // written past it can hold one, and they are read as they are.
+        if ($party !== null && $party[1] !== null && str_contains((string) $party[0], ':')) {
+            return $this->rolledForward($ledgerId, null, [], $asOfDay, $accountIds, $party, $currency, $byCurrency);
+        }
+
         // One read of the closed periods decides both the totals and the
         // contiguity test below: a period that closes between the reads is
         // left out of the totals and seen as unclosed, never neither.
@@ -474,12 +484,31 @@ final class Balances
         return $net;
     }
 
-    /** A group account holds no rows: its balance would be a silent zero, not a total. */
-    private static function assertPostable(Account $account): void
+    /**
+     * The account as stored, postable: a model loaded before a change of its
+     * rules would sign the balance by the old contra flag, and one of a
+     * purged ledger would read as empty. A group account holds no rows: its
+     * balance would be a silent zero, not a total. From the primary only when
+     * a lagging replica does not have it yet.
+     */
+    private static function stored(Account $account): Account
     {
-        if (! $account->is_postable) {
-            throw new InvalidArgumentException("Account {$account->code} is a group account and holds no rows; "
+        $stored = Account::query()->find($account->getKey())
+            ?? Account::query()->useWritePdo()->find($account->getKey())
+            ?? throw new LedgerNotFound("Account {$account->code} does not exist; its ledger may have been purged.");
+        if (! $stored->is_postable) {
+            throw new InvalidArgumentException("Account {$stored->code} is a group account and holds no rows; "
                 .'reports do not roll up into it: sum its postable descendants.');
+        }
+
+        return $stored;
+    }
+
+    /** A purged ledger is refused, not reported as empty books. */
+    private static function assertExists(Ledger $ledger): void
+    {
+        if (! Ledger::query()->whereKey($ledger->getKey())->exists() && ! Ledger::query()->useWritePdo()->whereKey($ledger->getKey())->exists()) {
+            throw new LedgerNotFound("Ledger {$ledger->getKey()} does not exist; it may have been purged.");
         }
     }
 

@@ -62,6 +62,9 @@ class Account extends Model
             'never_negative' => 'boolean',
             'archived_at' => UtcDateTime::class,
             'meta' => 'array',
+            // datetimes(): whole seconds, as 1.0.0 stored them, in UTC since.
+            'created_at' => UtcDateTime::class.':0',
+            'updated_at' => UtcDateTime::class.':0',
         ];
     }
 
@@ -71,6 +74,7 @@ class Account extends Model
             foreach (['code' => 32, 'name' => 255] as $column => $max) {
                 if ($account->isDirty($column)) {
                     Text::assertStorable((string) $account->{$column}, "An account {$column}", $max);
+                    Text::assertNotBlank((string) $account->{$column}, "An account {$column}");
                 }
             }
             if ($account->parent_id !== null && ($account->isDirty('parent_id') || ! $account->exists)) {

@@ -6,6 +6,8 @@ use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
 use Jd1378\Accounting\Exceptions\ImmutableRecord;
 use Jd1378\Accounting\Models\Concerns\UsesAccountingConnection;
+use Jd1378\Accounting\Support\AccountingDb;
+use Jd1378\Accounting\Support\Text;
 
 /**
  * @property string $code
@@ -47,10 +49,28 @@ class Currency extends Model
     protected static function booted(): void
     {
         static::creating(fn (Currency $c) => self::assertDefinable((string) ($c->getAttributes()['code'] ?? ''), $c->getAttributes()['decimals'] ?? null));
+        static::saving(function (Currency $c) {
+            if ($c->isDirty('name') && $c->name !== null) {
+                Text::assertStorable((string) $c->name, 'A currency name', 255);
+            }
+        });
         static::updating(function (Currency $c) {
             if ($c->isDirty(['code', 'decimals'])) {
                 throw new ImmutableRecord("Currency {$c->getOriginal('code')}: code and decimals never change.");
             }
         });
+        // Without the pragma SQLite would delete a used currency, which could
+        // then come back with other decimals.
+        static::deleting(fn () => AccountingDb::assertForeignKeys());
+    }
+
+    /**
+     * Only an unused currency can be deleted: the foreign keys refuse the
+     * others. In a savepoint of its own, as on PostgreSQL that refusal would
+     * otherwise abort the caller's whole transaction.
+     */
+    public function delete()
+    {
+        return AccountingDb::connection()->transaction(fn () => parent::delete());
     }
 }

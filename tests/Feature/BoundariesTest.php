@@ -148,6 +148,8 @@ class BoundariesTest extends TestCase
         if (! self::usingPgsql()) {
             $this->markTestSkipped('needs the PostgreSQL guards');
         }
+        // Books from 2025: a day before the period is then refused for the period, not for the books start.
+        $this->startBooksOn('2025-01-01');
         $e = $this->accounting->post($this->ledger, $this->sale('S1', 500, '2026-01-10'));
         $p = DB::table('accounting_periods')->where('key', '2026-01')->first();
         $row = (array) DB::table('accounting_entries')->where('id', $e->getKey())->first();
@@ -163,7 +165,7 @@ class BoundariesTest extends TestCase
                 });
                 $this->fail("accepted an entry {$what} its period");
             } catch (PDOException $ex) {
-                $this->assertStringContainsString('accounting:', $ex->getMessage());
+                $this->assertStringContainsString("accounting: entry date {$day} is outside its period", $ex->getMessage());
             }
         }
     }

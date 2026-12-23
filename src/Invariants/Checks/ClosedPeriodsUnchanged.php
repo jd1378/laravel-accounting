@@ -5,6 +5,7 @@ namespace Jd1378\Accounting\Invariants\Checks;
 use Jd1378\Accounting\Enums\PeriodStatus;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
+use Jd1378\Accounting\Invariants\Severity;
 use Jd1378\Accounting\Models\Ledger;
 use Jd1378\Accounting\Models\Period;
 use Jd1378\Accounting\Periods\PeriodCertificate;
@@ -20,6 +21,12 @@ use Jd1378\Accounting\Periods\PeriodManager;
  * record or certificate rows was un-closed by a bypass, is reported, and is
  * still compared with the certificate it kept. Only a bypass (disabled
  * trigger, raw SQL, non-pgsql driver) can break this.
+ *
+ * A period hard-closed before it ended is reported too: with sequential
+ * close it refuses every posting up to its end, and no reopen or delete can
+ * take it back. Without allow_early_close the package never closes a period
+ * before it ended; with it, one that has not begun is reported for attention.
+ * A day of grace absorbs clocks that differ.
  */
 final class ClosedPeriodsUnchanged implements Invariant
 {
@@ -44,9 +51,19 @@ final class ClosedPeriodsUnchanged implements Invariant
             ->orderBy('starts_on')
             ->get();
 
+        $early = config('accounting.periods.allow_early_close', false);
+        $tomorrow = $ledger->today()->addDay()->toDateString();
         foreach ($closed as $period) {
             // Raw: the cast throws on an unknown status, which EntriesWithinTheirPeriod reports.
             $status = (string) $period->getRawOriginal('status');
+            if ($status === PeriodStatus::Closed->value
+                && ($early ? $period->starts_on->toDateString() : $period->ends_before->toDateString()) > $tomorrow) {
+                yield new Breach($this->name(), $ledger->getKey(), $early
+                    ? "period {$period->key} was hard-closed before it began ({$period->starts_on->toDateString()}); postings up to its end are refused"
+                    : "period {$period->key} was hard-closed before it ended ({$period->ends_before->toDateString()}), which allow_early_close is off for; postings up to its end are refused", [
+                        'period' => $period->key, 'starts_on' => $period->starts_on->toDateString(), 'ends_before' => $period->ends_before->toDateString(),
+                    ], $early ? Severity::Attention : Severity::Integrity);
+            }
             if ($status !== PeriodStatus::Closed->value) {
                 yield new Breach($this->name(), $ledger->getKey(), "period {$period->key} is {$status} but carries a hard-close record or certificate; a hard close is final", [
                     'period' => $period->key,

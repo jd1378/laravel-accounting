@@ -78,9 +78,10 @@ final class PeriodEnd
             ->where('ledger_id', $ledger->getKey())
             ->where('entry_date', '>', $day)
             ->whereHas('reverses', fn ($q) => $q->where('source_type', Poster::REVALUATION_SOURCE)->where('entry_date', '<=', $day))
-            ->value('entry_date');
+            ->max('entry_date'); // the latest: any earlier date named would be refused again
         if ($laterReversal !== null) {
-            throw new InvalidEntry("A reversal of an earlier revaluation is dated {$laterReversal->toDateString()}; revalue on or after it.");
+            $laterReversal = substr((string) $laterReversal, 0, 10);
+            throw new InvalidEntry("A reversal of an earlier revaluation is dated {$laterReversal}; revalue on or after it.");
         }
 
         $exchange = (string) $ledger->exchange_account;
@@ -105,6 +106,10 @@ final class PeriodEnd
             $target = $toBaseAmount($accounts[$r->account_id], (string) $r->currency, $units);
             if (! is_int($target)) {
                 throw new InvalidEntry('The revaluation callback must return an integer base amount.');
+            }
+            if ($target >= 2 ** 62 || $target <= -(2 ** 62)) {
+                // BalancesFit warns from 2^62 on: a run must not put a balance where verify reports it.
+                throw new InvalidEntry("The revaluation callback returned {$target} for {$units} {$r->currency} on {$r->code}: a base value stays below 2^62 in size.");
             }
             if ($target !== 0 && ($units === 0 || ($target < 0) !== ($units < 0))) {
                 throw new InvalidEntry("The revaluation callback returned {$target} for {$units} {$r->currency} on {$r->code}: it takes and returns a debit-positive signed amount, and 0 for no units.");

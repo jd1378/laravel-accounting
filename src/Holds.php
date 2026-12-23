@@ -2,6 +2,7 @@
 
 namespace Jd1378\Accounting;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Jd1378\Accounting\Enums\AccountType;
 use Jd1378\Accounting\Enums\PartyRule;
@@ -35,7 +36,8 @@ use Jd1378\Accounting\Support\Text;
  * release takes that balance whole, whatever revaluations it went through.
  * Do not mark `heldIn` never_negative: outcomes are exact anyway, and every
  * hold would leave a lock row behind. Every hold entry is dated today in the
- * ledger's timezone.
+ * ledger's timezone, and an outcome never before its placement (a server
+ * whose clock is behind could otherwise end a hold the day before it began).
  * For a foreign-currency hold, `baseAmount` is what the held units carry on
  * `from` (all of its base value when the whole balance is held, else the
  * share under your cost formula), not today's value: place() writes it on
@@ -133,7 +135,7 @@ final class Holds
                 throw new InvalidEntry("A {$line['currency']} hold is settled with paidBaseAmount: what the units paid carry on account {$paid->code}.");
             }
             $paidBase = $line['base'] === null ? null : $paidBaseAmount;
-            $draft = $this->draft($source, self::END, $description ?? 'Hold settled', $actor, [$line['heldIn']->code])
+            $draft = $this->draft($source, self::END, $description ?? 'Hold settled', $actor, [$line['heldIn']->code], $line['placedOn'])
                 ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Settled')
                 ->decrease($paid, $line['amount'], null, $line['currency'], $paidBase, 'Settled');
             // The liability is relieved at more than the asset carried: a gain.
@@ -153,7 +155,7 @@ final class Holds
         $giveBack = \Closure::bind(fn (EntryDraft $draft, ...$args) => $draft->increaseStored(...$args), null, EntryDraft::class);
 
         return $this->end($source, fn (array $line) => $giveBack(
-            $this->draft($source, self::END, $description ?? 'Hold released', $actor, [$line['heldIn']->code, $line['from']->code])
+            $this->draft($source, self::END, $description ?? 'Hold released', $actor, [$line['heldIn']->code, $line['from']->code], $line['placedOn'])
                 ->decrease($line['heldIn'], $line['amount'], $line['held'], $line['currency'], $line['base'], 'Released'),
             $line['from'], $line['amount'], $line['party'][0], $line['party'][1], $line['currency'], $line['base'], 'Released',
         ));
@@ -170,17 +172,20 @@ final class Holds
     }
 
     /**
-     * A draft under a reserved purpose, dated today in the ledger's timezone.
-     * EntryDraft::forHold() is private, so no application draft can pass for
-     * a placement or an outcome; this closure runs in EntryDraft's scope.
+     * A draft under a reserved purpose, dated today in the ledger's timezone
+     * but not before $notBefore. EntryDraft::forHold() is private, so no
+     * application draft can pass for a placement or an outcome; this closure
+     * runs in EntryDraft's scope.
      *
      * @param  list<string>  $restates  see EntryDraft::restatedAccounts()
      */
-    private function draft(Model $source, string $purpose, string $description, ?Model $actor, array $restates = []): EntryDraft
+    private function draft(Model $source, string $purpose, string $description, ?Model $actor, array $restates = [], ?CarbonImmutable $notBefore = null): EntryDraft
     {
         $forHold = \Closure::bind(fn (...$args) => EntryDraft::forHold(...$args), null, EntryDraft::class);
+        $today = $this->ledger->today()->toDateString();
+        $day = $notBefore === null ? $today : max($today, $notBefore->toDateString());
 
-        return $forHold($source, $purpose, $this->ledger->today(), $description, $restates)->by($actor);
+        return $forHold($source, $purpose, $day, $description, $restates)->by($actor);
     }
 
     /** Whether $purpose is one Holds owns: application drafts may not use it. */
@@ -189,7 +194,7 @@ final class Holds
         return $purpose === self::PLACE || $purpose === self::END;
     }
 
-    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model}): EntryDraft  $draft */
+    /** @param  callable(array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model, placedOn: CarbonImmutable}): EntryDraft  $draft */
     private function end(Model $source, callable $draft): Entry
     {
         // Lock order as in posting: the ledger (shared), then the placement.
@@ -205,7 +210,7 @@ final class Holds
         });
     }
 
-    /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model} */
+    /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model, placedOn: CarbonImmutable} */
     private function held(Model $source): array
     {
         Text::assertStorable((string) $source->getKey(), "A held document's key");
@@ -235,7 +240,7 @@ final class Holds
             $base = null;
         }
 
-        return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => [$t->debit_party_type, $t->debit_party_id], 'held' => $source];
+        return ['from' => $from, 'heldIn' => $heldIn, 'amount' => $t->amount, 'base' => $base, 'currency' => $t->currency, 'party' => [$t->debit_party_type, $t->debit_party_id], 'held' => $source, 'placedOn' => $hold->entry_date];
     }
 
     /**

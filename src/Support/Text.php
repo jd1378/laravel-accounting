@@ -25,4 +25,12 @@ final class Text
             throw new InvalidArgumentException("{$what} has at most {$max} characters.");
         }
     }
+
+    /** For names and codes people read: one of only spaces names nothing. */
+    public static function assertNotBlank(string $value, string $what): void
+    {
+        if (trim($value) === '') {
+            throw new InvalidArgumentException("{$what} cannot be empty.");
+        }
+    }
 }

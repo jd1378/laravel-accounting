@@ -95,5 +95,6 @@ final class SequenceAllocator
         if ($series === '' || str_contains($series, '-')) {
             throw new InvalidArgumentException("A series is non-empty and has no '-' (got '{$series}').");
         }
+        Text::assertStorable($series, 'A series');
     }
 }

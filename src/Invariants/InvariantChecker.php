@@ -34,6 +34,9 @@ final class InvariantChecker
     public function run(?iterable $ledgers = null): InvariantReport
     {
         $breaches = [];
+        if ($ledgers === null) {
+            array_push($breaches, ...$this->withoutLedger());
+        }
         $ledgers ??= Ledger::query()->lazyById(100);
 
         $checked = 0;
@@ -53,6 +56,36 @@ final class InvariantChecker
         }
 
         return new InvariantReport($breaches);
+    }
+
+    /**
+     * Accounts and periods of a ledger whose row is gone: no check would
+     * visit them. Every entry needs a period and every transfer its accounts,
+     * so these two small tables are enough to notice.
+     *
+     * @return list<Breach>
+     */
+    private function withoutLedger(): array
+    {
+        try {
+            $db = AccountingDb::connection();
+            $ids = [];
+            foreach (['accounting_accounts', 'accounting_periods'] as $table) {
+                $ids = array_merge($ids, $db->table("{$table} as t")
+                    ->leftJoin('accounting_ledgers as l', 'l.id', '=', 't.ledger_id')
+                    ->whereNull('l.id')
+                    ->distinct()
+                    ->limit(Breach::LIST_LIMIT)
+                    ->pluck('t.ledger_id')
+                    ->map(fn ($id) => (string) $id)
+                    ->all());
+            }
+        } catch (Throwable $e) {
+            return [new Breach('ledger_exists', '', 'check failed: '.$e->getMessage(), severity: Severity::Unchecked)];
+        }
+
+        return array_map(fn (string $id) => new Breach('ledger_exists', $id, "accounts or periods of ledger {$id} remain, but the ledger does not exist; they were not checked"),
+            array_values(array_unique($ids)));
     }
 
     /** @return list<Breach> */

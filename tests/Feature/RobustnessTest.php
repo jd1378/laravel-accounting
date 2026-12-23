@@ -297,9 +297,12 @@ class RobustnessTest extends TestCase
 
     public function test_a_date_before_the_persian_calendar_is_named_as_the_reason(): void
     {
+        // The first day it names is the first day it accepts.
+        $this->assertSame('0001-01', $this->accounting->periodKey(
+            $this->accounting->createLedger('First', 'USD', '0622-03-21', 'UTC', calendar: JalaliMonthlyCalendar::class), '0622-03-21'));
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('starts on 0622-03-22');
-        $this->accounting->createLedger('Old', 'USD', '0600-01-01', 'UTC', calendar: JalaliMonthlyCalendar::class);
+        $this->expectExceptionMessage('starts on 0622-03-21 (got 0622-03-20)');
+        $this->accounting->createLedger('Old', 'USD', '0622-03-20', 'UTC', calendar: JalaliMonthlyCalendar::class);
     }
 
     public function test_a_chart_larger_than_the_parameter_limit_closes_reports_and_purges(): void

@@ -53,6 +53,52 @@ class InvariantsTest extends TestCase
         $this->artisan('accounting:verify')->assertExitCode(1);
     }
 
+    public function test_a_period_hard_closed_before_it_ended_is_reported(): void
+    {
+        config(['accounting.periods.allow_early_close' => true]);
+        foreach (['2026-01', '2026-02', '2026-03', '2026-04'] as $key) {   // today is 2026-03-15
+            $this->accounting->hardClosePeriod($this->ledger, $key);
+        }
+        $found = fn () => array_map(fn ($b) => [$b->context['period'], $b->severity], array_values(array_filter(
+            $this->accounting->verify()->breaches, fn ($b) => $b->invariant === 'closed_periods_unchanged')));
+
+        // Allowed early, but not before the period began: postings up to its end are refused.
+        $this->assertSame([['2026-04', Severity::Attention]], $found());
+
+        // A close the package would have refused (e.g. a raw write of a 2099 period).
+        config(['accounting.periods.allow_early_close' => false]);
+        $this->assertSame([['2026-03', Severity::Integrity], ['2026-04', Severity::Integrity]], $found());
+
+        $this->freezeAt('2026-05-01 00:00:00');
+        $this->assertSame([], $found());
+    }
+
+    public function test_raw_writes_that_used_to_pass_verify_are_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses these raw writes.');
+        }
+        $sale = $this->accounting->post($this->ledger, $this->sale('S1', 500, '2026-01-10'));
+        $other = $this->accounting->post($this->ledger, $this->sale('S2', 70, '2026-02-10'));
+        $gone = $this->accounting->createLedger('Gone', 'USD', '2026-01-01', 'UTC');
+        $this->accounting->seedChart($gone, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
+
+        DB::statement('PRAGMA foreign_keys = OFF');
+        try {
+            // A sale relabelled as a year-end close leaves the income statement.
+            DB::table('accounting_entries')->where('id', $sale->getKey())->update(['source_type' => 'accounting_fiscal_year']);
+            DB::table('accounting_periods')->where('id', $other->period_id)->delete();
+            DB::table('accounting_ledgers')->where('id', $gone->getKey())->delete();
+        } finally {
+            DB::statement('PRAGMA foreign_keys = ON');
+        }
+
+        $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify()->breaches);
+        $this->assertContains("ledger_exists: accounts or periods of ledger {$gone->getKey()} remain, but the ledger does not exist; they were not checked", $messages);
+        $this->assertContains("entries_well_formed: entry {$sale->getKey()} is marked a year-end close but is not keyed and dated as one", $messages);
+        $this->assertContains("entries_within_their_period: entry {$other->getKey()} belongs to no period", $messages);
+    }
+
     public function test_one_account_between_two_party_types_is_not_malformed(): void
     {
         $this->accounting->seedChart($this->ledger, [['code' => '2200', 'name' => 'Deposits', 'type' => 'liability', 'parties' => 'optional']]);

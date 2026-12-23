@@ -60,17 +60,21 @@ final class EntriesWithinTheirPeriod implements Invariant
             yield new Breach($this->name(), $ledger->getKey(), "period {$key} has the unknown status '{$status}'", ['period' => (string) $key, 'status' => $status]);
         }
 
+        // A left join: an entry whose period row is gone is in no period, and
+        // no close or roll-forward would ever count it.
         $outside = $db->table('accounting_entries as e')
-            ->join('accounting_periods as p', 'p.id', '=', 'e.period_id')
+            ->leftJoin('accounting_periods as p', 'p.id', '=', 'e.period_id')
             ->where('e.ledger_id', $ledger->getKey())
             ->where(fn ($q) => $q
-                ->whereColumn('p.ledger_id', '<>', 'e.ledger_id')
+                ->whereNull('p.id')
+                ->orWhereColumn('p.ledger_id', '<>', 'e.ledger_id')
                 ->orWhereColumn('e.entry_date', '<', 'p.starts_on')
                 ->orWhereColumn('e.entry_date', '>=', 'p.ends_before'))
             ->limit(Breach::LIST_LIMIT + 1)
-            ->pluck('e.id');
-        foreach ($outside->take(Breach::LIST_LIMIT) as $id) {
-            yield new Breach($this->name(), $ledger->getKey(), "entry {$id} is dated outside its period", ['entry_id' => $id]);
+            ->selectRaw('e.id as entry_id, p.id as period_id')
+            ->get();
+        foreach ($outside->take(Breach::LIST_LIMIT) as $r) {
+            yield new Breach($this->name(), $ledger->getKey(), $r->period_id === null ? "entry {$r->entry_id} belongs to no period" : "entry {$r->entry_id} is dated outside its period", ['entry_id' => $r->entry_id]);
         }
         if ($outside->count() > Breach::LIST_LIMIT) {
             yield Breach::truncated($this->name(), $ledger->getKey(), 'entries dated outside their period');

@@ -14,6 +14,36 @@ use Jd1378\Accounting\Tests\Fixtures\Customer;
 
 class PeriodCloseTest extends TestCase
 {
+    public function test_a_party_type_with_a_colon_never_reads_another_partys_closed_totals(): void
+    {
+        $party = fn (string $type, string $id) => tap(new class extends \Illuminate\Database\Eloquent\Model {
+            public string $morphType = '';
+
+            public $incrementing = false;
+
+            protected $keyType = 'string';
+
+            public function getMorphClass()
+            {
+                return $this->morphType;
+            }
+        }, function ($m) use ($type, $id) {
+            $m->morphType = $type;
+            $m->setAttribute('id', $id);
+            $m->exists = true;
+        });
+        $owner = $party('customer', 'eu:7');     // stored as "customer:eu:7"
+        $lookalike = $party('customer:eu', '7'); // the same text
+        $this->accounting->post($this->ledger, EntryDraft::forRef('inv', '1', 'issue', '2026-01-10', 'Invoice')
+            ->increase('1200', 100, $owner)->increase('4000', 100));
+        $receivables = $this->ledger->account('1200');
+
+        $this->assertSame(0, $this->accounting->baseBalance($receivables, party: $lookalike));
+        $this->accounting->hardClosePeriod($this->ledger, '2026-01');
+        $this->assertSame(0, $this->accounting->baseBalance($receivables, party: $lookalike));
+        $this->assertSame(100, $this->accounting->baseBalance($receivables, party: $owner));
+    }
+
     public function test_a_hard_close_certifies_the_period(): void
     {
         $this->accounting->post($this->ledger, $this->sale('S1', 1_000, '2026-01-10'));
@@ -540,6 +570,31 @@ class PeriodCloseTest extends TestCase
             if (! self::usingPgsql()) {
                 // The frozen test clock, 10:00 UTC, not Tokyo's 19:00.
                 $this->assertSame('2026-03-15 10:00:00', substr((string) DB::table('accounting_entries')->value('created_at'), 0, 19));
+            }
+        } finally {
+            date_default_timezone_set($zone);
+        }
+    }
+
+    public function test_ledgers_and_accounts_record_utc_like_every_other_row(): void
+    {
+        $zone = date_default_timezone_get();
+        $this->freezeAt('2026-03-15 10:00:00.700000');   // UTC; whole seconds are cut, not rounded up
+        date_default_timezone_set('Asia/Tehran');
+        try {
+            $ledger = $this->accounting->createLedger('Tehran app', 'USD', '2026-01-01', 'UTC');
+            $this->accounting->seedChart($ledger, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset']]);
+            $account = $ledger->account('1100');
+            $account->update(['name' => 'Cash at bank']);
+
+            foreach ([
+                [$ledger->fresh()->created_at, DB::table('accounting_ledgers')->where('id', $ledger->getKey())->value('created_at')],
+                [$account->fresh()->created_at, DB::table('accounting_accounts')->where('id', $account->getKey())->value('created_at')],
+                [$account->fresh()->updated_at, DB::table('accounting_accounts')->where('id', $account->getKey())->value('updated_at')],
+            ] as [$read, $stored]) {
+                // The frozen clock, 10:00 UTC, not Tehran's 13:30, in whole seconds as the column holds.
+                $this->assertSame('2026-03-15 10:00:00', (string) $stored);
+                $this->assertSame('2026-03-15 13:30:00', $read->format('Y-m-d H:i:s'));
             }
         } finally {
             date_default_timezone_set($zone);

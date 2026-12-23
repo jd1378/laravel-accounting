@@ -157,6 +157,27 @@ class WalletTest extends TestCase
         $holds->settle($withdrawal, paidFrom: '1150', paidBaseAmount: 7_000);
     }
 
+    public function test_a_hold_never_ends_before_it_was_placed(): void
+    {
+        $this->deposit('1', 100_000000);
+        $holds = $this->accounting->holds($this->ledger);
+        $settled = Invoice::query()->create(['number' => 'WD-1']);
+        $released = Invoice::query()->create(['number' => 'WD-2']);
+
+        $this->freezeAt('2026-04-01 00:00:02');
+        $holds->place($settled, '2150', '2160', 30_000000, $this->customer, 'USDT', 3_000);
+        $holds->place($released, '2150', '2160', 20_000000, $this->customer, 'USDT', 2_000);
+
+        // The server that ends the holds is a few seconds behind, across midnight.
+        $this->freezeAt('2026-03-31 23:59:58');
+        $this->assertSame('2026-04-01', $holds->settle($settled, paidFrom: '1150', paidBaseAmount: 3_000)->entry_date->toDateString());
+        $this->assertSame('2026-04-01', $holds->release($released)->entry_date->toDateString());
+
+        // The held account never stood below zero at the end of March.
+        $this->assertSame(0, $this->accounting->balance($this->ledger->account('2160'), '2026-03-31')->amount);
+        $this->assertTrue($this->accounting->verify()->ok());
+    }
+
     public function test_a_hold_ends_for_a_party_hidden_by_a_global_scope(): void
     {
         $this->deposit('1', 100_000000);

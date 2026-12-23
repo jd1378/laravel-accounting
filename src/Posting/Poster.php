@@ -77,7 +77,7 @@ final class Poster
         return $this->idempotently(
             $ledger,
             $draft->sourceType, $draft->sourceId, $draft->purpose,
-            $draft->fingerprint($ledger->base_currency),
+            $draft->fingerprint(...),
             null,
             fn (Ledger $locked) => [self::pairOrRefuse($this->resolve($locked, $draft)), true],
             $draft->date, $draft->description, $draft->isAdjustingEntry(), $draft->actor(), $draft->metaData(),
@@ -112,7 +112,7 @@ final class Poster
         return $this->idempotently(
             $ledger,
             $entry->sourceType, $entry->sourceId, $entry->purpose,
-            $entry->fingerprint(),
+            fn () => $entry->fingerprint(),
             $entry->reversesEntryId,
             function (Ledger $locked) use ($entry) {
                 if ($entry->transfers !== null) {
@@ -334,16 +334,17 @@ final class Poster
     }
 
     /**
+     * @param  \Closure(string): string  $fingerprint  of the entry, given the ledger's base currency
      * @param  callable(Ledger): array{0: list<PairedTransfer>, 1: bool}  $build  transfers, and whether it is an ordinary
      *                                                                     posting (never_negative applies)
      * @param  array<string, mixed>|null  $meta
      */
     private function idempotently(
-        Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $fingerprint, ?string $reverses,
+        Ledger $ledger, string $sourceType, string $sourceId, string $purpose, \Closure $fingerprint, ?string $reverses,
         callable $build, CarbonImmutable $date, string $description, bool $adjusting, ?Model $actor, ?array $meta,
     ): Entry {
         if ($existing = $this->find($ledger, $sourceType, $sourceId, $purpose)) {
-            return $this->replay($existing, $fingerprint);
+            return $this->replay($existing, $fingerprint, $ledger);
         }
 
         try {
@@ -367,13 +368,16 @@ final class Poster
                 throw $e;
             }
 
-            return $this->replay($existing, $fingerprint);
+            return $this->replay($existing, $fingerprint, $ledger);
         }
     }
 
-    /** @param  array<string, mixed>|null  $meta */
+    /**
+     * @param  \Closure(string): string  $fingerprint
+     * @param  array<string, mixed>|null  $meta
+     */
     private function write(
-        Ledger $ledger, string $sourceType, string $sourceId, string $purpose, string $fingerprint, ?string $reverses,
+        Ledger $ledger, string $sourceType, string $sourceId, string $purpose, \Closure $fingerprint, ?string $reverses,
         callable $build, CarbonImmutable $date, string $description, bool $adjusting, ?Model $actor, ?array $meta,
     ): Entry {
         // In the lock order of ARCHITECTURE.md: the ledger (shared), the
@@ -444,7 +448,8 @@ final class Poster
             'source_type' => $sourceType,
             'source_id' => $sourceId,
             'purpose' => $purpose,
-            'fingerprint' => $fingerprint,
+            // Of the locked row: a caller's model may predate a change of the base currency.
+            'fingerprint' => $fingerprint($ledger->base_currency),
             'transfer_count' => count($transfers),
             'is_adjustment' => $adjusting,
             'reverses_entry_id' => $reverses,
@@ -920,9 +925,13 @@ final class Poster
             ->first();
     }
 
-    private function replay(Entry $existing, string $fingerprint): Entry
+    /** @param  \Closure(string): string  $fingerprint */
+    private function replay(Entry $existing, \Closure $fingerprint, Ledger $ledger): Entry
     {
-        if (! hash_equals($existing->fingerprint, $fingerprint)) {
+        // On a mismatch, once more with the stored base currency: the caller's
+        // model may predate a change of it (it is fixed from the first entry on).
+        if (! hash_equals($existing->fingerprint, $fingerprint($ledger->base_currency))
+            && ! hash_equals($existing->fingerprint, $fingerprint((string) Ledger::query()->useWritePdo()->whereKey($existing->ledger_id)->value('base_currency')))) {
             throw new IdempotencyConflict(
                 "{$existing->source_type}#{$existing->source_id} ({$existing->purpose}) was already posted "
                 ."as entry {$existing->getKey()} with different lines.",

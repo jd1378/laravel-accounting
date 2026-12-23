@@ -6,6 +6,9 @@ use Jd1378\Accounting\Enums\TransferKind;
 use Jd1378\Accounting\Invariants\Breach;
 use Jd1378\Accounting\Invariants\Invariant;
 use Jd1378\Accounting\Models\Ledger;
+use Jd1378\Accounting\Periods\PeriodCalendar;
+use Jd1378\Accounting\Posting\Poster;
+use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
@@ -16,6 +19,11 @@ use Jd1378\Accounting\Support\AccountingDb;
  * not the same account and party on both sides, a known kind. On
  * PostgreSQL and MySQL these are CHECK constraints and foreign keys; on
  * SQLite this is the only check.
+ *
+ * Year-end closes and revaluations carry the key and date their writer
+ * gives them: an ordinary entry relabelled as a year-end close would leave
+ * the income statement. (A raw insert that copies the whole key
+ * is not seen; see "Known limits" in ARCHITECTURE.md.)
  */
 final class EntriesAreWellFormed implements Invariant
 {
@@ -69,6 +77,55 @@ final class EntriesAreWellFormed implements Invariant
         }
         if ($bad->count() > Breach::LIST_LIMIT) {
             yield Breach::truncated($this->name(), $ledger->getKey(), 'malformed transfers');
+        }
+
+        yield from $this->systemEntries($ledger);
+    }
+
+    /** @return iterable<Breach> */
+    private function systemEntries(Ledger $ledger): iterable
+    {
+        $db = AccountingDb::connection();
+        // One per fiscal year and per revaluation day (and their reruns): few.
+        $calendar = $ledger->calendar();
+        $prefix = $ledger->getKey().':';
+        $found = 0;
+        $entries = $db->table('accounting_entries')
+            ->where('ledger_id', $ledger->getKey())
+            ->whereIn('source_type', [Poster::FISCAL_YEAR_SOURCE, Poster::REVALUATION_SOURCE])
+            ->orderBy('id')
+            ->select(['id', 'source_type', 'source_id', 'purpose', 'entry_date', 'is_adjustment'])
+            ->cursor();
+        foreach ($entries as $e) {
+            $day = substr((string) $e->entry_date, 0, 10);
+            $named = str_starts_with((string) $e->source_id, $prefix) ? substr((string) $e->source_id, strlen($prefix)) : null;
+            if ($e->source_type === Poster::FISCAL_YEAR_SOURCE) {
+                $ok = $named !== null && (bool) $e->is_adjustment
+                    && preg_match('/\A'.Balances::YEAR_END_PURPOSE.'(:[1-9][0-9]*)?\z/', (string) $e->purpose)
+                    && self::lastDayOf($calendar, $named) === $day;
+                $what = 'a year-end close';
+            } else {
+                $ok = $named === $day && preg_match('/\Arevaluation(:[1-9][0-9]*)?\z/', (string) $e->purpose);
+                $what = 'a revaluation';
+            }
+            if (! $ok && ++$found <= Breach::LIST_LIMIT) {
+                yield new Breach($this->name(), $ledger->getKey(), "entry {$e->id} is marked {$what} but is not keyed and dated as one", [
+                    'entry_id' => (string) $e->id, 'source_id' => (string) $e->source_id, 'purpose' => (string) $e->purpose, 'entry_date' => $day,
+                ]);
+            }
+        }
+        if ($found > Breach::LIST_LIMIT) {
+            yield Breach::truncated($this->name(), $ledger->getKey(), 'system entries keyed otherwise');
+        }
+    }
+
+    /** The last day of $fiscalYear, or null when the calendar has no such year. */
+    private static function lastDayOf(PeriodCalendar $calendar, string $fiscalYear): ?string
+    {
+        try {
+            return $calendar->fiscalYearBounds($fiscalYear)[1]->subDay()->toDateString();
+        } catch (\InvalidArgumentException) {
+            return null;
         }
     }
 }

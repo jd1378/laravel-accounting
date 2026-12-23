@@ -45,6 +45,22 @@ class IdempotencyTest extends TestCase
         $this->accounting->post($this->ledger, $this->sale('S1', 12_000));
     }
 
+    public function test_a_retry_matches_after_the_base_currency_changed_under_a_stale_model(): void
+    {
+        $stale = $this->ledger->fresh();
+        $this->ledger->fresh()->update(['base_currency' => 'EUR']); // allowed until the first entry
+
+        $first = $this->accounting->post($stale, $this->sale('S1'));
+        $this->assertSame('EUR', $first->transfers()->first()->currency);
+
+        foreach ([$this->ledger->fresh(), $stale] as $model) {
+            $again = $this->accounting->post($model, $this->sale('S1'));
+            $this->assertSame($first->getKey(), $again->getKey());
+        }
+        $this->expectException(IdempotencyConflict::class);
+        $this->accounting->post($stale, $this->sale('S1', 12_000));
+    }
+
     public function test_an_explicit_base_amount_equal_to_the_amount_is_the_same_line(): void
     {
         $a = $this->accounting->post($this->ledger, $this->sale('S1', 500));

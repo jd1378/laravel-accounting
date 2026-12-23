@@ -424,6 +424,41 @@ class PostingTest extends TestCase
         $this->assertTrue($this->accounting->verify()->ok());
     }
 
+    public function test_reports_of_a_purged_ledger_are_refused_not_empty(): void
+    {
+        $this->accounting->post($this->ledger, $this->sale('S1', 100));
+        $cash = $this->ledger->account('1100');
+        $this->accounting->purgeLedger($this->ledger);
+
+        foreach ([
+            'trial balance' => fn () => $this->accounting->trialBalance($this->ledger),
+            'income statement' => fn () => $this->accounting->incomeStatement($this->ledger, '2026-01-01', '2026-12-31'),
+            'balance' => fn () => $this->accounting->balance($cash),
+            'balances' => fn () => $this->accounting->balances($cash),
+            'base balance' => fn () => $this->accounting->baseBalance($cash),
+            'statement' => fn () => $this->accounting->statement($cash, '2026-01-01', '2026-12-31')->all(),
+        ] as $what => $read) {
+            try {
+                $read();
+                $this->fail("the {$what} of a purged ledger was answered");
+            } catch (LedgerNotFound) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function test_a_balance_is_signed_by_the_account_as_stored_not_a_stale_model(): void
+    {
+        $this->accounting->seedChart($this->ledger, [['code' => '1190', 'name' => 'Allowance', 'type' => 'asset']]);
+        $stale = $this->ledger->account('1190');
+        $this->ledger->account('1190')->update(['contra' => true]);   // allowed while unused
+        $this->accounting->post($this->ledger, EntryDraft::forRef('a', '1', 'allow', '2026-03-10', 'Allowance')
+            ->increase('1190', 7)->increase('1100', 7));
+
+        $this->assertSame(7, $this->accounting->baseBalance($stale));
+        $this->assertSame(7, $this->accounting->balance($stale)->amount);
+    }
+
     public function test_a_ledger_purged_already_is_refused(): void
     {
         $stale = \Jd1378\Accounting\Models\Ledger::query()->findOrFail($this->ledger->getKey());

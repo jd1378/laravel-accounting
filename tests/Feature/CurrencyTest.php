@@ -37,6 +37,39 @@ class CurrencyTest extends TestCase
         \Jd1378\Accounting\Models\Currency::query()->findOrFail('USD')->delete();
     }
 
+    public function test_refusing_to_delete_a_used_currency_keeps_the_callers_other_work(): void
+    {
+        DB::beginTransaction();
+        $customer = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Kept']);
+        try {
+            \Jd1378\Accounting\Models\Currency::query()->findOrFail('USD')->delete();
+            $this->fail('deleted the base currency of a ledger');
+        } catch (\Illuminate\Database\QueryException) {
+        }
+        DB::commit();
+
+        $this->assertTrue($customer->newQuery()->whereKey($customer->getKey())->exists());
+        $this->assertTrue(\Jd1378\Accounting\Models\Currency::query()->whereKey('USD')->exists());
+    }
+
+    public function test_sqlite_refuses_to_delete_a_currency_without_foreign_keys(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('SQLite only.');
+        }
+        $this->accounting->post($this->ledger, $this->sale('S1'));
+        DB::statement('PRAGMA foreign_keys = OFF');
+        try {
+            \Jd1378\Accounting\Models\Currency::query()->findOrFail('USD')->delete();
+            $this->fail('deleted a used currency');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('foreign_key_constraints', $e->getMessage());
+        } finally {
+            DB::statement('PRAGMA foreign_keys = ON');
+        }
+        $this->assertTrue(\Jd1378\Accounting\Models\Currency::query()->whereKey('USD')->exists());
+    }
+
     public function test_codes_and_decimals_are_checked(): void
     {
         foreach ([["USD\n", 2], ['usd', 2], ['X', 2], ['ABC', 9], ['ABC', -1]] as [$code, $decimals]) {

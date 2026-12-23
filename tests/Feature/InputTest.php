@@ -50,6 +50,13 @@ class InputTest extends TestCase
             'new account' => fn () => Account::query()->create(['ledger_id' => $this->ledger->getKey(), 'code' => "9\0", 'name' => 'x', 'type' => 'asset']),
             'ledger name' => fn () => $this->accounting->createLedger("a\0b", 'USD', '2026-01-01', 'UTC'),
             'currency name' => fn () => $this->accounting->defineCurrency('GBP', 2, "a\0b"),
+            'currency name changed' => fn () => \Jd1378\Accounting\Models\Currency::query()->findOrFail('EUR')->update(['name' => "a\0b"]),
+            'numbering series' => function () {
+                config(['accounting.numbering.enabled' => true, 'accounting.numbering.series' => "J\0E"]);
+                $books = $this->accounting->createLedger('Numbered', 'USD', '2026-01-01', 'UTC');
+                $this->accounting->seedChart($books, [['code' => '1100', 'name' => 'Cash', 'type' => 'asset'], ['code' => '4000', 'name' => 'Sales', 'type' => 'revenue']]);
+                $this->accounting->post($books, $this->sale('N1'));
+            },
         ] as $what => $call) {
             $this->assertRefusedAs('NUL byte', $call, $what);
         }
@@ -105,6 +112,18 @@ class InputTest extends TestCase
             $this->assertRefusedAs('Chart row 0 needs', fn () => $this->accounting->seedChart($this->ledger, [$row]), json_encode($row));
         }
         $this->assertRefusedAs('decimals', fn () => $this->accounting->defineCurrency('GBP', true), 'bool decimals');
+
+        foreach ([
+            'account code' => fn () => $this->accounting->seedChart($this->ledger, [['code' => '', 'name' => 'x', 'type' => 'asset']]),
+            'account name' => fn () => $this->accounting->seedChart($this->ledger, [['code' => '9', 'name' => '  ', 'type' => 'asset']]),
+            'renamed account' => fn () => $this->ledger->account('1100')->update(['name' => '']),
+            'ledger name' => fn () => $this->accounting->createLedger(' ', 'USD', '2026-01-01', 'UTC'),
+        ] as $what => $call) {
+            $this->assertRefusedAs('cannot be empty', $call, $what);
+        }
+        // createLedger() checks it too, but a ledger can change it later.
+        $this->assertRefusedAs('at most 32 characters', fn () => $this->ledger->update(['exchange_account' => str_repeat('9', 33)]), 'exchange account');
+        $this->assertSame(0, \Jd1378\Accounting\Models\Ledger::query()->where('name', '!=', 'Test books')->count());
     }
 
     public function test_every_index_name_fits_mysql(): void
