@@ -346,7 +346,7 @@ A breach your own invariant yields is `integrity` unless it passes another sever
 
 | Check | Reports |
 |---|---|
-| `entries_well_formed` | entries missing transfers; malformed transfers (negative or empty amounts, wrong base currency, a base-currency row whose amounts differ, half a party, an account and party on both sides, an unknown kind); a year-end close or revaluation not keyed and dated as the package writes one (an ordinary entry relabelled as a year-end close would leave the income statement) |
+| `entries_well_formed` | entries missing transfers (one moved to another ledger included); malformed transfers (negative or empty amounts, wrong base currency, a base-currency row whose amounts differ, half a party, an account and party on both sides, an unknown kind); a year-end close or revaluation not keyed and dated as the package writes one (an ordinary entry relabelled as a year-end close would leave the income statement) |
 | `ledger_balances` | the signed view not summing to zero per currency and in base |
 | `transfers_match_their_accounts` | rows that break their account's rules (ledger, postable, fixed currency, party rule), a direct row on the exchange account, accounts with an invalid type, parties rule or revaluable flag |
 | `entries_within_their_period` | period rows the ledger's calendar disagrees with, entries outside their period, in no period, or before the books start |

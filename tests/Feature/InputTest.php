@@ -29,6 +29,15 @@ class InputTest extends TestCase
                 return 'customer'; // an anonymous class name has a NUL byte itself
             }
         })->newFromBuilder(['id' => "7\0x"]);
+        $typed = new class extends Customer
+        {
+            public function getMorphClass(): string
+            {
+                return "customer\0x";
+            }
+        };
+        $typed = $typed->newFromBuilder(['id' => 7]);
+        $holds = $this->accounting->holds($this->ledger);
         $draft = fn (string $id = 's', string $purpose = 'p', string $text = 't') => EntryDraft::forRef('test', $id, $purpose, '2026-03-10', $text);
 
         foreach ([
@@ -49,6 +58,11 @@ class InputTest extends TestCase
             'account name' => fn () => $this->ledger->account('1100')->update(['name' => "a\0b"]),
             'new account' => fn () => Account::query()->create(['ledger_id' => $this->ledger->getKey(), 'code' => "9\0", 'name' => 'x', 'type' => 'asset']),
             'ledger name' => fn () => $this->accounting->createLedger("a\0b", 'USD', '2026-01-01', 'UTC'),
+            'ledger owner key' => fn () => $this->ledger->fresh()->update(['owner_type' => 'customer', 'owner_id' => "7\0x"]),
+            'ledger owner type' => fn () => $this->ledger->fresh()->owner()->associate($typed)->save(),
+            'held document key' => fn () => $holds->status($party()),
+            'held document type' => fn () => $holds->status($typed),
+            'ended document type' => fn () => $holds->release($typed),
             'currency name' => fn () => $this->accounting->defineCurrency('GBP', 2, "a\0b"),
             'currency name changed' => fn () => \Jd1378\Accounting\Models\Currency::query()->findOrFail('EUR')->update(['name' => "a\0b"]),
             'numbering series' => function () {
@@ -121,6 +135,7 @@ class InputTest extends TestCase
         ] as $what => $call) {
             $this->assertRefusedAs('cannot be empty', $call, $what);
         }
+        $this->assertRefusedAs('cannot be empty', fn () => $this->ledger->fresh()->update(['owner_type' => 'customer', 'owner_id' => '']), 'ledger owner');
         // createLedger() checks it too, but a ledger can change it later.
         $this->assertRefusedAs('at most 32 characters', fn () => $this->ledger->update(['exchange_account' => str_repeat('9', 33)]), 'exchange account');
         $this->assertSame(0, \Jd1378\Accounting\Models\Ledger::query()->where('name', '!=', 'Test books')->count());

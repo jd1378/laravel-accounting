@@ -67,21 +67,24 @@ final class PeriodEnd
     private function revalueLocked(Ledger $ledger, string $day, callable $toBaseAmount, ?Model $actor): ?Entry
     {
         $later = Poster::revaluationStandingAfter($ledger->getKey(), $day, null, $day)?->entry_date;
-        if ($later !== null) {
-            // An earlier revaluation would shift the book values a later one
-            // already brought to target, on every date it stands.
-            throw new InvalidEntry("A revaluation dated {$later->toDateString()} exists; revalue on or after it.");
-        }
-        // A later reversal of a revaluation dated on or before $day would undo
-        // a difference this run measures against, once more, on its own date.
+        // The refusals name the first date that is not refused again, so
+        // reversals are looked up as of the latest standing run, not of $day.
+        $from = $later?->toDateString() ?? $day;
+        // A later reversal of a revaluation dated on or before $from would undo
+        // a difference a run on $from measures against, once more, on its own date.
         $laterReversal = Entry::query()
             ->where('ledger_id', $ledger->getKey())
-            ->where('entry_date', '>', $day)
-            ->whereHas('reverses', fn ($q) => $q->where('source_type', Poster::REVALUATION_SOURCE)->where('entry_date', '<=', $day))
+            ->where('entry_date', '>', $from)
+            ->whereHas('reverses', fn ($q) => $q->where('source_type', Poster::REVALUATION_SOURCE)->where('entry_date', '<=', $from))
             ->max('entry_date'); // the latest: any earlier date named would be refused again
         if ($laterReversal !== null) {
             $laterReversal = substr((string) $laterReversal, 0, 10);
             throw new InvalidEntry("A reversal of an earlier revaluation is dated {$laterReversal}; revalue on or after it.");
+        }
+        if ($later !== null) {
+            // An earlier revaluation would shift the book values a later one
+            // already brought to target, on every date it stands.
+            throw new InvalidEntry("A revaluation dated {$from} exists; revalue on or after it.");
         }
 
         $exchange = (string) $ledger->exchange_account;
@@ -101,6 +104,7 @@ final class PeriodEnd
         $accounts = Account::query()->where('ledger_id', $ledger->getKey())->where('revaluable', true)->get()->keyBy('id');
         $lines = [];
         $toExchange = [];
+        $totals = [];
         foreach ($rows as $r) {
             $units = Ints::fromDb($r->amount);
             $target = $toBaseAmount($accounts[$r->account_id], (string) $r->currency, $units);
@@ -114,6 +118,8 @@ final class PeriodEnd
             if ($target !== 0 && ($units === 0 || ($target < 0) !== ($units < 0))) {
                 throw new InvalidEntry("The revaluation callback returned {$target} for {$units} {$r->currency} on {$r->code}: it takes and returns a debit-positive signed amount, and 0 for no units.");
             }
+            // BalancesFit adds up an account's parties; each can fit where their total does not.
+            $totals[$r->account_id][$r->currency] = self::add($totals[$r->account_id][$r->currency] ?? 0, $target);
             $diff = $target - Ints::fromDb($r->base_amount);
             if (! is_int($diff)) {
                 throw new InvalidEntry('Revaluation difference overflows a 64-bit integer.');
@@ -121,6 +127,13 @@ final class PeriodEnd
             if ($diff !== 0) {
                 $lines[] = new ResolvedLine($r->code, (string) $r->currency, 0, $diff, $r->party_type, $r->party_id, 'Revaluation', TransferKind::Revaluation);
                 $toExchange[$r->currency] = self::add($toExchange[$r->currency] ?? 0, self::neg($diff));
+            }
+        }
+        foreach ($totals as $accountId => $perCurrency) {
+            foreach ($perCurrency as $currency => $total) {
+                if ($total >= 2 ** 62 || $total <= -(2 ** 62)) {
+                    throw new InvalidEntry("The revaluation would bring {$accounts[$accountId]->code} to {$total} in {$currency} over all its parties: an account's base value stays below 2^62 in size.");
+                }
             }
         }
         if ($lines !== []) {

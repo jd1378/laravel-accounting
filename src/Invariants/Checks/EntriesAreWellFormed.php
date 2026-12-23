@@ -12,9 +12,8 @@ use Jd1378\Accounting\Reports\Balances;
 use Jd1378\Accounting\Support\AccountingDb;
 
 /**
- * Every entry has all its transfers (at least one), numbered 1 to their
- * count, and every transfer is
- * well-formed: amounts >= 0, not both zero, the ledger's base currency,
+ * Every entry has all its transfers (at least one) in its own ledger,
+ * numbered 1 to their count, and every transfer is well-formed: amounts >= 0, not both zero, the ledger's base currency,
  * base = amount in the base currency, a party type exactly when a party id,
  * not the same account and party on both sides, a known kind. On
  * PostgreSQL and MySQL these are CHECK constraints and foreign keys; on
@@ -37,7 +36,8 @@ final class EntriesAreWellFormed implements Invariant
         $db = AccountingDb::connection();
 
         $counts = $db->table('accounting_entries as e')
-            ->leftJoin('accounting_transfers as t', 't.entry_id', '=', 'e.id')
+            // A transfer moved to another ledger is missing here: that ledger may not exist, so no other check would see it.
+            ->leftJoin('accounting_transfers as t', fn ($join) => $join->on('t.entry_id', '=', 'e.id')->on('t.ledger_id', '=', 'e.ledger_id'))
             ->where('e.ledger_id', $ledger->getKey())
             ->groupBy('e.id', 'e.transfer_count')
             ->havingRaw('count(t.id) <> e.transfer_count or e.transfer_count < 1 or min(t.seq) < 1 or max(t.seq) > e.transfer_count')

@@ -68,6 +68,12 @@ class Ledger extends Model
             if ($ledger->isDirty('exchange_account') && $ledger->exchange_account !== null) {
                 Text::assertStorable((string) $ledger->exchange_account, 'An exchange account code', 32);
             }
+            foreach (['owner_type' => ["A ledger owner's morph type", 100], 'owner_id' => ["A ledger owner's key", 64]] as $column => [$what, $max]) {
+                if ($ledger->isDirty($column) && $ledger->{$column} !== null) {
+                    Text::assertStorable((string) $ledger->{$column}, $what, $max);
+                    Text::assertNotBlank((string) $ledger->{$column}, $what);
+                }
+            }
             if ($ledger->isDirty(['calendar', 'fiscal_year_start_month'])) {
                 self::makeCalendar((string) $ledger->calendar, (int) $ledger->fiscal_year_start_month);
             }

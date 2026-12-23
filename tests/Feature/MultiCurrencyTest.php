@@ -575,6 +575,33 @@ class MultiCurrencyTest extends TestCase
         $this->assertNotNull($this->accounting->revalue($this->ledger, '2026-03-14', $at(103)));
     }
 
+    public function test_the_refusal_names_the_latest_later_revaluation(): void
+    {
+        $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-01-10'));
+        $at = fn (int $cents) => fn ($a, $c, int $u): int => intdiv($u * $cents, 1_000000);
+        $this->accounting->revalue($this->ledger, '2026-03-05', $at(105));
+        $last = $this->accounting->revalue($this->ledger, '2026-03-10', $at(104));
+
+        $this->assertRevaluationRefused('2026-03-01', 'A revaluation dated 2026-03-10 exists');
+
+        // Reversed later, it still stood on 03-10: a run on that date would be refused for the reversal.
+        $this->accounting->reverse($this->ledger, $last, 'auto-reverse', date: '2026-03-12');
+        $this->assertRevaluationRefused('2026-03-01', 'A reversal of an earlier revaluation is dated 2026-03-12');
+        $this->assertNotNull($this->accounting->revalue($this->ledger, '2026-03-12', $at(103)));
+    }
+
+    private function assertRevaluationRefused(string $date, string $message): void
+    {
+        try {
+            $this->accounting->revalue($this->ledger, $date, fn ($a, $c, int $u): int => intdiv($u * 103, 1_000000));
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString($message, $e->getMessage());
+
+            return;
+        }
+        $this->fail("revalued on {$date}");
+    }
+
     public function test_a_revaluation_never_puts_a_balance_where_verify_warns_of_it(): void
     {
         $this->accounting->post($this->ledger, $this->buyUsdt('1', 100_000000, 10_000, '2026-01-10'));
@@ -589,6 +616,28 @@ class MultiCurrencyTest extends TestCase
         }
         $this->accounting->revalue($this->ledger, '2026-03-14', fn () => 2 ** 62 - 1);
         $this->assertSame([], array_values(array_filter($this->accounting->verify()->breaches, fn ($b) => $b->invariant === 'balances_fit')));
+    }
+
+    public function test_a_revaluation_never_puts_an_accounts_parties_together_where_verify_warns_of_it(): void
+    {
+        $other = \Jd1378\Accounting\Tests\Fixtures\Customer::query()->create(['name' => 'Other']);
+        foreach ([$this->customer, $other] as $party) {
+            $this->accounting->post($this->ledger, EntryDraft::forRef('dep', (string) $party->getKey(), 'deposit', '2026-03-10', 'Deposit')
+                ->increase('1100', 100, currency: 'USDT', baseAmount: 100)
+                ->increase('2150', 100, $party, 'USDT', 100));
+        }
+
+        try {
+            $this->accounting->revalue($this->ledger, '2026-03-14', fn () => -(2 ** 61));
+            $this->fail('two parties were revalued to 2^62 together');
+        } catch (InvalidEntry $e) {
+            $this->assertStringContainsString('over all its parties', $e->getMessage());
+        }
+        $sizes = [2 ** 61, 2 ** 61 - 1];
+        $this->accounting->revalue($this->ledger, '2026-03-14', function () use (&$sizes) {
+            return -array_shift($sizes);
+        });
+        $this->assertSame([], preg_grep('/^account 2150 /', array_map(fn ($b) => $b->message, $this->accounting->verify()->breaches)));
     }
 
     public function test_a_declared_result_in_an_exchanged_currency_is_carried_exactly(): void
@@ -648,7 +697,8 @@ class MultiCurrencyTest extends TestCase
             $this->accounting->revalue($this->ledger, '2026-03-10', $at(110));
             $this->fail('revalued under a revaluation that stands on 03-12');
         } catch (InvalidEntry $e) {
-            $this->assertStringContainsString('A revaluation dated 2026-03-12 exists', $e->getMessage());
+            // Not 03-12, the run's own date: its reversal would refuse that one too.
+            $this->assertStringContainsString('A reversal of an earlier revaluation is dated 2026-03-13', $e->getMessage());
         }
         $this->assertSame([12_000, 10_000], [$this->bal('1150', '2026-03-12'), $this->bal('1150', '2026-03-13')]);
     }

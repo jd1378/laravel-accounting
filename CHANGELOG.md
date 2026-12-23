@@ -9,6 +9,15 @@ All notable changes to this package are listed here. The format follows [Keep a 
 - **Stricter checks:** a minor release may add an invariant to `accounting:verify`, or refuse input that would have written wrong books. Such changes are listed under "Changed" or "Fixed".
 - **MySQL and MariaDB** are experimental and not covered by these promises until they are tested in CI.
 
+## [1.1.1] - 2026-12-23
+
+### Fixed
+
+- **`accounting:verify`:** a transfer moved to another ledger by a raw write is reported as missing from its entry. Before, one moved to a ledger that does not exist was not reported at all.
+- **Revaluation:** when later revaluations block a run, the refusal names a date that is accepted: the latest of them, or its reversal's date when that is later. Before, it named the earliest one, and a run on that date was refused again.
+- **Revaluation:** the 2^62 limit also applies to an account's parties together, which is what `accounting:verify` adds up. Before, parties that each stayed below it could pass it as one account.
+- **Input:** a ledger owner changed on an existing ledger is checked like one given to `createLedger()`, and `Holds` refuses a NUL byte in a document's morph type. PostgreSQL cuts text there, so `status()` could answer for another document.
+
 ## [1.1.0] - 2026-12-23
 
 ### Fixed
@@ -48,5 +57,6 @@ First release.
 
 PHP 8.2+, Laravel 11, 12 and 13. PostgreSQL 14+ has the full guarantees; SQLite has the application checks and foreign keys. See "Known limits" in [ARCHITECTURE.md](docs/ARCHITECTURE.md#known-limits).
 
+[1.1.1]: https://github.com/jd1378/laravel-accounting/releases/tag/v1.1.1
 [1.1.0]: https://github.com/jd1378/laravel-accounting/releases/tag/v1.1.0
 [1.0.0]: https://github.com/jd1378/laravel-accounting/releases/tag/v1.0.0

@@ -99,6 +99,27 @@ class InvariantsTest extends TestCase
         $this->assertContains("entries_within_their_period: entry {$other->getKey()} belongs to no period", $messages);
     }
 
+    public function test_a_transfer_moved_to_another_ledger_is_reported(): void
+    {
+        if (self::usingPgsql()) {
+            $this->markTestSkipped('PostgreSQL refuses this raw write.');
+        }
+        $entry = $this->accounting->post($this->ledger, $this->sale('S1'));
+        $other = $this->accounting->createLedger('Other', 'USD', '2026-01-01', 'UTC');
+
+        foreach ([$other->getKey(), 'NO-SUCH-LEDGER'] as $ledgerId) {
+            DB::statement('PRAGMA foreign_keys = OFF');
+            try {
+                DB::table('accounting_transfers')->where('entry_id', $entry->getKey())->update(['ledger_id' => $ledgerId]);
+            } finally {
+                DB::statement('PRAGMA foreign_keys = ON');
+            }
+
+            $messages = array_map(fn ($b) => "{$b->invariant}: {$b->message}", $this->accounting->verify([$this->ledger])->breaches);
+            $this->assertContains("entries_well_formed: entry {$entry->getKey()} has 0 of its 1 transfers", $messages, $ledgerId);
+        }
+    }
+
     public function test_one_account_between_two_party_types_is_not_malformed(): void
     {
         $this->accounting->seedChart($this->ledger, [['code' => '2200', 'name' => 'Deposits', 'type' => 'liability', 'parties' => 'optional']]);

@@ -230,7 +230,7 @@ final class Poster
     }
 
     /**
-     * The first revaluation of $ledgerId after $day (and, on $day itself,
+     * The latest revaluation of $ledgerId after $day (and, on $day itself,
      * after $after), that still stands on some date on or after $from. A
      * revaluation stands from its own date until its reversal's date: one
      * reversed on its own date never stood, one reversed later stood in
@@ -247,7 +247,7 @@ final class Poster
             ->with('reversal')
             ->orderBy('entry_date')->orderBy('id')
             ->get()
-            ->first(fn (Entry $e) => $e->reversal === null
+            ->last(fn (Entry $e) => $e->reversal === null
                 || $e->reversal->entry_date->toDateString() > max($e->entry_date->toDateString(), $from));
     }
 

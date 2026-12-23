@@ -213,7 +213,7 @@ final class Holds
     /** @return array{from: Account, heldIn: Account, amount: int, base: ?int, currency: string, party: array{0: ?string, 1: ?string}, held: Model, placedOn: CarbonImmutable} */
     private function held(Model $source): array
     {
-        Text::assertStorable((string) $source->getKey(), "A held document's key");
+        self::assertLookup($source);
         $hold = Entry::query()
             ->where('ledger_id', $this->ledger->getKey())
             ->where('source_type', $source->getMorphClass())
@@ -295,10 +295,17 @@ final class Holds
         return $balances;
     }
 
+    /** The PostgreSQL driver cuts text at a NUL byte: the lookup would find another document's hold. */
+    private static function assertLookup(Model $source): void
+    {
+        Text::assertStorable($source->getMorphClass(), "A held document's morph type");
+        Text::assertStorable((string) $source->getKey(), "A held document's key");
+    }
+
     /** From the primary: on a lagging replica a hold just placed would not exist. */
     private function entry(Model $source, string $purpose): ?Entry
     {
-        Text::assertStorable((string) $source->getKey(), "A held document's key");
+        self::assertLookup($source);
 
         return Entry::query()->useWritePdo()
             ->where('ledger_id', $this->ledger->getKey())
